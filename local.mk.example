@@ -1,0 +1,34 @@
+# Machine-specific settings.
+#
+# Copy this file to local.mk (git-ignored) and set the paths for your machine.
+# Use forward slashes.
+
+# Python 3.10+ (standard library only for the harness and host tests).
+# PYTHON := py -3.10
+
+# Isolated Brawl Online Dolphin executable (renamed copy recommended on Windows).
+# DOLPHIN := C:/path/to/emulator/PPlusLagTestDolphin.exe
+
+# Isolated Dolphin user folder used only for this project.
+# DOLPHIN_USER := C:/path/to/sandbox/dolphin-user
+
+# Project+ Offline Launcher DOL (from the Project+ release's Launcher folder).
+# LAUNCHER_DOL := C:/path/to/Launcher/Project+ Offline Launcher.dol
+
+# Your Super Smash Bros. Brawl disc image (NTSC-U, RSBE01 rev 2).
+# BRAWL_ISO := C:/path/to/Brawl.iso
+
+# Project+ 3.2.1b SD card image (sd.raw) for isolated tests.
+# SD_IMAGE := C:/path/to/sandbox/sd.raw
+
+# Optional: clean source SD card image to copy out when bootstrapping a sandbox.
+# SD_SOURCE := C:/path/to/clean/sd.raw
+
+# Optional: Wii NAND save seed copied once into DOLPHIN_USER/Wii.
+# NAND_SEED := C:/path/to/NetplaySave
+
+# Folder for emulator test screenshots. Default: DOLPHIN_USER/ScreenShots.
+# SCREENSHOT_DIR := C:/path/to/sandbox/screenshots
+
+# Optional: if this file exists, automated emulator launches refuse to start.
+# EMU_HOLD_FILE := C:/path/to/HOLD-EMULATORS

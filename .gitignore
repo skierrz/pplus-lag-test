@@ -1,0 +1,36 @@
+# Build output
+build/
+out/
+dist/
+*.o
+*.elf
+*.map
+*.exe
+*.dll
+
+# Game data and disc images are never committed
+*.iso
+*.wbfs
+*.rvz
+*.gcm
+*.raw
+*.gct
+*.pac
+*.dol
+
+# Local configuration
+local.mk
+*.local.*
+
+# Editors and OS
+.vscode/
+.idea/
+*.swp
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# Python bytecode
+__pycache__/
+*.pyc
+.pytest_cache/
