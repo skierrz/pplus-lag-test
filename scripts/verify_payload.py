@@ -4,7 +4,8 @@ Boots isolated Brawl Online Dolphin from power-on with GameSettings/RSBE01.ini
 installed (read-only sd.raw, virtual GC controller only, never opens USB adapter)
 and verifies:
   1. Automatic zero-input boot straight into 2P Versus scMelee (Mario vs Fox,
-     both Human on GC Ports 1 & 2, 99 stocks, infinite time, no items, FD).
+     both Human on GC Ports 1 & 2, 99 stocks, infinite time, no items, selected
+     stage preset - default Battlefield Duel 64 via ASL 0x4000).
   2. Boot-ready rumble pulse fires on match start and stops cleanly after 120 frames.
   3. Pause suppression blocks Start / Start+B / L+R+A+Start on P1 and P2.
   4. Initial screen renders pure white (#FFFFFF), pressing A flips to pure black
@@ -34,12 +35,14 @@ import emu as emu_mod  # noqa: E402
 import nav  # noqa: E402
 import shots  # noqa: E402
 from pplus_lag_test.payload import (  # noqa: E402
+    DEFAULT_STAGE_PRESET,
     STATE_BOOT_REDIRECTED,
     STATE_LAST_BUTTONS,
     STATE_QUAD_COLOR,
     STATE_QUAD_DRAWS,
     STATE_RUMBLE_FRAMES,
     STATE_RUMBLE_PULSES,
+    resolve_stage_preset,
     write_rsbe01_ini,
 )
 
@@ -108,6 +111,8 @@ def read_telemetry(emu) -> dict[str, int]:
 
 
 def main() -> int:
+    stage_key = sys.argv[1] if len(sys.argv) > 1 else DEFAULT_STAGE_PRESET
+    preset = resolve_stage_preset(stage_key)
     user_dir = Path(emu_mod.cfg("DOLPHIN_USER"))
     if not user_dir.is_absolute():
         user_dir = (ROOT / user_dir).resolve()
@@ -125,10 +130,11 @@ def main() -> int:
     ini_paths = write_rsbe01_ini(
         user_dir,
         launcher_path=launcher_path,
+        stage_preset=preset.key,
         auto_boot=True,
         suppress_pause=True,
     )
-    print(f"installed temporary lag-test patches: {[p.name for p in ini_paths]}")
+    print(f"installed temporary lag-test patches ({preset.key}): {[p.name for p in ini_paths]}")
     t0 = time.monotonic()
     try:
         with emu_mod.harness_run(backend="D3D", four_pads=True, deterministic=True) as (_, emu):
@@ -142,16 +148,25 @@ def main() -> int:
             boot_s = time.monotonic() - t0
             setup = nav.melee_setup(emu)
             rules = read_versus_rules(emu)
+            asl_mask = emu.u16(0x8053EFBA)
+            param_raw = emu.read(0x8053F000, 0x80)
+            param_ascii = "".join(chr(b) if 32 <= b < 127 else "." for b in param_raw)
             sc_name, seq_name, _ = nav.scene(emu)
             print(
                 f"[1] Auto-boot PASS in {boot_s:.1f}s: scene={sc_name}/{seq_name}, "
-                f"mode={setup['mode']:#x}, stage={setup['stage']:#x}, "
+                f"mode={setup['mode']:#x}, stage={setup['stage']:#x}, asl={asl_mask:#06x}, "
                 f"p1={setup['players'][0]}, p2={setup['players'][1]}, rules={rules}"
             )
+            print(f"    stage param@8053F000: {param_ascii}")
             assert sc_name == "scMelee", f"unexpected scene {sc_name}"
             assert seq_name == "sqVsMelee", f"unexpected seq {seq_name}"
             assert setup["mode"] == nav.MODE_VERSUS, f"unexpected mode {setup['mode']}"
-            assert setup["stage"] == 0x02, f"expected Final Destination (0x02), got {setup['stage']:#x}"
+            assert setup["stage"] == preset.stage_id, (
+                f"expected stage {preset.stage_id:#x} ({preset.key}), got {setup['stage']:#x}"
+            )
+            assert asl_mask == preset.asl_mask, (
+                f"expected ASL mask {preset.asl_mask:#06x}, got {asl_mask:#06x}"
+            )
             assert setup["players"][0]["kind"] == 0x00 and setup["players"][0]["state"] == 0
             assert setup["players"][1]["kind"] == 0x07 and setup["players"][1]["state"] == 0
             assert setup["players"][2]["state"] == 3 and setup["players"][3]["state"] == 3

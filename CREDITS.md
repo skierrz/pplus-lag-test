@@ -8,7 +8,11 @@ This project builds on work and research across the Project+, Brawl, Melee, and 
 
 ## Brawl Online (sarahkittyy and contributors)
 
-[Brawl Online](https://github.com/sarahkittyy/brawlonline.net) provides Project+ rollback netplay and the `--harness-port` Dolphin automation protocol used by our test harness. Several character-select and stage-select offsets in `scripts/nav.py` originate from Brawl Online's `harness/ppharness/brawl.py` (which in turn credits Orca for several addresses) and are verified live on Project+ 3.2.1.
+[Brawl Online](https://github.com/sarahkittyy/brawlonline.net) provides Project+ rollback netplay, EmissaryRecomp crossplay integration, and the `--harness-port` automation protocol used by our test harness. Several character-select and stage-select offsets in `scripts/nav.py` originate from Brawl Online's `harness/ppharness/brawl.py` (which in turn credits Orca for several addresses) and are verified live on Project+ 3.2.1.
+
+## EmissaryRecomp (kalomaze) and BrawlRecompiled (JosiahG)
+
+[EmissaryRecomp](https://github.com/kalomaze/EmissaryRecomp) (based on JosiahG's BrawlRecompiled) provides the native PC recompiled Super Smash Bros. Brawl engine integrated into Brawl Online. This tool supports auditing and running latency tests against a user's existing local EmissaryRecomp installation without copying or redistributing any game assets or engine binaries.
 
 ## Project+ Development Team
 

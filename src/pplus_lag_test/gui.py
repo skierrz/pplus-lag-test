@@ -43,7 +43,15 @@ from .analysis import (
 )
 from .config_audit import (
     audit_dolphin_setup,
+    audit_emissary_setup,
     detect_brawl_online_install,
+    detect_emissary_recomp_install,
+    resolve_emissary_metadata,
+)
+from .payload import (
+    DEFAULT_STAGE_PRESET,
+    STAGE_PRESETS,
+    resolve_stage_preset,
 )
 from .runner import (
     RunOptions,
@@ -76,6 +84,16 @@ def _safe_float(value: Any, default: float = 0.0) -> float:
     except (TypeError, ValueError):
         return default
     return out if math.isfinite(out) else default
+
+
+def _clean_optional_path(raw: Any, field_name: str) -> Path | None:
+    """Validate an optional user-supplied filesystem path string (rejecting NUL bytes)."""
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    if "\x00" in s:
+        raise ValueError(f"Invalid {field_name}: path contains NUL byte.")
+    return Path(s)
 
 
 def _safe_int(value: Any, default: int = 0) -> int:
@@ -288,13 +306,26 @@ class GuiAppState:
         """Validate options and launch a lag test (real or mock) on a worker thread."""
         is_mock = bool(payload.get("mock", False))
 
-        def _path_or_none(key: str) -> Path | None:
-            v = str(payload.get(key) or "").strip()
-            return Path(v) if v else None
+        try:
+            dolphin_exe = _clean_optional_path(payload.get("dolphin_exe"), "dolphin_exe")
+            launcher_dol = _clean_optional_path(payload.get("launcher_dol"), "launcher_dol")
+            user_dir = _clean_optional_path(payload.get("user_dir"), "user_dir")
+            brawl_iso = _clean_optional_path(payload.get("brawl_iso"), "brawl_iso")
+            sd_raw = _clean_optional_path(payload.get("sd_raw"), "sd_raw")
+            emissary_game_dir = _clean_optional_path(payload.get("emissary_game_dir"), "emissary_game_dir")
+            online_user_dir = _clean_optional_path(payload.get("online_user_dir"), "online_user_dir")
+        except ValueError as exc:
+            return HTTPStatus.BAD_REQUEST, str(exc)
 
         kind = str(payload.get("kind") or "brawl_online")
-        if kind not in ("brawl_online", "project_plus"):
+        if kind not in ("brawl_online", "emissary_recomp", "project_plus"):
             kind = "brawl_online"
+
+        raw_stage = str(payload.get("stage_preset") or DEFAULT_STAGE_PRESET)
+        try:
+            stage_preset = resolve_stage_preset(raw_stage).key
+        except ValueError as exc:
+            return HTTPStatus.BAD_REQUEST, str(exc)
 
         crt_preset = str(payload.get("crt_preset") or "pplus_est")
         if crt_preset == "melee_crt":
@@ -314,12 +345,15 @@ class GuiAppState:
             crt_label = "Est. P+ Wii + CRT (58.2 + 1f)"
 
         opts = RunOptions(
-            dolphin_exe=_path_or_none("dolphin_exe"),
-            launcher_dol=_path_or_none("launcher_dol"),
-            user_dir=_path_or_none("user_dir"),
-            brawl_iso=_path_or_none("brawl_iso"),
-            sd_raw=_path_or_none("sd_raw"),
+            dolphin_exe=dolphin_exe,
+            launcher_dol=launcher_dol,
+            user_dir=user_dir,
+            brawl_iso=brawl_iso,
+            sd_raw=sd_raw,
+            emissary_game_dir=emissary_game_dir,
+            online_user_dir=online_user_dir,
             install_kind=kind,
+            stage_preset=stage_preset,
             output_dir=self.output_dir,
             crt_reference_ms=crt_ms,
             crt_reference_label=crt_label,
@@ -457,9 +491,10 @@ def _resolve_brawl_online_metadata(
 
 def _make_handler(state: GuiAppState, port: int) -> type[BaseHTTPRequestHandler]:
     allowed_hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
+    allowed_origins = {f"http://127.0.0.1:{port}", f"http://localhost:{port}"}
     if port == 80:
         allowed_hosts.update({"127.0.0.1", "localhost"})
-    allowed_origins = {f"http://127.0.0.1:{port}", f"http://localhost:{port}"}
+        allowed_origins.update({"http://127.0.0.1", "http://localhost"})
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -590,10 +625,22 @@ def _make_handler(state: GuiAppState, port: int) -> type[BaseHTTPRequestHandler]
             if path == "/api/info":
                 state.record_heartbeat()
                 bo = detect_brawl_online_install()
+                em = detect_emissary_recomp_install()
                 self._send_json(
                     {
                         "version": __version__,
                         "output_dir": str(state.output_dir),
+                        "default_stage_preset": DEFAULT_STAGE_PRESET,
+                        "stage_presets": [
+                            {
+                                "key": preset.key,
+                                "label": preset.label,
+                                "stage_id": preset.stage_id,
+                                "asl_mask": preset.asl_mask,
+                                "description": preset.description,
+                            }
+                            for preset in STAGE_PRESETS.values()
+                        ],
                         "crt_presets": {
                             "pplus_est": {
                                 "ms": PPLUS_CRT_REFERENCE_ESTIMATE_MS,
@@ -612,6 +659,19 @@ def _make_handler(state: GuiAppState, port: int) -> type[BaseHTTPRequestHandler]
                             "user_dir": str(bo.user_dir) if (bo and bo.user_dir) else "",
                             "brawl_iso": str(bo.brawl_iso) if (bo and bo.brawl_iso) else "",
                             "sd_raw": str(bo.sd_raw) if (bo and bo.sd_raw) else "",
+                        },
+                        "emissary_recomp": {
+                            "detected": em is not None,
+                            "version": em.version if em else "",
+                            "dolphin_exe": str(em.dolphin_exe) if (em and em.dolphin_exe) else "",
+                            "user_dir": str(em.user_dir) if (em and em.user_dir) else "",
+                            "emissary_game_dir": str(em.emissary_game_dir)
+                            if (em and em.emissary_game_dir)
+                            else "",
+                            "sd_raw": str(em.sd_raw) if (em and em.sd_raw) else "",
+                            "online_user_dir": str(em.online_user_dir)
+                            if (em and em.online_user_dir)
+                            else "",
                         },
                     }
                 )
@@ -709,26 +769,49 @@ def _make_handler(state: GuiAppState, port: int) -> type[BaseHTTPRequestHandler]
                 if body is None:
                     return
                 kind = str(body.get("kind") or "brawl_online")
-                if kind not in ("brawl_online", "project_plus"):
+                if kind not in ("brawl_online", "emissary_recomp", "project_plus"):
                     kind = "brawl_online"
-                user_str = str(body.get("user_dir") or "").strip()
-                explicit_user = Path(user_str) if user_str else None
-                if kind == "brawl_online":
-                    user_dir, bo_version, settings_path = _resolve_brawl_online_metadata(explicit_user)
-                else:
-                    user_dir, bo_version, settings_path = explicit_user, "", None
-                if user_dir is None or not user_dir.is_dir():
-                    self._send_json(
-                        {"error": "Dolphin User directory not found. Enter a valid User folder path."},
-                        HTTPStatus.BAD_REQUEST,
-                    )
+                try:
+                    explicit_user = _clean_optional_path(body.get("user_dir"), "user_dir")
+                    explicit_game = _clean_optional_path(body.get("emissary_game_dir"), "emissary_game_dir")
+                    explicit_online = _clean_optional_path(body.get("online_user_dir"), "online_user_dir")
+                except ValueError as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
                     return
-                rep = audit_dolphin_setup(
-                    user_dir,
-                    install_kind=kind,
-                    dolphin_version=bo_version,
-                    launcher_settings_path=settings_path,
-                )
+                if kind == "emissary_recomp":
+                    user_dir, em_ver, game_dir, online_ud, settings_path = resolve_emissary_metadata(
+                        explicit_user, explicit_game, explicit_online
+                    )
+                    if user_dir is None or not user_dir.is_dir():
+                        self._send_json(
+                            {"error": "EmissaryRecomp UserData directory not found. Enter a valid UserData folder path."},
+                            HTTPStatus.BAD_REQUEST,
+                        )
+                        return
+                    rep = audit_emissary_setup(
+                        user_dir,
+                        emissary_version=em_ver,
+                        emissary_game_dir=game_dir,
+                        online_user_dir=online_ud,
+                        launcher_settings_path=settings_path,
+                    )
+                else:
+                    if kind == "brawl_online":
+                        user_dir, bo_version, settings_path = _resolve_brawl_online_metadata(explicit_user)
+                    else:
+                        user_dir, bo_version, settings_path = explicit_user, "", None
+                    if user_dir is None or not user_dir.is_dir():
+                        self._send_json(
+                            {"error": "Dolphin User directory not found. Enter a valid User folder path."},
+                            HTTPStatus.BAD_REQUEST,
+                        )
+                        return
+                    rep = audit_dolphin_setup(
+                        user_dir,
+                        install_kind=kind,
+                        dolphin_version=bo_version,
+                        launcher_settings_path=settings_path,
+                    )
                 self._send_json(rep.to_dict())
                 return
 
@@ -778,7 +861,7 @@ def _make_handler(state: GuiAppState, port: int) -> type[BaseHTTPRequestHandler]
                     return
                 if state.is_job_running():
                     self._send_json(
-                        {"error": "Cannot quit while a lag test is actively running. Close Dolphin or wait for capture to finish first."},
+                        {"error": "Cannot quit while a lag test is actively running. Close the emulator or wait for capture to finish first."},
                         HTTPStatus.CONFLICT,
                         close=True,
                     )

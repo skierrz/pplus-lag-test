@@ -468,8 +468,10 @@ def build_brawl_online_projections(
     configured_input_delay: int = 0,
     rollback_present_pacing: bool = True,
     crt_reference_ms: float = PPLUS_CRT_REFERENCE_ESTIMATE_MS,
+    target_emulator: str = "Project+ Dolphin",
+    stage_label: str = "selected stage",
 ) -> list[OnlineProjectionRow]:
-    """Project effective Brawl Online latency from an offline P+ Dolphin measurement.
+    """Project effective Brawl Online latency from an offline Project+ measurement.
 
     In Brawl Online's gameplay-rollback session (Gprb::Session) on a GameCube
     adapter:
@@ -477,23 +479,24 @@ def build_brawl_online_projections(
       - Online GekkoNet adds ``+D * 16.683 ms`` local input delay.
       - Online GC ``PadsHostDecoded`` bypasses Brawl's async pad-thread queue,
         saving up to ``-1f (-16.683 ms)`` relative to offline Brawl polling.
-      - Online ``RollbackPresentPacing = True`` adds ``0 to +8 ms`` adaptive
-        present hold (``0 ms`` when False or offline).
+      - Online adaptive present pacing adds ``0 to +8 ms`` hold when enabled
+        (``0 ms`` when disabled or offline).
     """
     pacing_str = "0 to +8.0 ms (adaptive)" if rollback_present_pacing else "0.0 ms (disabled)"
+    offline_name = target_emulator.strip() or "Project+ Dolphin"
     rows: list[OnlineProjectionRow] = []
 
     # Row 0: Offline (measured directly)
     rows.append(
         OnlineProjectionRow(
-            scenario="Offline Project+ Dolphin (measured directly)",
+            scenario=f"Offline {offline_name} (measured directly)",
             delay_frames=0,
             raw_added_delay_ms=0.0,
             projected_no_host_decode_ms=offline_avg80_ms,
             projected_with_host_decode_ms=offline_avg80_ms,
             present_pacing_range_ms="0.0 ms (offline)",
             vs_crt_delta_ms=offline_avg80_ms - crt_reference_ms,
-            notes="Direct photodiode measurement on Final Destination with 0-frame payload parity.",
+            notes=f"Direct photodiode measurement ({stage_label}) with 0-frame payload parity.",
         )
     )
 

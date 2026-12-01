@@ -548,29 +548,50 @@
             <h2 class="panel-title">2. Target Emulator</h2>
             <div class="seg">
               <button id="seg-bo" class="active" onclick="setInstallKind('brawl_online')">Brawl Online</button>
-              <button id="seg-pp" onclick="setInstallKind('project_plus')">Regular P+ Dolphin</button>
+              <button id="seg-em" onclick="setInstallKind('emissary_recomp')">Emissary Recomp</button>
+              <button id="seg-pp" onclick="setInstallKind('project_plus')">Regular P+</button>
             </div>
           </div>
           <div id="bo-auto-note" style="font-size:12.5px;color:var(--muted);margin-bottom:10px;"></div>
-          <div class="field">
-            <label for="in-dolphin">Dolphin Executable</label>
-            <input id="in-dolphin" type="text" placeholder="Auto-detected for Brawl Online" />
+          <div id="fields-dolphin">
+            <div class="field">
+              <label for="in-dolphin">Dolphin Executable</label>
+              <input id="in-dolphin" type="text" placeholder="Auto-detected for Brawl Online" />
+            </div>
+            <div class="field">
+              <label for="in-launcher">Project+ Launcher (.dol)</label>
+              <input id="in-launcher" type="text" placeholder="Project+ Offline Launcher.dol" />
+            </div>
+            <div class="field">
+              <label for="in-userdir">Dolphin User Directory (read-only copy into temp folder)</label>
+              <input id="in-userdir" type="text" placeholder="Auto-detected User folder" />
+            </div>
+            <div class="field">
+              <label for="in-iso">Brawl NTSC-U Rev 2 ISO</label>
+              <input id="in-iso" type="text" placeholder="Super Smash Bros. Brawl (RSBE01).iso" />
+            </div>
+            <div class="field">
+              <label for="in-sd">Project+ sd.raw (mounted read-only, never copied)</label>
+              <input id="in-sd" type="text" placeholder="sd.raw" />
+            </div>
           </div>
-          <div class="field">
-            <label for="in-launcher">Project+ Launcher (.dol)</label>
-            <input id="in-launcher" type="text" placeholder="Project+ Offline Launcher.dol" />
-          </div>
-          <div class="field">
-            <label for="in-userdir">Dolphin User Directory (read-only copy into temp folder)</label>
-            <input id="in-userdir" type="text" placeholder="Auto-detected User folder" />
-          </div>
-          <div class="field">
-            <label for="in-iso">Brawl NTSC-U Rev 2 ISO</label>
-            <input id="in-iso" type="text" placeholder="Super Smash Bros. Brawl (RSBE01).iso" />
-          </div>
-          <div class="field">
-            <label for="in-sd">Project+ sd.raw (mounted read-only, never copied)</label>
-            <input id="in-sd" type="text" placeholder="sd.raw" />
+          <div id="fields-emissary" style="display:none">
+            <div class="field">
+              <label for="in-em-exe">EmissaryRecomp Executable (hard-linked, zero copy)</label>
+              <input id="in-em-exe" type="text" placeholder="WiiCompiled.exe" />
+            </div>
+            <div class="field">
+              <label for="in-em-userdir">EmissaryRecomp UserData Directory (Config.toml + Codes/RSBE01.gct)</label>
+              <input id="in-em-userdir" type="text" placeholder="Auto-detected UserData folder" />
+            </div>
+            <div class="field">
+              <label for="in-em-game">Extracted Brawl Disc Folder (read-only game/DATA, never copied)</label>
+              <input id="in-em-game" type="text" placeholder=".../emissary-recomp/game/DATA" />
+            </div>
+            <div class="field">
+              <label for="in-em-sd">Project+ sd.raw (hard-linked + volatile writes, never copied)</label>
+              <input id="in-em-sd" type="text" placeholder="sd.raw" />
+            </div>
           </div>
         </div>
 
@@ -580,8 +601,14 @@
           </div>
 
           <div class="field">
+            <label for="sel-stage">Stage Preset (Auto-Boot 2P 99-Stock Versus)</label>
+            <select id="sel-stage" style="width:100%;" onchange="onStageSelectChange()"></select>
+            <div id="stage-desc" style="font-size:11.8px;color:var(--muted);margin-top:2px;"></div>
+          </div>
+
+          <div class="field">
             <label for="sel-crt">CRT Comparison Baseline</label>
-            <select id="sel-crt" onchange="onCrtSelectChange()">
+            <select id="sel-crt" style="width:100%;" onchange="onCrtSelectChange()">
               <option value="pplus_est">Est. Project+ Wii + CRT (74.9 ms = 58.2 + 1f)</option>
               <option value="melee_crt">Melee Console + CRT + PDF (58.2 ms)</option>
               <option value="custom">Custom Measured Wii + CRT Baseline...</option>
@@ -595,7 +622,7 @@
           <div style="display:flex;flex-direction:column;gap:8px;margin:12px 0 14px;">
             <label class="check-row">
               <input id="chk-autoboot" type="checkbox" checked />
-              <span>Auto-boot straight to 2P 99-stock Versus on FD (uncheck for manual CSS/SSS navigation)</span>
+              <span>Auto-boot straight to 2P 99-stock Versus on selected stage (uncheck for manual CSS/SSS navigation)</span>
             </label>
             <label class="check-row">
               <input id="chk-varred" type="checkbox" checked />
@@ -608,7 +635,7 @@
           </div>
 
           <div class="warn-banner">
-            <strong>Photosensitivity Warning:</strong> The stock Lossless Adapter flashes the screen pure black/white faster than 10 times/second. Hold the sensor at vertical center, press the adapter button once to start, look away for 20+ seconds, press the button again to stop, then close Dolphin.
+            <strong>Photosensitivity Warning:</strong> The stock Lossless Adapter flashes the screen pure black/white faster than 10 times/second. Hold the sensor at vertical center, press the adapter button once to start, look away for 20+ seconds, press the button again to stop, then close the emulator.
           </div>
 
           <div class="row">
@@ -634,7 +661,7 @@
       <div class="panel">
         <div class="panel-head">
           <div class="row" style="gap:10px;">
-            <h2 class="panel-title">4. Dolphin &amp; Display Setup Audit (Read-Only)</h2>
+            <h2 class="panel-title">4. Emulator &amp; Display Setup Audit (Read-Only)</h2>
             <span id="audit-summary-pills" class="row" style="gap:6px;"></span>
           </div>
           <button class="btn" onclick="runAudit()">Re-Audit Setup</button>
@@ -796,7 +823,7 @@
           <ul style="margin:0;padding-left:18px;color:var(--muted);line-height:1.7;">
             <li><strong>Zero firmware writes / no custom firmware:</strong> The USB client implements ONLY the 11 volatile RAM-only control requests of stock <code>LAG_TEST_AUTO_MELEE</code> mode (<code>27..32, 42, 100, 101, 200, 201</code>) with a strict per-request direction allowlist. Bootloader and flash-write commands do not exist in this codebase.</li>
             <li><strong>Zero automatic USB polling:</strong> Opening this app never touches your Lossless Adapter until you explicitly click <em>Check Adapter</em> or <em>Start Project+ Lag Test</em>.</li>
-            <li><strong>Read-only sd.raw &amp; isolated User dir:</strong> Every test runs in a temporary User directory copying Config/Shaders/Cache and mounting your existing <code>sd.raw</code> read-only (<code>WiiSDCardAllowWrites = False</code>).</li>
+            <li><strong>Zero multi-GB duplication (BYOF):</strong> Dolphin runs point <code>WiiSDCardPath</code> read-only at your existing <code>sd.raw</code> (<code>WiiSDCardAllowWrites = False</code>). EmissaryRecomp runs use hard links for <code>WiiCompiled.exe</code>, DLLs, and <code>sd.raw</code> with <code>BRAWL_SD_VOLATILE_WRITES=1</code> and point <code>dvd_root</code> read-only at your existing extracted <code>game/DATA</code> folder.</li>
             <li><strong>Localhost-only + CSRF protected:</strong> This GUI server binds strictly to <code>127.0.0.1</code> and validates <code>Host</code>, <code>Origin</code>, and a per-session random CSRF token on every write endpoint.</li>
           </ul>
         </div>
@@ -804,10 +831,10 @@
         <div class="panel">
           <div class="panel-head"><h2 class="panel-title">Project+ 3.2.1 Payload (0-Frame Parity)</h2></div>
           <ul style="margin:0;padding-left:18px;color:var(--muted);line-height:1.7;">
-            <li>Installed via conditional Dolphin <code>[OnFrame]</code> patches at unused MEM1 <code>0x80003900</code> (<code>RSBE01.ini</code>, <code>00000000.ini</code>, and <code>ID-&lt;launcher&gt;.ini</code>).</li>
-            <li>Auto-boots cleanly through <code>sqVsMelee</code> and <code>scMemoryChange(0)</code> straight into a live 2-player Human Versus match on Final Destination (P1 Mario vs P2 Fox, 99 stocks, infinite time, no items, pause disabled) in ~6.7 seconds.</li>
+            <li>Installed at unused MEM1 <code>0x80003900</code> via conditional Dolphin <code>[OnFrame]</code> patches (<code>RSBE01.ini</code> / <code>ID-&lt;launcher&gt;.ini</code>) or conditional Gecko binary codes appended to an isolated EmissaryRecomp <code>RSBE01.gct</code>.</li>
+            <li>Uses a Syringe-safe hook at <code>0x8002D644</code> (compatible with both offline P+ and Brawl Online <code>PPOnline.rel</code>) to auto-boot straight into a 2P Human 99-stock infinite-time Versus match on your chosen stage preset (default: low-variance Battlefield Duel 64 via ASL <code>0x4000</code>, with Training Greenscreen and HD tournament stages selectable).</li>
             <li>Issues a 120-frame <code>PADControlMotor(0..3, 1)</code> boot-ready rumble pulse on match start, then cleanly turns motors off at frame 121.</li>
-            <li>Draws an edge-to-edge pure white (<code>X</code>) or pure black (<code>A</code>) GX quad right before <code>GXCopyDisp</code> after the full 3D match renders - verified live in D3D Dolphin at exact 0-frame parity with both Mario (P1) and Fox (P2) entering JumpSquat (<code>0x0A</code>).</li>
+            <li>Draws an edge-to-edge pure white (<code>X</code>) or pure black (<code>A</code>) GX quad right before <code>GXCopyDisp</code> after the full 3D match renders - verified live on both Brawl Online Dolphin and EmissaryRecomp v0.7.7 at exact 0-frame parity with fighter JumpSquat (<code>0x0A</code>).</li>
           </ul>
         </div>
       </div>
@@ -815,7 +842,7 @@
       <div class="panel">
         <div class="panel-head"><h2 class="panel-title">Credits &amp; License</h2></div>
         <p style="margin:0;color:var(--muted);font-size:13px;">
-          Licensed under GNU GPL v3.0 or later. Built to interoperate cleanly with <strong>Input Integrity</strong>'s Lossless Adapter hardware without redistributing proprietary binaries. Target pipeline verified directly against <strong>Brawl Online</strong> (<code>sarahkittyy/brawlonline.net</code>), <strong>Project+</strong>, and <strong>doldecomp/brawl</strong>.
+          Licensed under GNU GPL v3.0 or later. Built to interoperate cleanly with <strong>Input Integrity</strong>'s Lossless Adapter hardware without redistributing proprietary binaries or Nintendo game assets. Target pipelines verified directly against <strong>Brawl Online</strong> (<code>sarahkittyy/brawlonline.net</code>), <strong>EmissaryRecomp</strong> (<code>kalomaze/EmissaryRecomp</code> / BrawlRecompiled), <strong>Project+</strong>, and <strong>doldecomp/brawl</strong>.
         </p>
       </div>
     </section>
@@ -837,8 +864,16 @@ let waveformMode = "nits";
 let jobPollTimer = null;
 let pollErrors = 0;
 let loadRunSeq = 0;
+let auditSeq = 0;
+let compareSeq = 0;
 let heartbeatTimer = null;
 let appStopped = false;
+let kindInitialized = false;
+const pathDrafts = {
+  brawl_online: { dolphin: "", launcher: "", userdir: "", iso: "", sd: "" },
+  project_plus: { dolphin: "", launcher: "", userdir: "", iso: "", sd: "" },
+  emissary_recomp: { exe: "", userdir: "", game: "", sd: "", online_user_dir: "" },
+};
 
 function esc(s) {
   return String(s ?? "").replace(/[&<>"']/g, c => ({
@@ -895,23 +930,82 @@ function switchView(name) {
   }
 }
 
+function populateStagePresets() {
+  const sel = document.getElementById("sel-stage");
+  const presets = (appInfo && Array.isArray(appInfo.stage_presets)) ? appInfo.stage_presets : [];
+  sel.innerHTML = presets.map(p =>
+    `<option value="${esc(p.key)}">${esc(p.label)}</option>`
+  ).join("");
+  if (appInfo && appInfo.default_stage_preset) {
+    sel.value = appInfo.default_stage_preset;
+  }
+  onStageSelectChange();
+}
+
+function onStageSelectChange() {
+  const sel = document.getElementById("sel-stage");
+  const presets = (appInfo && Array.isArray(appInfo.stage_presets)) ? appInfo.stage_presets : [];
+  const chosen = presets.find(p => p.key === sel.value);
+  document.getElementById("stage-desc").textContent = chosen ? chosen.description : "";
+}
+
+function saveCurrentKindDraft() {
+  if (!kindInitialized) return;
+  if (installKind === "emissary_recomp") {
+    pathDrafts.emissary_recomp.exe = document.getElementById("in-em-exe").value;
+    pathDrafts.emissary_recomp.userdir = document.getElementById("in-em-userdir").value;
+    pathDrafts.emissary_recomp.game = document.getElementById("in-em-game").value;
+    pathDrafts.emissary_recomp.sd = document.getElementById("in-em-sd").value;
+  } else if (pathDrafts[installKind]) {
+    pathDrafts[installKind].dolphin = document.getElementById("in-dolphin").value;
+    pathDrafts[installKind].launcher = document.getElementById("in-launcher").value;
+    pathDrafts[installKind].userdir = document.getElementById("in-userdir").value;
+    pathDrafts[installKind].iso = document.getElementById("in-iso").value;
+    pathDrafts[installKind].sd = document.getElementById("in-sd").value;
+  }
+}
+
 function setInstallKind(kind) {
+  saveCurrentKindDraft();
   installKind = kind;
+  kindInitialized = true;
   document.getElementById("seg-bo").classList.toggle("active", kind === "brawl_online");
+  document.getElementById("seg-em").classList.toggle("active", kind === "emissary_recomp");
   document.getElementById("seg-pp").classList.toggle("active", kind === "project_plus");
-  if (kind === "brawl_online" && appInfo && appInfo.brawl_online) {
-    const bo = appInfo.brawl_online;
-    document.getElementById("in-dolphin").value = bo.dolphin_exe || "";
-    document.getElementById("in-launcher").value = bo.launcher_dol || "";
-    document.getElementById("in-userdir").value = bo.user_dir || "";
-    document.getElementById("in-iso").value = bo.brawl_iso || "";
-    document.getElementById("in-sd").value = bo.sd_raw || "";
-    document.getElementById("bo-auto-note").textContent = bo.detected
-      ? `Auto-detected Brawl Online ${bo.version || ""} installation.`
-      : "Brawl Online not found in default AppData folder; fill paths manually.";
+
+  const isEm = kind === "emissary_recomp";
+  document.getElementById("fields-dolphin").style.display = isEm ? "none" : "block";
+  document.getElementById("fields-emissary").style.display = isEm ? "block" : "none";
+  document.getElementById("btn-run-hw").textContent = isEm
+    ? "Start EmissaryRecomp Lag Test"
+    : "Start Project+ Lag Test";
+
+  if (isEm) {
+    const d = pathDrafts.emissary_recomp;
+    document.getElementById("in-em-exe").value = d.exe;
+    document.getElementById("in-em-userdir").value = d.userdir;
+    document.getElementById("in-em-game").value = d.game;
+    document.getElementById("in-em-sd").value = d.sd;
+    const em = appInfo && appInfo.emissary_recomp;
+    document.getElementById("bo-auto-note").textContent = (em && em.detected)
+      ? `Auto-detected EmissaryRecomp ${em.version || ""} (zero-copy hard links + read-only game/DATA).`
+      : "EmissaryRecomp not found in Brawl Online netplay folder; fill paths manually.";
   } else {
-    document.getElementById("bo-auto-note").textContent =
-      "Specify paths for your standalone Project+ Dolphin build (Dolphin.exe, Project+ Launcher.dol, User dir, Brawl ISO, sd.raw).";
+    const d = pathDrafts[kind] || pathDrafts.project_plus;
+    document.getElementById("in-dolphin").value = d.dolphin;
+    document.getElementById("in-launcher").value = d.launcher;
+    document.getElementById("in-userdir").value = d.userdir;
+    document.getElementById("in-iso").value = d.iso;
+    document.getElementById("in-sd").value = d.sd;
+    if (kind === "brawl_online") {
+      const bo = appInfo && appInfo.brawl_online;
+      document.getElementById("bo-auto-note").textContent = (bo && bo.detected)
+        ? `Auto-detected Brawl Online ${bo.version || ""} Dolphin installation.`
+        : "Brawl Online not found in default AppData folder; fill paths manually.";
+    } else {
+      document.getElementById("bo-auto-note").textContent =
+        "Specify paths for your standalone Project+ Dolphin build (Dolphin.exe, Project+ Launcher.dol, User dir, Brawl ISO, sd.raw).";
+    }
   }
   runAudit();
 }
@@ -924,6 +1018,27 @@ function onCrtSelectChange() {
 async function initApp() {
   try {
     appInfo = await apiGet("/api/info");
+    if (appInfo && appInfo.brawl_online) {
+      const bo = appInfo.brawl_online;
+      pathDrafts.brawl_online = {
+        dolphin: bo.dolphin_exe || "",
+        launcher: bo.launcher_dol || "",
+        userdir: bo.user_dir || "",
+        iso: bo.brawl_iso || "",
+        sd: bo.sd_raw || "",
+      };
+    }
+    if (appInfo && appInfo.emissary_recomp) {
+      const em = appInfo.emissary_recomp;
+      pathDrafts.emissary_recomp = {
+        exe: em.dolphin_exe || "",
+        userdir: em.user_dir || "",
+        game: em.emissary_game_dir || "",
+        sd: em.sd_raw || "",
+        online_user_dir: em.online_user_dir || "",
+      };
+    }
+    populateStagePresets();
     setInstallKind("brawl_online");
     await refreshRuns();
   } catch (err) {
@@ -932,15 +1047,34 @@ async function initApp() {
 }
 
 async function runAudit() {
+  const seq = ++auditSeq;
   const tbody = document.getElementById("audit-tbody");
+  const body = installKind === "emissary_recomp"
+    ? {
+        kind: installKind,
+        user_dir: document.getElementById("in-em-userdir").value.trim(),
+        emissary_game_dir: document.getElementById("in-em-game").value.trim(),
+        online_user_dir: pathDrafts.emissary_recomp.online_user_dir || "",
+      }
+    : {
+        kind: installKind,
+        user_dir: document.getElementById("in-userdir").value.trim(),
+      };
+  if (installKind === "project_plus" && !body.user_dir) {
+    document.getElementById("audit-meta").textContent = "";
+    document.getElementById("audit-summary-pills").innerHTML = '<span class="badge b-info">ENTER PATH</span>';
+    const chip = document.getElementById("nav-audit-chip");
+    chip.style.display = "none";
+    tbody.innerHTML = '<tr><td colspan="6" style="color:var(--muted);">Enter your standalone Project+ Dolphin User directory above, then click Re-Audit Setup.</td></tr>';
+    return;
+  }
   tbody.innerHTML = '<tr><td colspan="6" style="color:var(--muted);">Running read-only setup audit...</td></tr>';
   try {
-    const rep = await apiPost("/api/audit", {
-      kind: installKind,
-      user_dir: document.getElementById("in-userdir").value.trim(),
-    });
+    const rep = await apiPost("/api/audit", body);
+    if (seq !== auditSeq) return;
     renderAudit(rep);
   } catch (err) {
+    if (seq !== auditSeq) return;
     document.getElementById("audit-meta").textContent = "";
     document.getElementById("audit-summary-pills").innerHTML = '<span class="badge b-warn">UNAVAILABLE</span>';
     tbody.innerHTML = `<tr><td colspan="6" style="color:var(--warn);">${esc(err.message)}</td></tr>`;
@@ -964,8 +1098,16 @@ function renderAudit(rep) {
   else if (counts.warn) { chip.className = "badge b-warn"; chip.textContent = `${counts.warn} WARN`; }
   else { chip.className = "badge b-pass"; chip.textContent = "OK"; }
 
-  document.getElementById("audit-meta").textContent =
-    `${rep.install_kind} ${rep.dolphin_version || ""} | GFX: ${rep.gfx_backend} | Audio: ${rep.audio_backend} | Online Delay: ${rep.online_input_delay_label} | User: ${rep.user_dir}`;
+  if (rep.install_kind === "emissary_recomp") {
+    const interpStr = (num(rep.frame_interpolation_fps, 0) <= 0)
+      ? "Off (60 FPS)"
+      : `${rep.frame_interpolation_fps} FPS (${rep.frame_interpolation_mode})`;
+    document.getElementById("audit-meta").textContent =
+      `emissary_recomp ${rep.dolphin_version || ""} | GFX: ${rep.gfx_backend} | Display: ${rep.display_mode} | V-Sync: ${rep.vsync_mode} | Interp: ${interpStr} | Online Delay: ${rep.online_input_delay_label} | UserData: ${rep.user_dir}`;
+  } else {
+    document.getElementById("audit-meta").textContent =
+      `${rep.install_kind} ${rep.dolphin_version || ""} | GFX: ${rep.gfx_backend} | Audio: ${rep.audio_backend} | Online Delay: ${rep.online_input_delay_label} | User: ${rep.user_dir}`;
+  }
 
   const tbody = document.getElementById("audit-tbody");
   tbody.innerHTML = (rep.findings || []).map(f => {
@@ -1016,16 +1158,22 @@ async function checkAdapter(mock) {
 }
 
 async function startRun(isMock) {
+  saveCurrentKindDraft();
   const crtPreset = document.getElementById("sel-crt").value;
+  const parsedCrt = parseFloat(document.getElementById("in-crt-ms").value);
+  const isEm = installKind === "emissary_recomp";
   const payload = {
     kind: installKind,
-    dolphin_exe: document.getElementById("in-dolphin").value.trim(),
-    launcher_dol: document.getElementById("in-launcher").value.trim(),
-    user_dir: document.getElementById("in-userdir").value.trim(),
-    brawl_iso: document.getElementById("in-iso").value.trim(),
-    sd_raw: document.getElementById("in-sd").value.trim(),
+    stage_preset: document.getElementById("sel-stage").value,
+    dolphin_exe: document.getElementById(isEm ? "in-em-exe" : "in-dolphin").value.trim(),
+    launcher_dol: isEm ? "" : document.getElementById("in-launcher").value.trim(),
+    user_dir: document.getElementById(isEm ? "in-em-userdir" : "in-userdir").value.trim(),
+    brawl_iso: isEm ? "" : document.getElementById("in-iso").value.trim(),
+    emissary_game_dir: isEm ? document.getElementById("in-em-game").value.trim() : "",
+    online_user_dir: isEm ? (pathDrafts.emissary_recomp.online_user_dir || "") : "",
+    sd_raw: document.getElementById(isEm ? "in-em-sd" : "in-sd").value.trim(),
     crt_preset: crtPreset,
-    crt_reference_ms: parseFloat(document.getElementById("in-crt-ms").value) || 74.9,
+    crt_reference_ms: Number.isFinite(parsedCrt) ? parsedCrt : 74.9,
     auto_boot: document.getElementById("chk-autoboot").checked,
     use_variance_reduction: document.getElementById("chk-varred").checked,
     await_button_press: document.getElementById("chk-await").checked,
@@ -1173,15 +1321,19 @@ async function loadRun(filename) {
 }
 
 async function onCompareChange() {
+  const seq = ++compareSeq;
   const fn = document.getElementById("sel-compare").value;
   try {
     if (!fn) {
       compareReport = null;
     } else {
-      compareReport = await apiGet("/api/runs/" + encodeURIComponent(fn));
+      const rep = await apiGet("/api/runs/" + encodeURIComponent(fn));
+      if (seq !== compareSeq) return;
+      compareReport = rep;
     }
     renderResults();
   } catch (err) {
+    if (seq !== compareSeq) return;
     compareReport = null;
     document.getElementById("sel-compare").value = "";
     alert("Could not load comparison run: " + err.message);

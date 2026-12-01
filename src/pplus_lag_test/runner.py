@@ -1,14 +1,17 @@
-"""Isolated Dolphin session manager and end-to-end lag-test orchestrator.
+"""Isolated Dolphin / EmissaryRecomp session manager and end-to-end lag-test orchestrator.
 
-Creates a lightweight temporary Dolphin User directory that inherits the user's
+Creates a lightweight temporary user/runtime directory that inherits the user's
 real graphics/audio/shader configuration while pointing read-only at their
-existing ``sd.raw`` (avoiding a 2 GB SD image copy) and installing the Project+
-3.2.1 lag-test ``[OnFrame]`` GameSettings INI files.
+existing ``sd.raw`` and extracted disc files (never duplicating multi-GB assets)
+and installing the Project+ 3.2.1 lag-test payload (via Dolphin ``[OnFrame]``
+or EmissaryRecomp ``UserData/Codes/RSBE01.gct``).
 """
 
 from __future__ import annotations
 
 import json
+import math
+import os
 import re
 import shutil
 import subprocess
@@ -32,10 +35,20 @@ from .analysis import (
 from .config_audit import (
     AuditReport,
     DolphinInstall,
+    _strip_toml_comment,
     audit_dolphin_setup,
+    audit_emissary_setup,
     detect_brawl_online_install,
+    detect_emissary_recomp_install,
+    resolve_emissary_metadata,
 )
-from .payload import write_rsbe01_ini
+from .payload import (
+    DEFAULT_STAGE_PRESET,
+    parse_gecko_codelist_limit,
+    patch_gct_bytes,
+    resolve_stage_preset,
+    write_rsbe01_ini,
+)
 from .usb_protocol import (
     AdapterCapture,
     AdapterClient,
@@ -101,6 +114,74 @@ def _copy_if_exists(src: Path, dst: Path, *, ignore_names: tuple[str, ...] = ())
         shutil.copytree(src, dst, dirs_exist_ok=True, ignore=ignore)
 
 
+def _set_toml_values(text: str, updates: dict[str, dict[str, str]]) -> str:
+    """Update ``key = value`` entries inside TOML ``[section]`` blocks without losing other settings."""
+    clean_text = text.lstrip("\ufeff")
+    lines = clean_text.splitlines()
+    for section, kv in updates.items():
+        out: list[str] = []
+        current = ""
+        header_idx: int | None = None
+        for ln in lines:
+            stripped = _strip_toml_comment(ln).strip()
+            m_sec = re.match(r"^\[([^\[\]]+)\]$", stripped)
+            if m_sec:
+                current = m_sec.group(1).strip()
+                if current == section and header_idx is None:
+                    header_idx = len(out)
+                out.append(ln)
+                continue
+            if stripped.startswith("[[") and stripped.endswith("]]"):
+                current = ""
+                out.append(ln)
+                continue
+            if current == section and "=" in stripped:
+                raw_key = stripped.split("=", 1)[0].strip()
+                norm_key = raw_key.strip('"').strip("'")
+                if norm_key in kv:
+                    continue
+            out.append(ln)
+        if header_idx is None:
+            if out and out[-1].strip():
+                out.append("")
+            header_idx = len(out)
+            out.append(f"[{section}]")
+        out[header_idx + 1 : header_idx + 1] = [f"{k} = {v}" for k, v in kv.items()]
+        lines = out
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def _hardlink_or_link(src: Path, dst: Path, *, allow_copy_max_bytes: int = 0) -> None:
+    """Link ``src`` to ``dst`` with zero extra disk usage for large files.
+
+    Prefers ``os.link`` (hard link). For small files (<= ``allow_copy_max_bytes``)
+    falls back to ``shutil.copy2``. For large files (such as 2 GB ``sd.raw`` or
+    ~200 MB engine DLLs), tries ``os.symlink`` before raising a clear error so
+    multi-GB assets are never silently duplicated.
+    """
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.exists() or dst.is_symlink():
+        dst.unlink()
+    try:
+        os.link(src, dst)
+        return
+    except OSError as link_err:
+        size = src.stat().st_size
+        if size <= allow_copy_max_bytes:
+            shutil.copy2(src, dst)
+            return
+        try:
+            os.symlink(src.resolve(), dst)
+            return
+        except OSError as sym_err:
+            raise OSError(
+                f"Cannot zero-copy link large file {src.name} ({size / (1024 * 1024):.0f} MiB) "
+                f"into temporary runtime dir {dst.parent}: hard link failed ({link_err}) and "
+                f"symlink failed ({sym_err}). Set TEMP/TMP on the same drive as EmissaryRecomp "
+                "to avoid duplicating multi-GB files."
+            ) from sym_err
+
+
 def prepare_isolated_user_dir(
     source_user_dir: Path | None,
     target_user_dir: Path,
@@ -108,6 +189,7 @@ def prepare_isolated_user_dir(
     launcher_dol: Path,
     brawl_iso: Path,
     sd_raw: Path,
+    stage_preset: str = DEFAULT_STAGE_PRESET,
     use_real_adapter: bool = True,
     auto_boot: bool = True,
     suppress_pause: bool = True,
@@ -177,10 +259,157 @@ def prepare_isolated_user_dir(
     write_rsbe01_ini(
         target_user_dir,
         launcher_path=launcher_dol,
+        stage_preset=stage_preset,
         auto_boot=auto_boot,
         suppress_pause=suppress_pause,
     )
     return target_user_dir
+
+
+def prepare_isolated_emissary_dir(
+    emissary_exe: Path,
+    source_user_dir: Path,
+    target_root: Path,
+    *,
+    emissary_game_dir: Path,
+    sd_raw: Path,
+    stage_preset: str = DEFAULT_STAGE_PRESET,
+    use_real_adapter: bool = True,
+    auto_boot: bool = True,
+    suppress_pause: bool = True,
+) -> tuple[Path, Path, dict[str, str]]:
+    """Populate a zero-copy isolated EmissaryRecomp runtime folder for a lag test.
+
+    Hard-links the executable, DLLs/shared libs, and 2 GB ``sd.raw`` (never
+    duplicating the 7+ GB extracted disc or 2 GB SD card), points ``Config.toml``
+    ``dvd_root`` read-only at ``emissary_game_dir``, injects the lag-test Gecko
+    codes into the temporary ``UserData/Codes/RSBE01.gct``, and enables volatile
+    in-memory SD writes (``BRAWL_SD_VOLATILE_WRITES=1``).
+    """
+    src_prog_dir = emissary_exe.resolve().parent
+    recomp_dir = target_root / "recomp"
+    recomp_dir.mkdir(parents=True, exist_ok=True)
+    online_core = target_root / "online_core"
+    (online_core / "Config").mkdir(parents=True, exist_ok=True)
+
+    # Hard-link binaries and shared libraries (zero disk bloat)
+    small_fallback = 50 * 1024 * 1024  # <= 50 MiB small support files may copy if cross-device
+    _hardlink_or_link(emissary_exe, recomp_dir / emissary_exe.name, allow_copy_max_bytes=small_fallback)
+    for fname in ("dsp_coef.bin", "cacert.pem", "initial_pipeline_cache.db"):
+        src = src_prog_dir / fname
+        if src.is_file():
+            _hardlink_or_link(src, recomp_dir / fname, allow_copy_max_bytes=small_fallback)
+    for pattern in ("*.dll", "*.so*"):
+        for lib in src_prog_dir.glob(pattern):
+            if lib.is_file():
+                _hardlink_or_link(lib, recomp_dir / lib.name, allow_copy_max_bytes=small_fallback)
+    for sub in ("Sys", "wii_bootstrap", "startup"):
+        if (src_prog_dir / sub).is_dir():
+            shutil.copytree(src_prog_dir / sub, recomp_dir / sub, dirs_exist_ok=True)
+
+    # portable.txt pins EmissaryRecomp to <recomp_dir>/UserData exclusively
+    (recomp_dir / "portable.txt").write_text(
+        "Isolated pplus-lag-test runtime.\n", encoding="utf-8", newline="\n"
+    )
+
+    ud = recomp_dir / "UserData"
+    (ud / "Codes").mkdir(parents=True, exist_ok=True)
+
+    # Hard-link 2 GB sd.raw (opened read-only via BRAWL_SD_VOLATILE_WRITES=1)
+    _hardlink_or_link(sd_raw, ud / "sd.raw", allow_copy_max_bytes=0)
+
+    # Copy small NAND (dereferencing any junction so the user's real save is untouched,
+    # while explicitly excluding sd.raw / *.raw so multi-GB SD cards are never duplicated)
+    if (source_user_dir / "NAND").is_dir():
+        shutil.copytree(
+            source_user_dir / "NAND",
+            ud / "NAND",
+            symlinks=False,
+            dirs_exist_ok=True,
+            ignore=shutil.ignore_patterns("sd.raw", "*.raw"),
+        )
+
+    # Copy warm shader/pipeline caches (~1-2 MB) and auto graphics API preference
+    src_cache = source_user_dir / "Cache"
+    if src_cache.is_dir():
+        (ud / "Cache").mkdir(parents=True, exist_ok=True)
+        for cache_name in ("pipeline_cache.bin", "shader_cache_d3d12.bin"):
+            cf = src_cache / cache_name
+            if cf.is_file():
+                shutil.copy2(cf, ud / "Cache" / cache_name)
+    auto_api_file = source_user_dir / "automatic-graphics-api.txt"
+    if auto_api_file.is_file():
+        shutil.copy2(auto_api_file, ud / "automatic-graphics-api.txt")
+
+    # Preserve the user's real Config.toml video/audio settings while pinning dvd_root read-only
+    src_cfg = source_user_dir / "Config.toml"
+    existing_cfg = src_cfg.read_text(encoding="utf-8-sig", errors="replace") if src_cfg.is_file() else ""
+    dvd_posix = str(emissary_game_dir.resolve()).replace("\\", "/")
+    updated_cfg = _set_toml_values(
+        existing_cfg,
+        {
+            "paths": {"dvd_root": json.dumps(dvd_posix)},
+        },
+    )
+    (ud / "Config.toml").write_text(updated_cfg, encoding="utf-8", newline="\n")
+
+    # Patch the isolated copy of UserData/Codes/RSBE01.gct with our lag-test Gecko codes
+    src_gct = source_user_dir / "Codes" / "RSBE01.gct"
+    if not src_gct.is_file():
+        raise FileNotFoundError(
+            f"Missing base Project+ GCT codeset at {src_gct}. Launch EmissaryRecomp once via "
+            "Brawl Online (or place RSBE01.gct in UserData/Codes) first."
+        )
+    src_gc_txt = source_user_dir / "Codes" / "gc.txt"
+    gc_txt_text = (
+        src_gc_txt.read_text(encoding="utf-8-sig", errors="replace") if src_gc_txt.is_file() else ""
+    )
+    max_gct_bytes = parse_gecko_codelist_limit(gc_txt_text) if gc_txt_text else None
+    patched_gct = patch_gct_bytes(
+        src_gct.read_bytes(),
+        stage_preset=stage_preset,
+        auto_boot=auto_boot,
+        suppress_pause=suppress_pause,
+        max_gct_bytes=max_gct_bytes,
+    )
+    (ud / "Codes" / "RSBE01.gct").write_bytes(patched_gct)
+    if gc_txt_text:
+        (ud / "Codes" / "gc.txt").write_text(gc_txt_text, encoding="utf-8", newline="\n")
+
+    # Minimal offline Brawl Online core config: GC adapter on all 4 ports, no Online/user.json
+    core_updates: dict[str, dict[str, str]] = {
+        "Analytics": {"Enabled": "False", "PermissionAsked": "True"},
+        "Core": (
+            {
+                "SIDevice0": "12",
+                "SIDevice1": "12",
+                "SIDevice2": "12",
+                "SIDevice3": "12",
+                "AdapterRumble0": "True",
+                "AdapterRumble1": "True",
+                "AdapterRumble2": "True",
+                "AdapterRumble3": "True",
+            }
+            if use_real_adapter
+            else {
+                "SIDevice0": "6",
+                "SIDevice1": "6",
+                "SIDevice2": "0",
+                "SIDevice3": "0",
+            }
+        ),
+    }
+    _update_ini_file(online_core / "Config" / "Dolphin.ini", core_updates)
+
+    env_overrides = {
+        "BRAWL_SD_VOLATILE_WRITES": "1",
+        "BRAWL_ONLINE_CORE": str(online_core.resolve()),
+    }
+    if not use_real_adapter:
+        env_overrides["SDL_JOYSTICK_HIDAPI_GAMECUBE"] = "0"
+        env_overrides["SDL_JOYSTICK_HIDAPI"] = "0"
+
+    return recomp_dir / emissary_exe.name, recomp_dir, env_overrides
 
 
 @dataclass
@@ -192,7 +421,10 @@ class RunOptions:
     user_dir: Path | None = None
     brawl_iso: Path | None = None
     sd_raw: Path | None = None
-    install_kind: str = "brawl_online"
+    emissary_game_dir: Path | None = None
+    online_user_dir: Path | None = None
+    install_kind: str = "brawl_online"  # "brawl_online", "emissary_recomp", or "project_plus"
+    stage_preset: str = DEFAULT_STAGE_PRESET
     output_dir: Path = Path("lag-test-results")
     crt_reference_ms: float = PPLUS_CRT_REFERENCE_ESTIMATE_MS
     crt_reference_label: str = "Est. P+ Wii + CRT (58.2 + 1f)"
@@ -206,17 +438,76 @@ class RunOptions:
 
 
 def resolve_install(opts: RunOptions) -> DolphinInstall:
-    """Merge explicit CLI overrides with auto-detected Brawl Online installation."""
-    detected = detect_brawl_online_install() if opts.install_kind == "brawl_online" else None
+    """Merge explicit CLI/GUI overrides with auto-detected Brawl Online or EmissaryRecomp install."""
+    if opts.install_kind == "brawl_online":
+        detected = detect_brawl_online_install()
+        use_meta = (
+            detected is not None
+            and (
+                opts.user_dir is None
+                or detected.user_dir is None
+                or opts.user_dir.resolve() == detected.user_dir.resolve()
+            )
+        )
+        settings_path = detected.launcher_settings_path if use_meta else None
+        if settings_path is None and opts.user_dir is not None:
+            resolved_u = opts.user_dir.resolve()
+            if resolved_u.parent.name.lower() == "netplay" and (resolved_u.parent.parent / "Settings").is_file():
+                settings_path = resolved_u.parent.parent / "Settings"
+        return DolphinInstall(
+            kind=opts.install_kind,
+            dolphin_exe=opts.dolphin_exe or (detected.dolphin_exe if detected else None),
+            launcher_dol=opts.launcher_dol or (detected.launcher_dol if detected else None),
+            user_dir=opts.user_dir or (detected.user_dir if detected else None),
+            brawl_iso=opts.brawl_iso or (detected.brawl_iso if detected else None),
+            sd_raw=opts.sd_raw or (detected.sd_raw if detected else None),
+            version=detected.version if use_meta else "",
+            launcher_settings_path=settings_path,
+        )
+    if opts.install_kind == "emissary_recomp":
+        detected = detect_emissary_recomp_install()
+        user_dir, em_ver, game_dir, online_ud, settings_path = resolve_emissary_metadata(
+            opts.user_dir,
+            opts.emissary_game_dir,
+            opts.online_user_dir,
+        )
+        same_as_detected = (
+            detected is not None
+            and (
+                opts.user_dir is None
+                or detected.user_dir is None
+                or opts.user_dir.resolve() == detected.user_dir.resolve()
+            )
+        )
+        return DolphinInstall(
+            kind="emissary_recomp",
+            dolphin_exe=opts.dolphin_exe or (detected.dolphin_exe if same_as_detected else None),
+            launcher_dol=None,
+            user_dir=user_dir,
+            brawl_iso=None,
+            sd_raw=opts.sd_raw
+            or (
+                (user_dir / "sd.raw")
+                if (user_dir is not None and (user_dir / "sd.raw").is_file())
+                else (detected.sd_raw if same_as_detected else None)
+            ),
+            version=em_ver,
+            launcher_settings_path=settings_path,
+            emissary_root=(
+                user_dir.resolve().parent
+                if user_dir is not None
+                else (detected.emissary_root if detected else None)
+            ),
+            emissary_game_dir=game_dir,
+            online_user_dir=online_ud,
+        )
     return DolphinInstall(
         kind=opts.install_kind,
-        dolphin_exe=opts.dolphin_exe or (detected.dolphin_exe if detected else None),
-        launcher_dol=opts.launcher_dol or (detected.launcher_dol if detected else None),
-        user_dir=opts.user_dir or (detected.user_dir if detected else None),
-        brawl_iso=opts.brawl_iso or (detected.brawl_iso if detected else None),
-        sd_raw=opts.sd_raw or (detected.sd_raw if detected else None),
-        version=detected.version if detected else "",
-        launcher_settings_path=detected.launcher_settings_path if detected else None,
+        dolphin_exe=opts.dolphin_exe,
+        launcher_dol=opts.launcher_dol,
+        user_dir=opts.user_dir,
+        brawl_iso=opts.brawl_iso,
+        sd_raw=opts.sd_raw,
     )
 
 
@@ -228,6 +519,7 @@ def build_report_from_capture(
     crt_reference_ms: float = PPLUS_CRT_REFERENCE_ESTIMATE_MS,
     crt_reference_label: str = "Est. P+ Wii + CRT (58.2 + 1f)",
     include_online_projections: bool = True,
+    stage_label: str = "selected stage",
     extra_notes: list[str] | None = None,
 ) -> FullLagReport:
     """Analyze all runs in an AdapterCapture and assemble a FullLagReport."""
@@ -246,6 +538,8 @@ def build_report_from_capture(
             configured_input_delay=audit.online_input_delay if audit else 0,
             rollback_present_pacing=audit.rollback_present_pacing if audit else True,
             crt_reference_ms=crt_reference_ms,
+            target_emulator=target_emulator,
+            stage_label=stage_label,
         )
         if (primary is not None and include_online_projections)
         else []
@@ -304,34 +598,132 @@ def run_lag_test(
     log: Callable[[str], None] = print,
 ) -> tuple[FullLagReport, Path, Path]:
     """Execute a complete Project+ lag test and write JSON + HTML reports."""
+    if not math.isfinite(opts.crt_reference_ms) or opts.crt_reference_ms <= 0.0:
+        raise ValueError(f"crt_reference_ms must be a positive finite number, got {opts.crt_reference_ms!r}")
+    preset = resolve_stage_preset(opts.stage_preset)
     install = resolve_install(opts)
+    is_emissary = install.kind == "emissary_recomp"
+    will_launch = not opts.skip_dolphin_launch and not opts.mock_adapter
 
-    # Validate required emulator/game paths BEFORE arming the physical USB adapter!
-    if not opts.skip_dolphin_launch and not opts.mock_adapter:
-        missing = [
-            name
-            for name, val in (
-                ("Dolphin executable", install.dolphin_exe),
-                ("Project+ Launcher .dol", install.launcher_dol),
-                ("Brawl ISO", install.brawl_iso),
-                ("sd.raw image", install.sd_raw),
-            )
-            if val is None or not val.is_file()
-        ]
-        if missing:
-            raise FileNotFoundError(
-                f"Cannot launch Dolphin - missing required paths: {', '.join(missing)}. "
-                "Pass them explicitly via CLI flags or install Brawl Online."
-            )
+    # Validate required emulator/game paths BEFORE preparing temp dirs or arming USB!
+    if will_launch:
+        if is_emissary:
+            missing_em = []
+            if install.dolphin_exe is None or not install.dolphin_exe.is_file():
+                missing_em.append("EmissaryRecomp executable (WiiCompiled.exe)")
+            if install.user_dir is None or not install.user_dir.is_dir():
+                missing_em.append("EmissaryRecomp UserData folder")
+            elif not (install.user_dir / "Codes" / "RSBE01.gct").is_file():
+                missing_em.append("EmissaryRecomp UserData/Codes/RSBE01.gct")
+            if install.emissary_game_dir is None or not install.emissary_game_dir.is_dir():
+                missing_em.append("Extracted Brawl disc folder (game/DATA)")
+            if install.sd_raw is None or not install.sd_raw.is_file():
+                missing_em.append("sd.raw image")
+            if missing_em:
+                raise FileNotFoundError(
+                    f"Cannot launch EmissaryRecomp - missing required paths: {', '.join(missing_em)}. "
+                    "Pass them explicitly via CLI flags or install EmissaryRecomp in Brawl Online."
+                )
+        else:
+            missing = [
+                name
+                for name, val in (
+                    ("Dolphin executable", install.dolphin_exe),
+                    ("Project+ Launcher .dol", install.launcher_dol),
+                    ("Brawl ISO", install.brawl_iso),
+                    ("sd.raw image", install.sd_raw),
+                )
+                if val is None or not val.is_file()
+            ]
+            if missing:
+                raise FileNotFoundError(
+                    f"Cannot launch Dolphin - missing required paths: {', '.join(missing)}. "
+                    "Pass them explicitly via CLI flags or install Brawl Online."
+                )
 
     audit: AuditReport | None = None
     if install.user_dir is not None and install.user_dir.is_dir():
-        audit = audit_dolphin_setup(
-            install.user_dir,
-            install_kind=install.kind,
-            dolphin_version=install.version,
-            launcher_settings_path=install.launcher_settings_path,
-        )
+        if is_emissary:
+            audit = audit_emissary_setup(
+                install.user_dir,
+                emissary_version=install.version,
+                emissary_game_dir=install.emissary_game_dir,
+                online_user_dir=install.online_user_dir,
+                launcher_settings_path=install.launcher_settings_path,
+            )
+        else:
+            audit = audit_dolphin_setup(
+                install.user_dir,
+                install_kind=install.kind,
+                dolphin_version=install.version,
+                launcher_settings_path=install.launcher_settings_path,
+            )
+
+    # Prepare isolated temp runtime BEFORE arming the physical USB adapter so any
+    # GCT/hard-link/permission failure aborts cleanly without touching USB.
+    tmp_ctx: tempfile.TemporaryDirectory[str] | None = None
+    launch_cmd: list[str] | None = None
+    launch_cwd: str | None = None
+    launch_env: dict[str, str] | None = None
+    if will_launch:
+        tmp_prefix = "pplus-lag-test-emissary-" if is_emissary else "pplus-lag-test-"
+        tmp_ctx = tempfile.TemporaryDirectory(prefix=tmp_prefix, ignore_cleanup_errors=True)
+        try:
+            if is_emissary:
+                assert (
+                    install.dolphin_exe
+                    and install.user_dir
+                    and install.emissary_game_dir
+                    and install.sd_raw
+                )
+                log(
+                    f"Step 1/4: Preparing zero-copy EmissaryRecomp runtime "
+                    f"(stage: {preset.label}, volatile read-only sd.raw)..."
+                )
+                exe_path, recomp_dir, env_overrides = prepare_isolated_emissary_dir(
+                    install.dolphin_exe,
+                    install.user_dir,
+                    Path(tmp_ctx.name),
+                    emissary_game_dir=install.emissary_game_dir,
+                    sd_raw=install.sd_raw,
+                    stage_preset=preset.key,
+                    use_real_adapter=True,
+                    auto_boot=opts.auto_boot,
+                    suppress_pause=opts.suppress_pause,
+                )
+                launch_cmd = [str(exe_path)]
+                launch_cwd = str(recomp_dir)
+                launch_env = dict(os.environ)
+                launch_env.update(env_overrides)
+            else:
+                assert install.dolphin_exe and install.launcher_dol and install.brawl_iso and install.sd_raw
+                log(
+                    f"Step 1/4: Preparing isolated Dolphin User directory "
+                    f"(stage: {preset.label}, read-only sd.raw)..."
+                )
+                tmp_user = Path(tmp_ctx.name) / "User"
+                prepare_isolated_user_dir(
+                    install.user_dir,
+                    tmp_user,
+                    launcher_dol=install.launcher_dol,
+                    brawl_iso=install.brawl_iso,
+                    sd_raw=install.sd_raw,
+                    stage_preset=preset.key,
+                    use_real_adapter=True,
+                    auto_boot=opts.auto_boot,
+                    suppress_pause=opts.suppress_pause,
+                )
+                launch_cmd = [
+                    str(install.dolphin_exe),
+                    "-u",
+                    str(tmp_user),
+                    "-b",
+                    "-e",
+                    str(install.launcher_dol),
+                ]
+        except BaseException:
+            tmp_ctx.cleanup()
+            raise
 
     adapter: AdapterClient = (
         client
@@ -339,66 +731,48 @@ def run_lag_test(
         else (MockAdapterClient() if opts.mock_adapter else LibUsbAdapterClient())
     )
 
-    log("Step 1/4: Connecting to Lossless Adapter (RAM-only lag-test mode, zero flash writes)...")
-    adapter.connect()
     try:
-        static_info = adapter.get_static_data()
-        log(
-            f"  Adapter ready: board rev {static_info.board_revision_str}, "
-            f"lag-test firmware v{static_info.program_version_str}"
-        )
-        rt_cfg = LagTestRuntimeConfig(
-            dont_use_variance_reduction=0 if opts.use_variance_reduction else 1,
-            trigger_init_sequence_with_a_button_press=0,
-            milliseconds_to_wait_to_trigger_init_sequence=1000,
-            dont_turn_off_slippi_delay_during_test=0,
-            await_button_press_after_match_start=1 if opts.await_button_press else 0,
-        )
-        adapter.send_runtime_config(rt_cfg)
-        adapter.launch_lag_test()
-    finally:
-        # Release USB interface so Dolphin can open the GameCube adapter cleanly.
-        adapter.close()
-
-    if not opts.skip_dolphin_launch and not opts.mock_adapter:
-        assert install.dolphin_exe and install.launcher_dol and install.brawl_iso and install.sd_raw
-
-        log("Step 2/4: Preparing isolated Dolphin User directory (read-only sd.raw)...")
-        with tempfile.TemporaryDirectory(prefix="pplus-lag-test-") as td:
-            tmp_user = Path(td) / "User"
-            prepare_isolated_user_dir(
-                install.user_dir,
-                tmp_user,
-                launcher_dol=install.launcher_dol,
-                brawl_iso=install.brawl_iso,
-                sd_raw=install.sd_raw,
-                use_real_adapter=True,
-                auto_boot=opts.auto_boot,
-                suppress_pause=opts.suppress_pause,
-            )
-            cmd = [
-                str(install.dolphin_exe),
-                "-u",
-                str(tmp_user),
-                "-b",
-                "-e",
-                str(install.launcher_dol),
-            ]
+        log("Step 2/4: Connecting to Lossless Adapter (RAM-only lag-test mode, zero flash writes)...")
+        adapter.connect()
+        try:
+            static_info = adapter.get_static_data()
             log(
-                "Step 3/4: Launching Project+ Dolphin.\n"
-                "  1. Wait ~5s for the solid white screen, then ~6s for the boot-rumble handshake\n"
+                f"  Adapter ready: board rev {static_info.board_revision_str}, "
+                f"lag-test firmware v{static_info.program_version_str}"
+            )
+            rt_cfg = LagTestRuntimeConfig(
+                dont_use_variance_reduction=0 if opts.use_variance_reduction else 1,
+                trigger_init_sequence_with_a_button_press=0,
+                milliseconds_to_wait_to_trigger_init_sequence=1000,
+                dont_turn_off_slippi_delay_during_test=0,
+                await_button_press_after_match_start=1 if opts.await_button_press else 0,
+            )
+            adapter.send_runtime_config(rt_cfg)
+            adapter.launch_lag_test()
+        finally:
+            # Release USB interface so Dolphin / EmissaryRecomp can open the GameCube adapter cleanly.
+            adapter.close()
+
+        if will_launch and launch_cmd is not None:
+            emu_name = "Project+ EmissaryRecomp" if is_emissary else "Project+ Dolphin"
+            boot_hint = "~8s" if is_emissary else "~5s"
+            log(
+                f"Step 3/4: Launching {emu_name}.\n"
+                f"  1. Wait {boot_hint} for the solid white screen, then ~6s for the boot-rumble handshake\n"
                 "     and adapter init sequence to finish (screen may toggle black/white during init).\n"
                 "  2. Hold the back of the adapter (photodiode hole) against the vertical center of\n"
                 "     your display.\n"
                 "  3. Press the adapter button ONCE to start flashing (WARNING: screen flashes >10x/s;\n"
                 "     look away if photosensitive). Hold steady for 20+ seconds.\n"
                 "  4. Press the adapter button AGAIN to stop flashing and save the run.\n"
-                "  5. Close Dolphin to collect results and generate your JSON + HTML report."
+                f"  5. Close {emu_name} to collect results and generate your JSON + HTML report."
             )
-            proc = subprocess.Popen(cmd)
+            proc = subprocess.Popen(launch_cmd, cwd=launch_cwd, env=launch_env)
             try:
-                proc.wait()
-            except KeyboardInterrupt:
+                rc = proc.wait()
+                if rc != 0:
+                    log(f"  Note: {emu_name} exited with code {rc}; proceeding to collect adapter RAM results.")
+            except BaseException:
                 if proc.poll() is None:
                     proc.terminate()
                     try:
@@ -407,8 +781,14 @@ def run_lag_test(
                         proc.kill()
                         proc.wait(timeout=10)
                 raise
-    else:
-        log("Step 2-3/4: Skipping Dolphin launch (mock/dry-run mode).")
+        else:
+            log("Step 3/4: Skipping emulator launch (mock/dry-run mode).")
+    finally:
+        if tmp_ctx is not None:
+            try:
+                tmp_ctx.cleanup()
+            except OSError as exc:
+                log(f"  Warning: temporary runtime cleanup deferred ({exc}).")
 
     log("Step 4/4: Reclaiming Lossless Adapter and reading RAM results...")
     deadline = time.monotonic() + opts.reclaim_timeout_s
@@ -427,19 +807,26 @@ def run_lag_test(
             time.sleep(0.4)
 
     assert capture is not None
-    target_label = (
-        f"Brawl Online Dolphin {install.version}".strip()
-        if install.kind == "brawl_online"
-        else "Project+ Dolphin"
-    )
-    extra_notes = ["Mock adapter capture (offline dry-run)."] if opts.mock_adapter else []
+    if install.kind == "brawl_online":
+        target_label = f"Brawl Online Dolphin {install.version}".strip()
+    elif install.kind == "emissary_recomp":
+        target_label = f"EmissaryRecomp {install.version}".strip()
+    else:
+        target_label = "Project+ Dolphin"
+
+    extra_notes: list[str] = [
+        f"Stage preset: {preset.label} (stage {preset.stage_id:#04x}, ASL {preset.asl_mask:#06x})."
+    ]
+    if opts.mock_adapter:
+        extra_notes.append("Mock adapter capture (offline dry-run).")
     report = build_report_from_capture(
         capture,
         audit,
         target_emulator=target_label,
         crt_reference_ms=opts.crt_reference_ms,
         crt_reference_label=opts.crt_reference_label,
-        include_online_projections=(install.kind == "brawl_online"),
+        include_online_projections=(install.kind in ("brawl_online", "emissary_recomp")),
+        stage_label=preset.label,
         extra_notes=extra_notes,
     )
 

@@ -2,7 +2,7 @@
 
 This project uses two testing layers:
 
-1. **Host tests (`make check-host`):** Pure-Python unit tests under `tests/host/` with no emulator or USB adapter required (38 tests covering devkitPPC payload verification, INI generation, Brawl Online delay profiles and launcher detection, setup audit checks, RAM-only USB struct/safety invariants, latency math, nits calibration, physical diagnostics, mock end-to-end HTML reporting, and headless local GUI server / security / lifecycle watchdog tests in `test_gui.py`).
+1. **Host tests (`make check-host`):** Pure-Python unit tests under `tests/host/` with no emulator or USB adapter required (46 tests covering devkitPPC payload verification and stage/ASL patching, Dolphin INI merging, Gecko GCT stream-aware binary patching and `gc.txt` limits, TOML parsing, Brawl Online & EmissaryRecomp auto-detection and setup auditing, zero-copy hard-link runtime isolation, RAM-only USB struct/safety invariants, latency math, nits calibration, physical diagnostics, mock end-to-end HTML reporting, and headless local GUI server / security / lifecycle watchdog tests in `test_gui.py`).
 2. **Isolated Dolphin harness (`scripts/emu.py`, `scripts/harness.py`, `scripts/verify_payload.py`):** Drives Brawl Online's Dolphin build over its `--harness-port` JSON-over-TCP automation socket to verify the Project+ 3.2.1 lag-test payload live on D3D without touching your main Brawl Online user directory or physical GameCube/Lossless Adapter.
 
 ## Setup (`local.mk`)
@@ -23,7 +23,7 @@ Copy `local.mk.example` to `local.mk` (git-ignored) and fill in your local paths
 make check-host
 
 # Live headless D3D verification of the P+ 3.2.1 lag-test payload:
-# auto-boot -> FD -> rumble -> pause suppression -> A/X white/black -> 0-frame JumpSquat parity
+# auto-boot -> Battlefield Duel 64 (ASL 0x4000) -> rumble -> pause suppression -> A/X white/black -> 0-frame JumpSquat parity
 make verify-payload
 
 # Headless boot smoke test into stock Project+ 3.2.1 Training CSS

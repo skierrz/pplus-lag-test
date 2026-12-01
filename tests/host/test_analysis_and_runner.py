@@ -20,9 +20,11 @@ from pplus_lag_test.analysis import (  # noqa: E402
     load_capture_json,
     render_html_report,
 )
-from pplus_lag_test.config_audit import parse_ini  # noqa: E402
+from pplus_lag_test.config_audit import parse_ini, parse_toml  # noqa: E402
+from pplus_lag_test.payload import GCT_FOOTER, GCT_HEADER  # noqa: E402
 from pplus_lag_test.runner import (  # noqa: E402
     RunOptions,
+    prepare_isolated_emissary_dir,
     prepare_isolated_user_dir,
     run_lag_test,
 )
@@ -146,6 +148,131 @@ class AnalysisAndRunnerTests(unittest.TestCase):
         )
         with self.assertRaises(FileNotFoundError):
             run_lag_test(opts, client=TrackingClient(), log=lambda _: None)
+
+        opts_em = RunOptions(
+            install_kind="emissary_recomp",
+            dolphin_exe=Path("/nonexistent/WiiCompiled.exe"),
+            user_dir=Path("/nonexistent/UserData"),
+            emissary_game_dir=Path("/nonexistent/game/DATA"),
+            sd_raw=Path("/nonexistent/sd.raw"),
+            mock_adapter=False,
+            skip_dolphin_launch=False,
+        )
+        with self.assertRaises(FileNotFoundError):
+            run_lag_test(opts_em, client=TrackingClient(), log=lambda _: None)
+
+    def test_prepare_isolated_emissary_dir_hardlinks_and_patches_gct(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ver = root / "versions" / "v0.7.7"
+            ud = root / "UserData"
+            game = root / "game" / "DATA"
+            ver.mkdir(parents=True)
+            (ver / "Sys").mkdir()
+            (ver / "Sys" / "regions.txt").write_text("ok", encoding="utf-8")
+            (ud / "Codes").mkdir(parents=True)
+            (ud / "NAND").mkdir(parents=True)
+            (ud / "Cache").mkdir(parents=True)
+            game.mkdir(parents=True)
+
+            exe = ver / "WiiCompiled.exe"
+            dll = ver / "engine_usa.dll"
+            sd = ud / "sd.raw"
+            exe.write_bytes(b"exe_bytes")
+            dll.write_bytes(b"dll_bytes")
+            sd.write_bytes(b"sd_card_bytes")
+            (ud / "Cache" / "pipeline_cache.bin").write_bytes(b"cache")
+            (ud / "automatic-graphics-api.txt").write_text("direct3d12\n", encoding="utf-8")
+            # Place a fake sd.raw inside NAND to verify it is excluded from copytree
+            (ud / "NAND" / "sd.raw").write_bytes(b"DO_NOT_COPY_NAND_SD")
+            (ud / "NAND" / "save.bin").write_bytes(b"save")
+            (ud / "Config.toml").write_bytes(
+                (
+                    "\ufeff[paths] # user section comment\n"
+                    '"dvd_root" = "C:/old/path"\n'
+                    "[video]\n"
+                    'display_mode = "exclusive"\n'
+                    "frame_interpolation_fps = 180\n"
+                ).encode("utf-8")
+            )
+            base_gct = GCT_HEADER + b"\x04\x00\x10\x00\x60\x00\x00\x00" + GCT_FOOTER
+            (ud / "Codes" / "RSBE01.gct").write_bytes(base_gct)
+            (ud / "Codes" / "gc.txt").write_text(
+                "RSBE??:\ncodeliststart = 80566528\ncodelistend = 80580000\nhooktype = 7\n",
+                encoding="utf-8",
+            )
+
+            target = root / "isolated"
+            out_exe, recomp_dir, env = prepare_isolated_emissary_dir(
+                exe,
+                ud,
+                target,
+                emissary_game_dir=game,
+                sd_raw=sd,
+                stage_preset="training_greenscreen",
+                use_real_adapter=True,
+            )
+            # Zero-copy hard link verification (same inode / file index)
+            self.assertEqual(out_exe.stat().st_ino, exe.stat().st_ino)
+            self.assertEqual((recomp_dir / "engine_usa.dll").stat().st_ino, dll.stat().st_ino)
+            self.assertEqual((recomp_dir / "UserData" / "sd.raw").stat().st_ino, sd.stat().st_ino)
+            self.assertTrue((recomp_dir / "portable.txt").is_file())
+            self.assertEqual(env["BRAWL_SD_VOLATILE_WRITES"], "1")
+            self.assertTrue(Path(env["BRAWL_ONLINE_CORE"]).is_dir())
+
+            # Config.toml keeps user video settings while pinning read-only dvd_root without duplicate tables/keys
+            raw_cfg = (recomp_dir / "UserData" / "Config.toml").read_text(encoding="utf-8")
+            self.assertEqual(raw_cfg.count("[paths]"), 1)
+            self.assertEqual(raw_cfg.count("dvd_root"), 1)
+            cfg = parse_toml(recomp_dir / "UserData" / "Config.toml")
+            self.assertEqual(Path(cfg["paths"]["dvd_root"]).resolve(), game.resolve())
+            self.assertEqual(cfg["video"]["display_mode"], "exclusive")
+            self.assertEqual(cfg["video"]["frame_interpolation_fps"], 180)
+            # NAND excluded sd.raw while keeping save.bin, and copied automatic-graphics-api.txt
+            self.assertFalse((recomp_dir / "UserData" / "NAND" / "sd.raw").exists())
+            self.assertTrue((recomp_dir / "UserData" / "NAND" / "save.bin").is_file())
+            self.assertTrue((recomp_dir / "UserData" / "automatic-graphics-api.txt").is_file())
+
+            # Patched GCT contains training_greenscreen ASL/stage words and is larger than base
+            patched_gct = (recomp_dir / "UserData" / "Codes" / "RSBE01.gct").read_bytes()
+            self.assertGreater(len(patched_gct), len(base_gct))
+            self.assertIn(b"\x63\x25\x80\x00", patched_gct)
+            self.assertIn(b"\x38\x80\x00\x37", patched_gct)
+
+            # Core Dolphin.ini enables GC adapters + rumble and contains no user.json
+            core_ini = parse_ini(Path(env["BRAWL_ONLINE_CORE"]) / "Config" / "Dolphin.ini")
+            self.assertEqual(core_ini["Core"]["SIDevice0"], "12")
+            self.assertEqual(core_ini["Core"]["AdapterRumble0"], "True")
+            self.assertFalse((Path(env["BRAWL_ONLINE_CORE"]) / "Online" / "user.json").exists())
+
+    def test_run_lag_test_aborts_before_usb_when_gct_prep_fails(self):
+        class NeverTouchUsbClient(MockAdapterClient):
+            def connect(self) -> None:
+                raise AssertionError("USB adapter must not be connected if isolated runtime prep fails!")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            exe = root / "WiiCompiled.exe"
+            ud = root / "UserData"
+            game = root / "game" / "DATA"
+            sd = root / "sd.raw"
+            (ud / "Codes").mkdir(parents=True)
+            game.mkdir(parents=True)
+            exe.write_bytes(b"exe")
+            sd.write_bytes(b"sd")
+            # Corrupt GCT (bad header) triggers ValueError during isolated prep
+            (ud / "Codes" / "RSBE01.gct").write_bytes(b"\x00" * 16)
+            opts = RunOptions(
+                install_kind="emissary_recomp",
+                dolphin_exe=exe,
+                user_dir=ud,
+                emissary_game_dir=game,
+                sd_raw=sd,
+                mock_adapter=False,
+                skip_dolphin_launch=False,
+            )
+            with self.assertRaises(ValueError):
+                run_lag_test(opts, client=NeverTouchUsbClient(), log=lambda _: None)
 
     def test_mock_end_to_end_run_and_json_roundtrip(self):
         with tempfile.TemporaryDirectory() as td:

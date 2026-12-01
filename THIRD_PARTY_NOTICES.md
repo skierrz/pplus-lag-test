@@ -18,5 +18,6 @@ This repository does **not** redistribute any proprietary binaries, upstream emu
 
 - **Input Integrity Lossless Adapter Manager 2** - Proprietary freeware by Arte ([input-integrity.com](https://www.input-integrity.com/)). Obtain directly from Input Integrity.
 - **Brawl Online** - [github.com/sarahkittyy/brawlonline.net](https://github.com/sarahkittyy/brawlonline.net).
+- **EmissaryRecomp / BrawlRecompiled** - [github.com/kalomaze/EmissaryRecomp](https://github.com/kalomaze/EmissaryRecomp) (GPL-3.0, based on BrawlRecompiled). Not redistributed; users bring their own EmissaryRecomp installation and extracted Brawl disc files (BYOF).
 - **Project+ Dolphin** - [github.com/Project-Plus-Development-Team/Project-Plus-Dolphin](https://github.com/Project-Plus-Development-Team/Project-Plus-Dolphin).
 - **Project Slippi** - [github.com/project-slippi](https://github.com/project-slippi).

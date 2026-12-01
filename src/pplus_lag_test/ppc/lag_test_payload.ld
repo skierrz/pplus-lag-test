@@ -2,7 +2,7 @@
 ENTRY(_start)
 
 /* Verified RSBE01 rev 2 fixed DOL / resident sora_scene addresses */
-FN_SET_NEXT_SEQ_CONT   = 0x8002D644;
+FN_SET_NEXT_SEQ_CONT   = 0x8002D648;
 FN_INIT_SEL_CHAR_DATA  = 0x8004D010;
 FN_GET_ITEM_SWITCH     = 0x8004E5CC;
 FN_SQVSMELEE_SETUP     = 0x806DCE94;

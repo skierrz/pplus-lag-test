@@ -1,7 +1,8 @@
 # Project+ 3.2.1 (RSBE01 rev 2) Lossless Adapter Lag Test Payload
 #
 # Assembled at fixed unused MEM1 scratch space 0x80003900 and installed via
-# Dolphin [OnFrame] conditional patches in GameSettings/RSBE01.ini (zero SD
+# Dolphin [OnFrame] conditional patches (GameSettings/RSBE01.ini) or conditional
+# Wii Gecko codes appended to an isolated EmissaryRecomp RSBE01.gct (zero SD
 # card mutation).
 #
 # Runtime state block at 0x80003F80 (untouched by [OnFrame], zero-initialized):
@@ -13,10 +14,11 @@
 #   +0x14: u32 rumble_pulses   (count of PADControlMotor on-bursts issued)
 #
 # Four conditional hook sites (RSBE01 rev 2):
-#   1. 0x8002D640 (gfSceneManager::setNextSequence, orig 0x9421FFE0):
-#      b hook_set_next_seq       - boot straight into sqVsMelee
+#   1. 0x8002D644 (gfSceneManager::setNextSequence + 4, orig 0x7C0802A6 mflr r0):
+#      b hook_set_next_seq       - boot straight into sqVsMelee (placed +4 past
+#                                  prologue so Syringe hooks at 0x8002D640 stay intact)
 #   2. 0x806DCE28 (sqVsMelee::setNext state 15, resident sora_scene, orig 0x93AF0008):
-#      b hook_sqvsmelee_state15  - skip CSS/SSS -> 2P Human 99-stock infinite-time FD
+#      b hook_sqvsmelee_state15  - skip CSS/SSS -> 2P Human 99-stock infinite-time stage + ASL
 #   3. 0x80110310..0x80110314 (scMelee pause input check, orig 0x3CA08046, 0x38A5D908):
 #      li r3, 0; blr             - suppress pause against adapter setup macro
 #   4. 0x80023FE0 (bl GXCopyDisp in fn_80023ECC, orig 0x481CDD45):
@@ -29,12 +31,14 @@
 .equ G_GF_PAD_SYSTEM,       0x805A0040
 .equ G_GF_SCENE_MANAGER,    0x805A0060
 .equ G_GAME_GLOBAL,         0x805A00E0
+.equ ASL_BTN_MASK_ADDR,     0x800B9EA2 # P+ 3.2.1 Alt Stage Loader u16 button mask
 
 .equ GX_FIFO_HI,            0xCC00
 .equ GX_FIFO_LO,            0x8000
 
 .equ RUMBLE_HOLD_FRAMES,    120        # ~2.0 s boot-ready rumble pulse
-.equ STAGE_FD,              0x02       # Final Destination
+.equ STAGE_DEFAULT,         0x01       # Battlefield (with ASL MR -> Battlefield Duel 64)
+.equ STAGE_ASL_DEFAULT,     0x4000     # MR alt mask -> STGBATTLEFIELD_MR_BF_DUEL.pac
 .equ CHAR_MARIO,            0x00
 .equ CHAR_FOX,              0x07
 .equ VERSUS_STOCKS,         99         # 99 stocks (matches LAM2 Melee ruleset)
@@ -47,9 +51,11 @@
 _start:
 
 # ----------------------------------------------------------------------------
-# Hook 1: gfSceneManager::setNextSequence (0x8002D640)
+# Hook 1: gfSceneManager::setNextSequence + 4 (0x8002D644)
 # Args: r3 = gfSceneManager*, r4 = const char* seqName, r5 = int arg
-# Redirects sqBoot's first sequence transition to "sqVsMelee", arg = 0.
+# Placed at +4 (displacing `mflr r0`) so Syringe/PPOnline hooks installed at
+# 0x8002D640 relocate the original `stwu r1, -32(r1)` safely before jumping
+# here. Redirects sqBoot's first sequence transition to "sqVsMelee", arg = 0.
 # ----------------------------------------------------------------------------
 .globl hook_set_next_seq
 hook_set_next_seq:
@@ -80,7 +86,7 @@ hook_set_next_seq:
     li      r5, 0
 
 .Lseq_orig:
-    stwu    r1, -32(r1)                 # displaced original instruction at 0x8002D640
+    mflr    r0                          # displaced original instruction at 0x8002D644
     b       FN_SET_NEXT_SEQ_CONT
 
 # ----------------------------------------------------------------------------
@@ -90,9 +96,9 @@ hook_set_next_seq:
 #   r14 = 8 (state 8 -> scMemoryChange(0) -> state 9 scMelee),
 #   r15 = this, r22 = 0x805A0000, r25 = 0, r29 = 3, r30 = 1.
 # Configures 2P Human Versus (P1 Mario on GC Port 1, P2 Fox on GC Port 2),
-# 99 stocks, infinite time (0 min), no items, pause off, runs
-# sqVsMelee::setupMelee (0x806DCE94) with Final Destination (0x02), and
-# jumps to state 8 via 0x806DCE70.
+# 99 stocks, infinite time (0 min), no items, pause off, sets the P+ 3.2.1
+# Alt Stage Loader mask at 0x800B9EA2, runs sqVsMelee::setupMelee (0x806DCE94)
+# with the selected stage, and jumps to state 8 via 0x806DCE70.
 # ----------------------------------------------------------------------------
 .globl hook_sqvsmelee_state15
 hook_sqvsmelee_state15:
@@ -138,9 +144,20 @@ hook_sqvsmelee_state15:
     bl      FN_GET_ITEM_SWITCH
     stb     r25, 0x0000(r3)
 
-    # Call sqVsMelee::setupMelee(this, STAGE_FD)
+    # Set Project+ 3.2.1 Alt Stage Loader (ASL) u16 button mask at 0x800B9EA2.
+    # r25 == 0 here, so `ori r5, r25, imm16` encodes any unsigned 16-bit mask
+    # cleanly without sign extension and is directly patchable by payload.py.
+    lis     r11, ASL_BTN_MASK_ADDR@ha
+.globl patch_asl_mask
+patch_asl_mask:
+    ori     r5, r25, STAGE_ASL_DEFAULT
+    sth     r5, ASL_BTN_MASK_ADDR@l(r11)
+
+    # Call sqVsMelee::setupMelee(this, stage_id)
     mr      r3, r15
-    li      r4, STAGE_FD
+.globl patch_stage_id
+patch_stage_id:
+    li      r4, STAGE_DEFAULT
     bl      FN_SQVSMELEE_SETUP
 
     # Transition to state 8 (scMemoryChange(0) -> state 9 scMelee)

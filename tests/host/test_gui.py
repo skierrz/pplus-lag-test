@@ -160,6 +160,90 @@ class GuiServerTests(unittest.TestCase):
         info = json.loads(info_raw.decode("utf-8"))
         self.assertIn("crt_presets", info)
         self.assertIn("brawl_online", info)
+        self.assertIn("emissary_recomp", info)
+        self.assertIn("stage_presets", info)
+        self.assertEqual(info["default_stage_preset"], "battlefield_duel_64")
+        preset_keys = {p["key"] for p in info["stage_presets"]}
+        self.assertIn("battlefield_duel_64", preset_keys)
+        self.assertIn("training_greenscreen", preset_keys)
+
+    def test_emissary_audit_and_stage_preset_validation(self):
+        # Invalid stage preset returns HTTP 400
+        code_bad, _, _ = _http_req(
+            self.url + "api/run",
+            method="POST",
+            body={"mock": True, "kind": "emissary_recomp", "stage_preset": "invalid_stage"},
+            headers=self.csrf_headers,
+        )
+        self.assertEqual(code_bad, 400)
+
+        # Embedded NUL byte in path fields returns HTTP 400 (never 500)
+        code_nul1, _, _ = _http_req(
+            self.url + "api/audit",
+            method="POST",
+            body={"kind": "emissary_recomp", "user_dir": "C:\\bad\x00path"},
+            headers=self.csrf_headers,
+        )
+        self.assertEqual(code_nul1, 400)
+        code_nul2, _, _ = _http_req(
+            self.url + "api/run",
+            method="POST",
+            body={"mock": True, "kind": "emissary_recomp", "user_dir": "C:\\bad\x00path"},
+            headers=self.csrf_headers,
+        )
+        self.assertEqual(code_nul2, 400)
+
+        # EmissaryRecomp audit endpoint parses Config.toml cleanly
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            game = root / "game" / "DATA"
+            game.mkdir(parents=True)
+            ud = root / "UserData"
+            ud.mkdir(parents=True)
+            (ud / "Config.toml").write_text(
+                f'[paths]\ndvd_root = "{str(game).replace(chr(92), "/")}"\n'
+                '[video]\ndisplay_mode = "exclusive"\nvsync = "auto"\n'
+                'frame_interpolation_fps = 180\nframe_interpolation_mode = "predict"\n',
+                encoding="utf-8",
+            )
+            code_aud, _, raw_aud = _http_req(
+                self.url + "api/audit",
+                method="POST",
+                body={"kind": "emissary_recomp", "user_dir": str(ud)},
+                headers=self.csrf_headers,
+            )
+            self.assertEqual(code_aud, 200)
+            aud = json.loads(raw_aud.decode("utf-8"))
+            self.assertEqual(aud["install_kind"], "emissary_recomp")
+            self.assertEqual(aud["frame_interpolation_fps"], 180)
+            self.assertEqual(aud["frame_interpolation_mode"], "predict")
+
+        # Mock run targeting emissary_recomp + training_greenscreen succeeds
+        code_run, _, _ = _http_req(
+            self.url + "api/run",
+            method="POST",
+            body={
+                "mock": True,
+                "kind": "emissary_recomp",
+                "stage_preset": "training_greenscreen",
+            },
+            headers=self.csrf_headers,
+        )
+        self.assertEqual(code_run, 202)
+        deadline = time.monotonic() + 5.0
+        job = {}
+        while time.monotonic() < deadline:
+            _, _, jraw = _http_req(self.url + "api/job")
+            job = json.loads(jraw.decode("utf-8"))
+            if job["status"] in ("done", "error"):
+                break
+            time.sleep(0.05)
+        self.assertEqual(job["status"], "done", job)
+        _, _, draw = _http_req(self.url + f"api/runs/{job['result_filename']}")
+        detail = json.loads(draw.decode("utf-8"))
+        self.assertIn("EmissaryRecomp", detail["target_emulator"])
+        self.assertTrue(any("Training Greenscreen" in n for n in detail["notes"]))
+        self.assertTrue(len(detail["online_projections"]) >= 1)
 
     def test_csrf_origin_and_path_traversal_guards(self):
         # Missing CSRF token -> 403
