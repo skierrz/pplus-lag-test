@@ -154,10 +154,15 @@ def main() -> int:
             white0_luma = shots.mean_luma(white0_path)
             emu.h.call("pause")
             tel = read_telemetry(emu)
+            rumble_on = emu.h.call("rumble_status")
             emu.h.call("resume")
             print(f"[2] Initial telemetry: { {k: hex(v) for k, v in tel.items()} }")
+            print(f"[2b] Dolphin SI rumble_status (ON): {rumble_on}")
             assert tel["boot_redirected"] == 1, f"boot_redirected={tel['boot_redirected']}"
             assert tel["rumble_pulses"] >= 1, f"rumble did not fire: {tel}"
+            assert all(p["on"] and p["starts"] >= 1 for p in rumble_on["pads"]), (
+                f"expected SI rumble ON on all 4 ports, got {rumble_on}"
+            )
             assert tel["quad_draws"] >= 1, f"quad did not draw: {tel}"
             assert tel["quad_color"] == 0xFFFFFFFF, f"expected initial white, got {tel['quad_color']:#x}"
             print(f"[3] Initial white shot: {white0_path} mean_luma={white0_luma:.2f}")
@@ -255,11 +260,16 @@ def main() -> int:
             emu.advance(135)
             emu.h.call("pause")
             tel_end = read_telemetry(emu)
+            rumble_off = emu.h.call("rumble_status")
             emu.h.call("resume")
             print(f"[7] Post-rumble telemetry: { {k: hex(v) for k, v in tel_end.items()} }")
+            print(f"[7b] Dolphin SI rumble_status (OFF): {rumble_off}")
             assert tel_end["rumble_pulses"] == 120, f"expected 120 rumble frames, got {tel_end['rumble_pulses']}"
             assert tel_end["rumble_frames"] == 121, f"expected rumble_frames==121, got {tel_end['rumble_frames']}"
-            print("[7] Rumble stop PASS (pulsed 120 frames then cleanly stopped)")
+            assert all((not p["on"]) and p["starts"] >= 1 for p in rumble_off["pads"]), (
+                f"expected SI rumble OFF after 120 frames on all 4 ports, got {rumble_off}"
+            )
+            print("[7] Rumble stop PASS (SI motor ON->OFF cleanly verified on all 4 ports)")
 
         print("ALL LIVE PAYLOAD VERIFICATION CHECKS PASSED!")
         return 0

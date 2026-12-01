@@ -192,7 +192,7 @@ class RunOptions:
     output_dir: Path = Path("lag-test-results")
     crt_reference_ms: float = PPLUS_CRT_REFERENCE_ESTIMATE_MS
     crt_reference_label: str = "Est. P+ Wii + CRT (58.2 + 1f)"
-    await_button_press: bool = True
+    await_button_press: bool = False
     use_variance_reduction: bool = True
     mock_adapter: bool = False
     skip_dolphin_launch: bool = False
@@ -351,10 +351,15 @@ def run_lag_test(
                 str(install.launcher_dol),
             ]
             log(
-                "Step 3/4: Launching Project+ Dolphin. Wait for the solid white screen "
-                "(~5s), wait ~6s for the adapter setup rumble handshake, place the sensor "
-                "against the vertical center of your screen, press the adapter button to "
-                "run flashes, then close Dolphin when finished."
+                "Step 3/4: Launching Project+ Dolphin.\n"
+                "  1. Wait ~5s for the solid white screen, then ~6s for the boot-rumble handshake\n"
+                "     and adapter init sequence to finish (screen may toggle black/white during init).\n"
+                "  2. Hold the back of the adapter (photodiode hole) against the vertical center of\n"
+                "     your display.\n"
+                "  3. Press the adapter button ONCE to start flashing (WARNING: screen flashes >10x/s;\n"
+                "     look away if photosensitive). Hold steady for 20+ seconds.\n"
+                "  4. Press the adapter button AGAIN to stop flashing and save the run.\n"
+                "  5. Close Dolphin to collect results and generate your JSON + HTML report."
             )
             proc = subprocess.Popen(cmd)
             try:

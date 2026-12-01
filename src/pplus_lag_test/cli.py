@@ -153,7 +153,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         output_dir=Path(args.out_dir),
         crt_reference_ms=crt_ms,
         crt_reference_label=crt_label,
-        await_button_press=not args.auto_start_flashes,
+        await_button_press=args.await_button_after_match,
         use_variance_reduction=not args.no_variance_reduction,
         mock_adapter=args.mock,
         skip_dolphin_launch=args.mock,
@@ -209,7 +209,11 @@ def build_parser() -> argparse.ArgumentParser:
     s_run.add_argument("--crt-reference-ms", type=float, default=PPLUS_CRT_REFERENCE_ESTIMATE_MS)
     s_run.add_argument("--crt-reference-label", default="Est. P+ Wii + CRT (58.2 + 1f)")
     s_run.add_argument("--melee-crt", action="store_true")
-    s_run.add_argument("--auto-start-flashes", action="store_true", help="Do not wait for button press after match start")
+    s_run.add_argument(
+        "--await-button-after-match",
+        action="store_true",
+        help="Set awaitButtonPressAfterMatchStart=1 in adapter runtime config",
+    )
     s_run.add_argument("--no-variance-reduction", action="store_true")
     s_run.add_argument("--mock", action="store_true", help="Offline dry-run with synthetic adapter data (never opens USB)")
 

@@ -52,11 +52,11 @@ To target regular Project+ Dolphin instead of Brawl Online, pass `--kind project
 
 - **Verified in isolated headless Brawl Online Dolphin 0.2.16 (D3D backend, virtual GC controller, read-only `sd.raw`):**
   - Automatic power-on boot straight into Final Destination Training Mode (`scMelee`), Mario vs Fox (~5 seconds).
-  - Boot-ready rumble pulse counter (120 frames ON, clean stop at frame 121).
+  - Boot-ready rumble handshake delivered over Dolphin's SI bus (`rumble_status` verified `on=True, starts=1` on all 4 ports for 120 frames, then `on=False` at frame 121).
   - Pause suppression against `Start`, `Start+B`, and `L+R+A+Start`.
   - Edge-to-edge pure white (`mean_luma = 255.00`) and pure black (`mean_luma = 0.00`) output on both Port 1 and Port 2.
   - Exact 0-frame parity between Mario entering `JumpSquat` (`0x0A`) and the `X` black-to-white quad flip.
-- **Verified on host (`make check-host`):** 26 unit tests covering devkitPPC payload re-assembly match, GameSettings INI merging, Brawl Online delay profiles, setup auditor checks, 48-byte USB struct codecs, RAM-only request and direction allowlist enforcement, ring-buffer log parsing, latency math, duplicate-INI read-only safety, and HTML/SVG generation.
+- **Verified on host (`make check-host`):** 27 unit tests covering devkitPPC payload re-assembly match, GameSettings INI merging, Brawl Online delay profiles, setup auditor checks, 48-byte USB struct codecs, RAM-only request and direction allowlist enforcement, FIFO USB capture order, ring-buffer log parsing, latency math, duplicate-INI read-only safety, and HTML/SVG generation.
 - **Pending live hardware pass:** End-to-end USB photodiode run with a physical Lossless Adapter connected to Dolphin (RAM-only `bRequest` transfer test + real CRT baseline calibration on Wii hardware).
 
 ## Development & Testing

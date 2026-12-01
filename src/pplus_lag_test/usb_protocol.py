@@ -153,7 +153,7 @@ class LagTestRuntimeConfig:
     trigger_init_sequence_with_a_button_press: int = 0
     milliseconds_to_wait_to_trigger_init_sequence: int = 1000
     dont_turn_off_slippi_delay_during_test: int = 0
-    await_button_press_after_match_start: int = 1
+    await_button_press_after_match_start: int = 0
 
     def pack(self) -> bytes:
         return struct.pack(
@@ -518,42 +518,46 @@ class LibUsbAdapterClient:
     def collect_capture(self) -> AdapterCapture:
         self.require_lag_test_mode()
         static_data = self.get_static_data()
-        dyn_raw = self._ctrl(
-            BM_REQ_VENDOR_IN, REQ_GET_DYNAMIC_DATA, 0, 0, DynamicLagTesterData.STRUCT_SIZE
-        )
-        dynamic_data = DynamicLagTesterData.unpack(dyn_raw)
 
         count_raw = self._ctrl(BM_REQ_VENDOR_IN, REQ_GET_RUN_COUNT, 0, 0, 1)
         run_count = count_raw[0] if count_raw else 0
 
         runs: list[LagTestRunInfo] = []
         measures_by_run: list[list[int]] = []
-        for run_idx in range(run_count):
+        dynamic_data = DynamicLagTesterData(milli_per_sof=1.0, max_index=0, photo_config_id=0)
+
+        for _ in range(run_count):
+            # Stock firmware pops runs sequentially with wValue=0, wIndex=0:
+            # bRequest=28 (RunInfo) -> bRequest=32 (Measures) -> bRequest=31 (DynamicData).
             info_raw = self._ctrl(
                 BM_REQ_VENDOR_IN,
                 REQ_GET_RUN_INFO,
-                run_idx,
+                0,
                 0,
                 LagTestRunInfo.STRUCT_SIZE,
             )
             info = LagTestRunInfo.unpack(info_raw)
-            if not info.is_valid():
-                continue
-            runs.append(info)
             measures: list[int] = []
-            n = info.number_of_measures
-            for offset in range(0, n, 32):
-                batch = min(32, n - offset)
-                chunk = self._ctrl(
-                    BM_REQ_VENDOR_IN,
-                    REQ_GET_MEASURES,
-                    0,
-                    info.start_index + offset,
-                    batch * 2,
-                )
-                count_u16 = min(batch, len(chunk) // 2)
-                measures.extend(struct.unpack_from(f"<{count_u16}H", chunk, 0))
-            measures_by_run.append(measures)
+            n = max(info.number_of_measures, 0)
+            if info.is_valid():
+                for offset in range(0, n, 32):
+                    batch = min(32, n - offset)
+                    chunk = self._ctrl(
+                        BM_REQ_VENDOR_IN,
+                        REQ_GET_MEASURES,
+                        0,
+                        (info.start_index + offset) & 0xFFFF,
+                        batch * 2,
+                    )
+                    count_u16 = min(batch, len(chunk) // 2)
+                    measures.extend(struct.unpack_from(f"<{count_u16}H", chunk, 0))
+            dyn_raw = self._ctrl(
+                BM_REQ_VENDOR_IN, REQ_GET_DYNAMIC_DATA, 0, 0, DynamicLagTesterData.STRUCT_SIZE
+            )
+            dynamic_data = DynamicLagTesterData.unpack(dyn_raw)
+            if info.is_valid():
+                runs.append(info)
+                measures_by_run.append(measures)
 
         waveforms: list[list[int]] = []
         if dynamic_data.max_index > 0:

@@ -147,6 +147,67 @@ class UsbProtocolTests(unittest.TestCase):
         self.assertEqual(len(cap.waveforms), 4)
         self.assertEqual(len(cap.waveforms[0]), 600)
 
+    def test_libusb_collect_capture_fifo_transfer_order(self):
+        # Verify exact USB transfer sequence: 27 -> (28(0,0) -> 32 -> 31(0,0)) * N -> 29 -> 200
+        run0 = LagTestRunInfo(
+            start_index=0,
+            end_index=4,
+            delta10=-40,
+            delta60=-12,
+            delta90=8,
+            delta_count=4,
+            polling_rate=1000.0,
+            index_chart1=0,
+            index_chart2=1,
+            index_chart3=2,
+            index_chart4=3,
+            microseconds_between_adc_reads=100,
+            number_of_initial_iterations=2,
+            black_to_white=1,
+            total_length_of_an_initial_iteration_in_us=500000,
+            total_length_of_a_steady_state_iteration_in_us=150000,
+        )
+        dyn0 = DynamicLagTesterData(1.0, 4, 1)
+        st0 = StaticLagTesterData(0x0207, 0x0308, 0x05020000)
+        calls: list[tuple[int, int, int, int]] = []
+
+        class RecordingDev:
+            def ctrl_transfer(self, bm, req, val, idx, data_or_len, timeout=0):
+                calls.append((bm, req, val, idx))
+                if req == 42:
+                    return bytes([int(DeviceId.LAG_TEST_AUTO_MELEE)])
+                if req == 30:
+                    return st0.pack()
+                if req == 27:
+                    return bytes([1])
+                if req == 28:
+                    assert val == 0 and idx == 0
+                    return run0.pack()
+                if req == 32:
+                    return struct.pack("<4H", 310, 315, 320, 325)
+                if req == 31:
+                    assert val == 0 and idx == 0
+                    return dyn0.pack()
+                if req == 29:
+                    return struct.pack("<32H", *([1500] * 32))
+                if req == 200:
+                    return struct.pack("<II", 0, 0)
+                raise AssertionError(f"unexpected request {req}")
+
+        client = LibUsbAdapterClient()
+        client._dev = RecordingDev()
+        cap = client.collect_capture()
+        self.assertEqual(len(cap.runs), 1)
+        self.assertEqual(cap.measures_by_run, [[310, 315, 320, 325]])
+        self.assertEqual(len(cap.waveforms), 4)
+        self.assertEqual(len(cap.waveforms[0]), 4)
+        # Ensure 27 precedes 28, 28 precedes 32, and 32 precedes 31
+        reqs = [r for _, r, _, _ in calls]
+        self.assertLess(reqs.index(27), reqs.index(28))
+        self.assertLess(reqs.index(28), reqs.index(32))
+        self.assertLess(reqs.index(32), reqs.index(31))
+        self.assertLess(reqs.index(31), reqs.index(29))
+
 
 if __name__ == "__main__":
     unittest.main()
