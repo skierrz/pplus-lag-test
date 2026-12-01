@@ -4,10 +4,15 @@ This repository does **not** redistribute any proprietary binaries, upstream emu
 
 ## Code Provenance in This Repository
 
-- `scripts/harness.py`, `scripts/nav.py`, `scripts/emu.py`, `scripts/memdump.py`, `scripts/fatimage.py`, `scripts/fatls.py`, `scripts/fatput.py`, `scripts/sd-extract.py`, `scripts/shots.py`:
+- `src/pplus_lag_test/`:
+  - Original clean-room Python host tooling and PowerPC assembly payload authored for this project (GPL-3.0-or-later).
+  - Interoperates over USB with the stock RAM-only lag-test control requests of Input Integrity's Lossless Adapter (no firmware binaries or manager code copied or redistributed).
+  - Brawl Online delay profile thresholds and config defaults in `config_audit.py` match Brawl Online's open-source `GameplaySession.h` and `MainSettings.cpp` (`sarahkittyy/brawlonline.net`, GPL-3.0-or-later).
+  - RSBE01 rev 2 symbol addresses referenced in `ppc/lag_test_payload.s` and `ppc/lag_test_payload.ld` are verified against live Project+ 3.2.1 memory dumps and CC0 `doldecomp/brawl` symbol documentation.
+- `scripts/harness.py`, `scripts/nav.py`, `scripts/emu.py`, `scripts/verify_payload.py`, `scripts/memdump.py`, `scripts/fatimage.py`, `scripts/fatls.py`, `scripts/fatput.py`, `scripts/sd-extract.py`, `scripts/shots.py`:
   - Original Python automation and inspection tooling authored by skier (GPL-3.0-or-later), adapted across skier's public Project+ projects.
   - Speaks Brawl Online Dolphin's `--harness-port` JSON-over-TCP protocol (`sarahkittyy/brawlonline.net`).
-  - Character-select and stage-select memory offsets in `scripts/nav.py` were originally sourced from Brawl Online's `harness/ppharness/brawl.py` (which credits Orca for several addresses) and verified live on RSBE01 rev 2 / Project+ 3.2.1.
+  - Character-select, stage-select, and fighter-entry memory offsets in `scripts/nav.py` and `scripts/verify_payload.py` were sourced from Brawl Online's `harness/ppharness/brawl.py` (which credits Orca for several addresses) and verified live on RSBE01 rev 2 / Project+ 3.2.1.
 
 ## External Software Referenced (Not Redistributed)
 

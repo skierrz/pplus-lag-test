@@ -30,7 +30,9 @@ Thumbs.db
 desktop.ini
 .DS_Store
 
-# Python bytecode
+# Python bytecode and packaging
 __pycache__/
 *.pyc
 .pytest_cache/
+*.egg-info/
+lag-test-results/

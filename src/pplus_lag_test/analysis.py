@@ -1,0 +1,701 @@
+"""Latency statistics, Brawl Online delay projection, and standalone HTML report generation.
+
+Computes quantiles, outlier filtering, display pixel response time, attributable vs
+unattributed system latency breakdown, and Brawl Online offline/online comparisons
+from Lossless Adapter photodiode runs.
+"""
+
+from __future__ import annotations
+
+import html
+import json
+import math
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any, Sequence
+
+from .config_audit import (
+    FRAME_MS,
+    AuditReport,
+    brawl_online_delay_for_ping,
+    brawl_online_delay_label,
+)
+from .usb_protocol import (
+    AdapterCapture,
+    BinaryLogEntry,
+    DynamicLagTesterData,
+    LagTestRunInfo,
+    StaticLagTesterData,
+)
+
+# Reference constants
+GAME_QUANTIZATION_AVG_MS = FRAME_MS / 2.0  # ~8.342 ms (59.94 Hz uniform phase)
+GCC_POLL_OVERHEAD_MS = 0.26
+OUTLIER_WINDOW_MS = 30.0
+
+# Well-known Melee Console + CRT + Polling Drift Fix reference (50% vertical scanout)
+MELEE_CRT_REFERENCE_MS = 58.2
+# Estimated Brawl / Project+ offline Wii + CRT reference (+1 frame for Brawl's async
+# pad-thread queue relative to Melee on console; configurable via --crt-reference-ms).
+PPLUS_CRT_REFERENCE_ESTIMATE_MS = round(MELEE_CRT_REFERENCE_MS + FRAME_MS, 1)
+
+
+def linear_quantile(sorted_values: Sequence[float], q: float) -> float:
+    """Linearly interpolated quantile matching standard continuous quantile semantics."""
+    n = len(sorted_values)
+    if n == 0:
+        return 0.0
+    if n == 1:
+        return float(sorted_values[0])
+    q_clamped = min(1.0, max(0.0, float(q)))
+    pos = (n - 1) * q_clamped
+    lo = int(pos)
+    hi = lo + 1
+    if hi >= n:
+        return float(sorted_values[-1])
+    frac = pos - lo
+    return float(sorted_values[lo] * (1.0 - frac) + sorted_values[hi] * frac)
+
+
+@dataclass
+class RunAnalysis:
+    """Statistical summary of one Lossless Adapter photodiode measurement run."""
+
+    nb_measures: int
+    outliers_excluded: int
+    polling_rate_hz: float
+    black_to_white: bool
+    remanence_measured: bool
+    added_delay_frames: int
+    average10_ms: float
+    average60_ms: float
+    average80_ms: float
+    average90_ms: float
+    quantile01_ms: float
+    quantile1_ms: float
+    quantile10_ms: float
+    median_ms: float
+    quantile90_ms: float
+    quantile99_ms: float
+    quantile999_ms: float
+    response_0_80_ms: float
+    min_ms: float
+    max_ms: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class LagBreakdown:
+    """Decomposed latency budget for an offline Project+ Dolphin setup."""
+
+    measured_avg80_ms: float
+    refresh_hz: int
+    polling_rate_hz: float
+    game_quantization_ms: float
+    display_scanout_ms: float
+    pixel_response_ms: float
+    usb_polling_ms: float
+    gcc_controller_ms: float
+    added_delay_ms: float
+    attributable_total_ms: float
+    unattributed_system_ms: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class OnlineProjectionRow:
+    """Projected Brawl Online effective latency for one network/delay scenario."""
+
+    scenario: str
+    delay_frames: int
+    raw_added_delay_ms: float
+    projected_no_host_decode_ms: float
+    projected_with_host_decode_ms: float
+    present_pacing_range_ms: str
+    vs_crt_delta_ms: float
+    notes: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class FullLagReport:
+    """Complete analysis payload persisted to JSON and rendered to HTML."""
+
+    tool_version: str
+    target_emulator: str
+    crt_reference_ms: float
+    crt_reference_label: str
+    primary_run_index: int
+    run_analyses: list[RunAnalysis]
+    breakdown: LagBreakdown | None
+    online_projections: list[OnlineProjectionRow]
+    audit: AuditReport | None
+    capture: AdapterCapture | None = None
+    notes: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "tool_version": self.tool_version,
+            "target_emulator": self.target_emulator,
+            "crt_reference_ms": self.crt_reference_ms,
+            "crt_reference_label": self.crt_reference_label,
+            "primary_run_index": self.primary_run_index,
+            "run_analyses": [r.to_dict() for r in self.run_analyses],
+            "breakdown": self.breakdown.to_dict() if self.breakdown else None,
+            "online_projections": [p.to_dict() for p in self.online_projections],
+            "audit": self.audit.to_dict() if self.audit else None,
+            "capture": self.capture.to_dict() if self.capture else None,
+            "notes": self.notes,
+        }
+
+
+def analyze_run(
+    run_info: LagTestRunInfo,
+    measures_ticks: Sequence[int],
+    *,
+    added_delay_frames: int = 0,
+) -> RunAnalysis:
+    """Analyze one adapter run's raw ADC tick measurements."""
+    tick_ms = run_info.microseconds_between_adc_reads / 1000.0
+    delay_ms = added_delay_frames * FRAME_MS
+    count = min(max(run_info.number_of_measures, 0), len(measures_ticks))
+    if count <= 0:
+        return RunAnalysis(
+            nb_measures=0,
+            outliers_excluded=0,
+            polling_rate_hz=float(run_info.polling_rate),
+            black_to_white=bool(run_info.black_to_white),
+            remanence_measured=run_info.delta_count != 0,
+            added_delay_frames=added_delay_frames,
+            average10_ms=0.0,
+            average60_ms=0.0,
+            average80_ms=0.0,
+            average90_ms=0.0,
+            quantile01_ms=0.0,
+            quantile1_ms=0.0,
+            quantile10_ms=0.0,
+            median_ms=0.0,
+            quantile90_ms=0.0,
+            quantile99_ms=0.0,
+            quantile999_ms=0.0,
+            response_0_80_ms=0.0,
+            min_ms=0.0,
+            max_ms=0.0,
+        )
+
+    raw_ms = sorted(measures_ticks[i] * tick_ms + delay_ms for i in range(count))
+    med_raw = linear_quantile(raw_ms, 0.5)
+    filtered = [x for x in raw_ms if abs(x - med_raw) <= OUTLIER_WINDOW_MS]
+    outliers = len(raw_ms) - len(filtered)
+    if not filtered:
+        filtered = raw_ms
+        outliers = 0
+
+    avg80 = sum(filtered) / len(filtered)
+    rem = run_info.delta_count != 0
+    if rem:
+        avg10 = avg80 + (run_info.delta10 * tick_ms) / run_info.delta_count
+        avg60 = avg80 + (run_info.delta60 * tick_ms) / run_info.delta_count
+        avg90 = avg80 + (run_info.delta90 * tick_ms) / run_info.delta_count
+        # Extrapolate 0%->10% rise using Input Integrity's empirical 1/6 slope factor
+        # on the 10%->60% interval, then add 10%->80% directly.
+        resp_0_80 = max(0.0, (avg80 - avg10) + (avg60 - avg10) / 6.0)
+    else:
+        avg10 = avg60 = avg90 = 0.0
+        resp_0_80 = 0.0
+
+    return RunAnalysis(
+        nb_measures=len(filtered),
+        outliers_excluded=outliers,
+        polling_rate_hz=float(run_info.polling_rate),
+        black_to_white=bool(run_info.black_to_white),
+        remanence_measured=rem,
+        added_delay_frames=added_delay_frames,
+        average10_ms=avg10,
+        average60_ms=avg60,
+        average80_ms=avg80,
+        average90_ms=avg90,
+        quantile01_ms=linear_quantile(filtered, 0.001),
+        quantile1_ms=linear_quantile(filtered, 0.01),
+        quantile10_ms=linear_quantile(filtered, 0.10),
+        median_ms=linear_quantile(filtered, 0.50),
+        quantile90_ms=linear_quantile(filtered, 0.90),
+        quantile99_ms=linear_quantile(filtered, 0.99),
+        quantile999_ms=linear_quantile(filtered, 0.999),
+        response_0_80_ms=resp_0_80,
+        min_ms=filtered[0],
+        max_ms=filtered[-1],
+    )
+
+
+def compute_breakdown(
+    analysis: RunAnalysis,
+    *,
+    refresh_hz: int = 60,
+) -> LagBreakdown:
+    """Break measured average latency into known physical/emulation components."""
+    eff_refresh = max(refresh_hz, 1)
+    eff_poll = analysis.polling_rate_hz if analysis.polling_rate_hz > 1.0 else 1000.0
+    scanout_ms = 500.0 / eff_refresh
+    usb_poll_ms = 500.0 / eff_poll
+    delay_ms = analysis.added_delay_frames * FRAME_MS
+    attributable = (
+        GAME_QUANTIZATION_AVG_MS
+        + scanout_ms
+        + analysis.response_0_80_ms
+        + usb_poll_ms
+        + GCC_POLL_OVERHEAD_MS
+        + delay_ms
+    )
+    unattributed = analysis.average80_ms - attributable
+    return LagBreakdown(
+        measured_avg80_ms=analysis.average80_ms,
+        refresh_hz=eff_refresh,
+        polling_rate_hz=eff_poll,
+        game_quantization_ms=GAME_QUANTIZATION_AVG_MS,
+        display_scanout_ms=scanout_ms,
+        pixel_response_ms=analysis.response_0_80_ms,
+        usb_polling_ms=usb_poll_ms,
+        gcc_controller_ms=GCC_POLL_OVERHEAD_MS,
+        added_delay_ms=delay_ms,
+        attributable_total_ms=attributable,
+        unattributed_system_ms=unattributed,
+    )
+
+
+def build_brawl_online_projections(
+    offline_avg80_ms: float,
+    *,
+    configured_input_delay: int = 0,
+    rollback_present_pacing: bool = True,
+    crt_reference_ms: float = PPLUS_CRT_REFERENCE_ESTIMATE_MS,
+) -> list[OnlineProjectionRow]:
+    """Project effective Brawl Online latency from an offline P+ Dolphin measurement.
+
+    In Brawl Online's gameplay-rollback session (Gprb::Session) on a GameCube
+    adapter:
+      - Offline test runs at 0f added delay with Brawl's native pad queue.
+      - Online GekkoNet adds ``+D * 16.683 ms`` local input delay.
+      - Online GC ``PadsHostDecoded`` bypasses Brawl's async pad-thread queue,
+        saving up to ``-1f (-16.683 ms)`` relative to offline Brawl polling.
+      - Online ``RollbackPresentPacing = True`` adds ``0 to +8 ms`` adaptive
+        present hold (``0 ms`` when False or offline).
+    """
+    pacing_str = "0 to +8.0 ms (adaptive)" if rollback_present_pacing else "0.0 ms (disabled)"
+    rows: list[OnlineProjectionRow] = []
+
+    # Row 0: Offline (measured directly)
+    rows.append(
+        OnlineProjectionRow(
+            scenario="Offline Project+ Dolphin (measured directly)",
+            delay_frames=0,
+            raw_added_delay_ms=0.0,
+            projected_no_host_decode_ms=offline_avg80_ms,
+            projected_with_host_decode_ms=offline_avg80_ms,
+            present_pacing_range_ms="0.0 ms (offline)",
+            vs_crt_delta_ms=offline_avg80_ms - crt_reference_ms,
+            notes="Direct photodiode measurement on Final Destination with 0-frame payload parity.",
+        )
+    )
+
+    cfg_label = brawl_online_delay_label(configured_input_delay)
+    scenarios = [
+        (
+            f"Online - Low Ping (~40 ms RTT, {cfg_label})",
+            brawl_online_delay_for_ping(configured_input_delay, 40.0),
+            "Typical regional match (Normal Auto < ~73 ms ping = 1f delay).",
+        ),
+        (
+            f"Online - Mid Ping (~90 ms RTT, {cfg_label})",
+            brawl_online_delay_for_ping(configured_input_delay, 90.0),
+            "Cross-region match (Normal Auto 74 to 123 ms ping = 2f delay).",
+        ),
+        (
+            f"Online - High Ping (~140 ms RTT, {cfg_label})",
+            brawl_online_delay_for_ping(configured_input_delay, 140.0),
+            "Long-distance match (Normal Auto 124 to 173 ms ping = 3f delay).",
+        ),
+    ]
+
+    for label, d_frames, note in scenarios:
+        raw_add = d_frames * FRAME_MS
+        no_hd = offline_avg80_ms + raw_add
+        # PadsHostDecoded saves up to ~1 frame on GC adapters online
+        with_hd = offline_avg80_ms + (d_frames - 1) * FRAME_MS
+        rows.append(
+            OnlineProjectionRow(
+                scenario=label,
+                delay_frames=d_frames,
+                raw_added_delay_ms=raw_add,
+                projected_no_host_decode_ms=no_hd,
+                projected_with_host_decode_ms=with_hd,
+                present_pacing_range_ms=pacing_str,
+                vs_crt_delta_ms=with_hd - crt_reference_ms,
+                notes=note,
+            )
+        )
+    return rows
+
+
+def load_capture_json(path: Path) -> tuple[AdapterCapture, dict[str, Any]]:
+    """Load either a native ``pplus-lag-test`` JSON capture or an imported LAM2 v5 JSON file.
+
+    Returns ``(AdapterCapture, metadata_dict)``.
+    """
+    raw = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+
+    # Native pplus-lag-test JSON format
+    if "capture" in raw and isinstance(raw["capture"], dict):
+        cap = raw["capture"]
+        st = cap["static_data"]
+        dyn = cap["dynamic_data"]
+        runs = [LagTestRunInfo(**r) for r in cap.get("runs", [])]
+        core0 = [
+            BinaryLogEntry(
+                log_id=int(e["log_id"]),
+                timestamp_ms=int(e["timestamp_ms"]),
+                args=tuple(int(a) for a in e.get("args", ())),
+            )
+            for e in cap.get("core0_logs", [])
+        ]
+        core1 = [
+            BinaryLogEntry(
+                log_id=int(e["log_id"]),
+                timestamp_ms=int(e["timestamp_ms"]),
+                args=tuple(int(a) for a in e.get("args", ())),
+            )
+            for e in cap.get("core1_logs", [])
+        ]
+        return (
+            AdapterCapture(
+                static_data=StaticLagTesterData(
+                    bootloader_version_bcd=int(st["bootloader_version_bcd"]),
+                    board_revision_bcd=int(st["board_revision_bcd"]),
+                    lag_test_program_version_bcd=int(st["lag_test_program_version_bcd"]),
+                ),
+                dynamic_data=DynamicLagTesterData(
+                    milli_per_sof=float(dyn["milli_per_sof"]),
+                    max_index=int(dyn["max_index"]),
+                    photo_config_id=int(dyn["photo_config_id"]),
+                ),
+                runs=runs,
+                measures_by_run=[list(m) for m in cap.get("measures_by_run", [])],
+                waveforms=[list(w) for w in cap.get("waveforms", [])],
+                core0_logs=core0,
+                core1_logs=core1,
+            ),
+            {"source_format": "pplus_lag_test", "raw": raw},
+        )
+
+    # Imported LAM2 LagTestDataAndContexts-v5 JSON format
+    if "lagTestRunInfo" in raw and "measures" in raw:
+        st = raw.get("staticLagTesterData", {})
+        dyn = raw.get("dynamicLagTesterData", {})
+        r = raw["lagTestRunInfo"]
+        info = LagTestRunInfo(
+            start_index=int(r["startIndex"]),
+            end_index=int(r["endIndex"]),
+            delta10=int(r["delta10"]),
+            delta60=int(r["delta60"]),
+            delta90=int(r["delta90"]),
+            delta_count=int(r["deltaCount"]),
+            polling_rate=float(r["pollingRate"]),
+            index_chart1=int(r["indexChart1"]),
+            index_chart2=int(r["indexChart2"]),
+            index_chart3=int(r["indexChart3"]),
+            index_chart4=int(r["indexChart4"]),
+            microseconds_between_adc_reads=int(r["microsecondsBetweenAdcReads"]),
+            number_of_initial_iterations=int(r["numberOfInitialIterations"]),
+            black_to_white=int(r["blackToWhite"]),
+            total_length_of_an_initial_iteration_in_us=int(
+                r["totalLengthOfAnInitialIterationInUs"]
+            ),
+            total_length_of_a_steady_state_iteration_in_us=int(
+                r["totalLengthOfASteadyStateIterationInUs"]
+            ),
+        )
+        raw_measures = [int(v) for v in raw.get("measures", [])]
+        # In v5 single-run exports, measures[] is already sliced to this run (len == NumberOfMeasures)
+        if len(raw_measures) >= info.end_index and info.start_index > 0:
+            run_measures = raw_measures[info.start_index : info.end_index]
+        else:
+            run_measures = raw_measures[: info.number_of_measures]
+        waveforms = [
+            [int(v) for v in (m.get("data") or [])]
+            for m in raw.get("monitorResponses", [])
+            if isinstance(m, dict)
+        ]
+        return (
+            AdapterCapture(
+                static_data=StaticLagTesterData(
+                    bootloader_version_bcd=int(st.get("bootloaderVersionBcd", 0)),
+                    board_revision_bcd=int(st.get("boardRevisionBcd", 0)),
+                    lag_test_program_version_bcd=int(st.get("lagTestProgramVersionBcd", 0)),
+                ),
+                dynamic_data=DynamicLagTesterData(
+                    milli_per_sof=float(dyn.get("milliPerSoF", 1.0)),
+                    max_index=int(dyn.get("maxIndex", 0)),
+                    photo_config_id=int(dyn.get("photoConfigId", 0)),
+                ),
+                runs=[info],
+                measures_by_run=[run_measures],
+                waveforms=waveforms,
+            ),
+            {"source_format": "lam2_v5", "raw_context": raw.get("slippiInfo", {})},
+        )
+
+    raise ValueError(f"Unrecognized capture JSON format in {path}")
+
+
+def _render_waveform_svg(waveforms: Sequence[Sequence[int]], tick_us: int) -> str:
+    """Render an inline SVG photodiode luminance rise waveform chart."""
+    non_empty = [w for w in waveforms if len(w) >= 2]
+    if not non_empty:
+        return "<p class='muted'>No photodiode waveform data captured.</p>"
+
+    w_px, h_px = 760, 220
+    pad_l, pad_r, pad_t, pad_b = 52, 20, 18, 34
+    plot_w = w_px - pad_l - pad_r
+    plot_h = h_px - pad_t - pad_b
+
+    max_len = max(len(w) for w in non_empty)
+    all_vals = [v for w in non_empty for v in w]
+    vmin, vmax = min(all_vals), max(all_vals)
+    vspan = max(vmax - vmin, 1)
+    max_ms = (max_len - 1) * (tick_us / 1000.0)
+
+    colors = ("#38bdf8", "#a78bfa", "#34d399", "#fbbf24")
+    polylines: list[str] = []
+    for idx, series in enumerate(non_empty[:4]):
+        pts: list[str] = []
+        step = max(1, len(series) // 300)
+        for i in range(0, len(series), step):
+            x = pad_l + (i / max(max_len - 1, 1)) * plot_w
+            y = pad_t + plot_h - ((series[i] - vmin) / vspan) * plot_h
+            pts.append(f"{x:.1f},{y:.1f}")
+        col = colors[idx % len(colors)]
+        polylines.append(
+            f'<polyline fill="none" stroke="{col}" stroke-width="2" '
+            f'stroke-opacity="0.9" points="{" ".join(pts)}" />'
+        )
+
+    grid: list[str] = []
+    for g in range(5):
+        gy = pad_t + (g / 4.0) * plot_h
+        grid.append(
+            f'<line x1="{pad_l}" y1="{gy:.1f}" x2="{w_px - pad_r}" y2="{gy:.1f}" '
+            f'stroke="#334155" stroke-dasharray="3,3" />'
+        )
+    for t_idx in range(6):
+        gx = pad_l + (t_idx / 5.0) * plot_w
+        t_ms = (t_idx / 5.0) * max_ms
+        grid.append(
+            f'<line x1="{gx:.1f}" y1="{pad_t}" x2="{gx:.1f}" y2="{pad_t + plot_h}" '
+            f'stroke="#1e293b" />'
+        )
+        grid.append(
+            f'<text x="{gx:.1f}" y="{h_px - 10}" fill="#94a3b8" font-size="11" '
+            f'text-anchor="middle">{t_ms:.0f} ms</text>'
+        )
+
+    return (
+        f'<svg viewBox="0 0 {w_px} {h_px}" width="100%" style="max-width:{w_px}px;height:auto;'
+        f'background:#0f172a;border-radius:8px;border:1px solid #1e293b">'
+        + "".join(grid)
+        + "".join(polylines)
+        + f'<text x="14" y="{pad_t + plot_h / 2:.1f}" fill="#94a3b8" font-size="11" '
+        f'transform="rotate(-90 14 {pad_t + plot_h / 2:.1f})" text-anchor="middle">ADC Light</text>'
+        + "</svg>"
+    )
+
+
+def render_html_report(report: FullLagReport) -> str:
+    """Generate a self-contained HTML report with inline SVG charts and setup audit."""
+    esc = html.escape
+    primary = (
+        report.run_analyses[report.primary_run_index]
+        if report.run_analyses and 0 <= report.primary_run_index < len(report.run_analyses)
+        else None
+    )
+
+    summary_cards = ""
+    if primary is not None:
+        delta_crt = primary.average80_ms - report.crt_reference_ms
+        sign = "+" if delta_crt >= 0 else ""
+        unattr = (
+            f"{report.breakdown.unattributed_system_ms:+.2f} ms"
+            if report.breakdown is not None
+            else "n/a"
+        )
+        resp_big = f"{primary.response_0_80_ms:.2f} ms" if primary.remanence_measured else "n/a"
+        resp_sub = (
+            f"10%: {primary.average10_ms:.2f} | 60%: {primary.average60_ms:.2f} | 90%: {primary.average90_ms:.2f} ms"
+            if primary.remanence_measured
+            else "Remanence deltas not captured on this run"
+        )
+        summary_cards = f"""
+        <div class="grid">
+          <div class="card">
+            <div class="label">Measured Offline P+ Avg (80%)</div>
+            <div class="big">{primary.average80_ms:.2f} ms</div>
+            <div class="sub">Median {primary.median_ms:.2f} ms | n={primary.nb_measures} ({primary.outliers_excluded} outliers)</div>
+          </div>
+          <div class="card">
+            <div class="label">vs {esc(report.crt_reference_label)}</div>
+            <div class="big">{sign}{delta_crt:.2f} ms</div>
+            <div class="sub">Reference baseline: {report.crt_reference_ms:.1f} ms</div>
+          </div>
+          <div class="card">
+            <div class="label">Pixel Response (0% to 80%)</div>
+            <div class="big">{resp_big}</div>
+            <div class="sub">{resp_sub}</div>
+          </div>
+          <div class="card">
+            <div class="label">Unattributed System Lag</div>
+            <div class="big">{unattr}</div>
+            <div class="sub">Polling rate: {primary.polling_rate_hz:.1f} Hz</div>
+          </div>
+        </div>
+        """
+
+    quantile_rows = ""
+    if primary is not None:
+        quantile_rows = f"""
+        <h2>Latency Distribution (Primary Run)</h2>
+        <table>
+          <thead><tr><th>0.1%</th><th>1%</th><th>10%</th><th>50% (Median)</th><th>90%</th><th>99%</th><th>99.9%</th></tr></thead>
+          <tbody><tr>
+            <td>{primary.quantile01_ms:.2f} ms</td>
+            <td>{primary.quantile1_ms:.2f} ms</td>
+            <td>{primary.quantile10_ms:.2f} ms</td>
+            <td><strong>{primary.median_ms:.2f} ms</strong></td>
+            <td>{primary.quantile90_ms:.2f} ms</td>
+            <td>{primary.quantile99_ms:.2f} ms</td>
+            <td>{primary.quantile999_ms:.2f} ms</td>
+          </tr></tbody>
+        </table>
+        """
+
+    breakdown_html = ""
+    if report.breakdown is not None:
+        b = report.breakdown
+        breakdown_html = f"""
+        <h2>Latency Breakdown</h2>
+        <table>
+          <thead><tr><th>Component</th><th>Contribution</th><th>Notes</th></tr></thead>
+          <tbody>
+            <tr><td>59.94 Hz Game Frame Quantization</td><td>{b.game_quantization_ms:.2f} ms</td><td>Average half-frame phase (16.683 / 2)</td></tr>
+            <tr><td>Display Scanout ({b.refresh_hz} Hz, center)</td><td>{b.display_scanout_ms:.2f} ms</td><td>500 / {b.refresh_hz} Hz</td></tr>
+            <tr><td>Display Pixel Response (0% to 80%)</td><td>{b.pixel_response_ms:.2f} ms</td><td>Estimated from 10% / 60% / 80% thresholds</td></tr>
+            <tr><td>Adapter USB Polling ({b.polling_rate_hz:.0f} Hz)</td><td>{b.usb_polling_ms:.2f} ms</td><td>500 / {b.polling_rate_hz:.0f} Hz</td></tr>
+            <tr><td>GameCube Controller Overhead</td><td>{b.gcc_controller_ms:.2f} ms</td><td>Standard GCC wire baseline</td></tr>
+            <tr><td><strong>Unattributed System / Emulator / Display Processing</strong></td><td><strong>{b.unattributed_system_ms:+.2f} ms</strong></td><td>Measured total minus attributable budget</td></tr>
+          </tbody>
+        </table>
+        """
+
+    proj_html = ""
+    if report.online_projections:
+        rows = "".join(
+            f"<tr><td>{esc(p.scenario)}</td><td>{p.delay_frames}f</td>"
+            f"<td>{p.projected_with_host_decode_ms:.2f} ms</td>"
+            f"<td>{p.projected_no_host_decode_ms:.2f} ms</td>"
+            f"<td>{esc(p.present_pacing_range_ms)}</td>"
+            f"<td>{p.vs_crt_delta_ms:+.2f} ms</td>"
+            f"<td class='muted'>{esc(p.notes)}</td></tr>"
+            for p in report.online_projections
+        )
+        proj_html = f"""
+        <h2>Brawl Online Effective Latency Projections</h2>
+        <p class="muted">Brawl Online runs 0f added delay offline. Online GC matches enable host-decoded inputs (saving up to 1f vs Brawl's native async pad queue), add GekkoNet local delay by ping/profile, and optionally add 0 to 8 ms adaptive present pacing.</p>
+        <table>
+          <thead><tr><th>Scenario</th><th>Delay</th><th>Est. Online (w/ Host Decode)</th><th>Conservative (+D Raw)</th><th>Present Pacing</th><th>vs CRT Ref</th><th>Notes</th></tr></thead>
+          <tbody>{rows}</tbody>
+        </table>
+        """
+
+    waveform_html = ""
+    if report.capture is not None and report.capture.waveforms:
+        tick_us = (
+            report.capture.runs[report.primary_run_index].microseconds_between_adc_reads
+            if report.capture.runs and 0 <= report.primary_run_index < len(report.capture.runs)
+            else 100
+        )
+        waveform_html = (
+            "<h2>Photodiode Luminance Waveforms</h2>"
+            + _render_waveform_svg(report.capture.waveforms, tick_us)
+        )
+
+    audit_html = ""
+    if report.audit is not None:
+        badge_map = {"pass": "ok", "info": "info", "warn": "warn", "fail": "fail"}
+        rows = "".join(
+            f"<tr><td><span class='badge {badge_map.get(f.severity, 'info')}'>{esc(f.severity.upper())}</span></td>"
+            f"<td>{esc(f.category)}</td><td>{esc(f.setting)}</td>"
+            f"<td><code>{esc(f.actual)}</code></td><td><code>{esc(f.recommended)}</code></td>"
+            f"<td>{esc(f.message)}</td></tr>"
+            for f in report.audit.findings
+        )
+        audit_html = f"""
+        <h2>Setup Audit ({esc(report.audit.install_kind)} {esc(report.audit.dolphin_version)})</h2>
+        <table>
+          <thead><tr><th>Status</th><th>Area</th><th>Setting</th><th>Actual</th><th>Recommended</th><th>Details</th></tr></thead>
+          <tbody>{rows}</tbody>
+        </table>
+        """
+
+    notes_html = ""
+    if report.notes:
+        items = "".join(f"<li>{esc(n)}</li>" for n in report.notes)
+        notes_html = f"<h2>Notes</h2><ul>{items}</ul>"
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Project+ Lossless Adapter Lag Test Report</title>
+  <style>
+    :root {{ color-scheme: dark; }}
+    body {{ font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background: #020617; color: #e2e8f0; margin: 0; padding: 28px; line-height: 1.5; }}
+    .wrap {{ max-width: 1120px; margin: 0 auto; }}
+    h1 {{ margin: 0 0 6px; font-size: 1.7rem; color: #f8fafc; }}
+    h2 {{ margin: 28px 0 10px; font-size: 1.15rem; color: #cbd5e1; border-bottom: 1px solid #1e293b; padding-bottom: 6px; }}
+    .muted {{ color: #94a3b8; font-size: 0.92rem; }}
+    .grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; margin: 20px 0; }}
+    .card {{ background: #0f172a; border: 1px solid #1e293b; border-radius: 10px; padding: 16px; }}
+    .label {{ color: #94a3b8; font-size: 0.82rem; text-transform: uppercase; letter-spacing: 0.04em; }}
+    .big {{ font-size: 1.85rem; font-weight: 700; color: #38bdf8; margin: 4px 0; }}
+    .sub {{ color: #94a3b8; font-size: 0.85rem; }}
+    table {{ width: 100%; border-collapse: collapse; margin: 10px 0 18px; font-size: 0.9rem; background: #0f172a; border-radius: 8px; overflow: hidden; }}
+    th, td {{ text-align: left; padding: 9px 12px; border-bottom: 1px solid #1e293b; vertical-align: top; }}
+    th {{ background: #1e293b; color: #cbd5e1; font-weight: 600; }}
+    code {{ background: #1e293b; padding: 2px 5px; border-radius: 4px; font-size: 0.85em; }}
+    .badge {{ display: inline-block; padding: 2px 7px; border-radius: 4px; font-size: 0.75rem; font-weight: 700; }}
+    .ok {{ background: #064e3b; color: #6ee7b7; }}
+    .info {{ background: #1e3a8a; color: #93c5fd; }}
+    .warn {{ background: #78350f; color: #fcd34d; }}
+    .fail {{ background: #7f1d1d; color: #fca5a5; }}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>Project+ Lossless Adapter Lag Test Report</h1>
+    <div class="muted">Target: {esc(report.target_emulator)} | Tool v{esc(report.tool_version)}</div>
+    {summary_cards}
+    {quantile_rows}
+    {breakdown_html}
+    {proj_html}
+    {waveform_html}
+    {audit_html}
+    {notes_html}
+  </div>
+</body>
+</html>
+"""

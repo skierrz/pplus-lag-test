@@ -2,8 +2,8 @@
 
 This project uses two testing layers:
 
-1. **Host tests (`make check-host`):** Pure-Python unit tests under `tests/host/` with no emulator or hardware required.
-2. **Isolated Dolphin harness (`scripts/emu.py` + `scripts/harness.py`):** Drives Brawl Online's Dolphin build over its `--harness-port` JSON-over-TCP automation socket to boot Project+ 3.2.1, step frames deterministically, read memory, and capture screenshots without ever touching your main Brawl Online user directory or GameCube adapter.
+1. **Host tests (`make check-host`):** Pure-Python unit tests under `tests/host/` with no emulator or USB adapter required (26 tests covering devkitPPC payload verification, INI generation, Brawl Online delay profiles, setup audit checks, RAM-only USB struct/safety invariants, latency math, and mock end-to-end HTML reporting).
+2. **Isolated Dolphin harness (`scripts/emu.py`, `scripts/harness.py`, `scripts/verify_payload.py`):** Drives Brawl Online's Dolphin build over its `--harness-port` JSON-over-TCP automation socket to verify the Project+ 3.2.1 lag-test payload live on D3D without touching your main Brawl Online user directory or physical GameCube/Lossless Adapter.
 
 ## Setup (`local.mk`)
 
@@ -12,18 +12,25 @@ Copy `local.mk.example` to `local.mk` (git-ignored) and fill in your local paths
 - `PYTHON` - Python 3.10+ interpreter (standard library only).
 - `DOLPHIN` - Path to an isolated copy of Brawl Online's Dolphin executable.
 - `DOLPHIN_USER` - Isolated user folder for test runs.
-- `LAUNCHER_DOL` - `Project+ Offline Launcher.dol` from the Project+ release.
+- `LAUNCHER_DOL` - `Project+ Offline Launcher.dol` from Brawl Online / Project+.
 - `BRAWL_ISO` - Your NTSC-U Super Smash Bros. Brawl (Rev 2, `RSBE01`) ISO.
 - `SD_IMAGE` - Your isolated Project+ 3.2.1b `sd.raw`.
 
 ## Running Tests
 
 ```sh
-# Host unit tests
+# Host unit tests (no emulator or USB required)
 make check-host
+
+# Live headless D3D verification of the P+ 3.2.1 lag-test payload:
+# auto-boot -> FD -> rumble -> pause suppression -> A/X white/black -> 0-frame JumpSquat parity
+make verify-payload
 
 # Headless boot smoke test into stock Project+ 3.2.1 Training CSS
 make boot-check
+
+# Audit your local Brawl Online Dolphin config and monitors (read-only)
+make audit
 ```
 
 ## Stepping and Reading in One Batch
@@ -34,7 +41,7 @@ make boot-check
 
 `scripts/emu.py` enforces the following guards on every automated launch:
 
-- Forces `SIDevice0..3` strictly in `{0, 6}` (none or standard controller) and `SDL_JOYSTICK_HIDAPI_GAMECUBE = 0` so automated tests never grab a plugged-in GameCube or Lossless Adapter.
+- Forces `SIDevice0..3` strictly in `{0, 6}` (none or standard controller) and `SDL_JOYSTICK_HIDAPI_GAMECUBE = 0` so automated tests never open a plugged-in GameCube or Lossless Adapter.
 - Disables `Online.UPnP` and `NetPlay.UseUPNP`.
-- Disables SD card folder sync and SD card writes by default.
+- Disables SD card folder sync and SD card writes (`WiiSDCardAllowWrites = False`).
 - Checks free physical RAM and honors `EMU_HOLD_FILE` if present.
