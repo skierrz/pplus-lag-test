@@ -14,7 +14,7 @@ from pplus_lag_test.payload import (  # noqa: E402
     HOOK_GX_COPY_DISP_ADDR,
     HOOK_PATCHES,
     HOOK_SET_NEXT_SEQ_ADDR,
-    HOOK_SQTRAINING_STATE0_ADDR,
+    HOOK_SQVSMELEE_STATE15_ADDR,
     PATCH_NAME,
     PAYLOAD_BASE,
     PAYLOAD_WORDS,
@@ -40,7 +40,7 @@ class PayloadTests(unittest.TestCase):
         words, syms = assemble_payload(devkit)
         self.assertEqual(words, PAYLOAD_WORDS)
         self.assertEqual(syms["hook_set_next_seq"], HOOK_SET_NEXT_SEQ_ADDR)
-        self.assertEqual(syms["hook_sqtraining_state0"], HOOK_SQTRAINING_STATE0_ADDR)
+        self.assertEqual(syms["hook_sqvsmelee_state15"], HOOK_SQVSMELEE_STATE15_ADDR)
         self.assertEqual(syms["hook_gx_copy_disp"], HOOK_GX_COPY_DISP_ADDR)
 
     def test_branch_encodings(self):
@@ -49,7 +49,7 @@ class PayloadTests(unittest.TestCase):
             HOOK_PATCHES[0].new_word,
         )
         self.assertEqual(
-            encode_ppc_branch(0x806F15A4, HOOK_SQTRAINING_STATE0_ADDR, link=False),
+            encode_ppc_branch(0x806DCE28, HOOK_SQVSMELEE_STATE15_ADDR, link=False),
             HOOK_PATCHES[1].new_word,
         )
         self.assertEqual(

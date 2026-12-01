@@ -595,7 +595,7 @@
           <div style="display:flex;flex-direction:column;gap:8px;margin:12px 0 14px;">
             <label class="check-row">
               <input id="chk-autoboot" type="checkbox" checked />
-              <span>Auto-boot straight to Final Destination (uncheck for manual CSS/Versus A/B test)</span>
+              <span>Auto-boot straight to 2P 99-stock Versus on FD (uncheck for manual CSS/SSS navigation)</span>
             </label>
             <label class="check-row">
               <input id="chk-varred" type="checkbox" checked />
@@ -805,9 +805,9 @@
           <div class="panel-head"><h2 class="panel-title">Project+ 3.2.1 Payload (0-Frame Parity)</h2></div>
           <ul style="margin:0;padding-left:18px;color:var(--muted);line-height:1.7;">
             <li>Installed via conditional Dolphin <code>[OnFrame]</code> patches at unused MEM1 <code>0x80003900</code> (<code>RSBE01.ini</code>, <code>00000000.ini</code>, and <code>ID-&lt;launcher&gt;.ini</code>).</li>
-            <li>Auto-boots cleanly through <code>scMemoryChange(0)</code> straight into Final Destination Training Mode (Mario vs Fox) in ~5 seconds, suppressing Training pause against the adapter's ~5.6s blind init macro.</li>
+            <li>Auto-boots cleanly through <code>sqVsMelee</code> and <code>scMemoryChange(0)</code> straight into a live 2-player Human Versus match on Final Destination (P1 Mario vs P2 Fox, 99 stocks, infinite time, no items, pause disabled) in ~6.7 seconds.</li>
             <li>Issues a 120-frame <code>PADControlMotor(0..3, 1)</code> boot-ready rumble pulse on match start, then cleanly turns motors off at frame 121.</li>
-            <li>Draws an edge-to-edge pure white (<code>X</code>) or pure black (<code>A</code>) GX quad right before <code>GXCopyDisp</code> after the full 3D match renders - verified live in D3D Dolphin at exact 0-frame parity with Mario entering JumpSquat (<code>0x0A</code>).</li>
+            <li>Draws an edge-to-edge pure white (<code>X</code>) or pure black (<code>A</code>) GX quad right before <code>GXCopyDisp</code> after the full 3D match renders - verified live in D3D Dolphin at exact 0-frame parity with both Mario (P1) and Fox (P2) entering JumpSquat (<code>0x0A</code>).</li>
           </ul>
         </div>
       </div>

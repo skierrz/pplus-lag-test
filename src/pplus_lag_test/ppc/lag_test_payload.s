@@ -5,7 +5,7 @@
 # card mutation).
 #
 # Runtime state block at 0x80003F80 (untouched by [OnFrame], zero-initialized):
-#   +0x00: u32 boot_redirected (0 -> 1 after sqBoot redirects to sqTraining)
+#   +0x00: u32 boot_redirected (0 -> 1 after sqBoot redirects to sqVsMelee)
 #   +0x04: u32 rumble_frames   (frames elapsed in started scMelee)
 #   +0x08: u32 quad_color      (0 = init->white, 0xFFFFFFFF white, 0x000000FF black)
 #   +0x0C: u32 quad_draws      (count of full-screen quads rendered)
@@ -14,10 +14,10 @@
 #
 # Four conditional hook sites (RSBE01 rev 2):
 #   1. 0x8002D640 (gfSceneManager::setNextSequence, orig 0x9421FFE0):
-#      b hook_set_next_seq       - boot straight into sqTraining
-#   2. 0x806F15A4 (sqTraining::setNext state 0, resident sora_scene, orig 0x93CF0008):
-#      b hook_sqtraining_state0  - skip CSS/SSS -> Mario vs Fox on Final Destination
-#   3. 0x80110310..0x80110314 (Training pause check, orig 0x3CA08046, 0x38A5D908):
+#      b hook_set_next_seq       - boot straight into sqVsMelee
+#   2. 0x806DCE28 (sqVsMelee::setNext state 15, resident sora_scene, orig 0x93AF0008):
+#      b hook_sqvsmelee_state15  - skip CSS/SSS -> 2P Human 99-stock infinite-time FD
+#   3. 0x80110310..0x80110314 (scMelee pause input check, orig 0x3CA08046, 0x38A5D908):
 #      li r3, 0; blr             - suppress pause against adapter setup macro
 #   4. 0x80023FE0 (bl GXCopyDisp in fn_80023ECC, orig 0x481CDD45):
 #      bl hook_gx_copy_disp      - boot-ready rumble + frame-accurate white/black quad
@@ -37,6 +37,7 @@
 .equ STAGE_FD,              0x02       # Final Destination
 .equ CHAR_MARIO,            0x00
 .equ CHAR_FOX,              0x07
+.equ VERSUS_STOCKS,         99         # 99 stocks (matches LAM2 Melee ruleset)
 
 .equ BTN_A,                 0x0100
 .equ BTN_X,                 0x0400
@@ -48,7 +49,7 @@ _start:
 # ----------------------------------------------------------------------------
 # Hook 1: gfSceneManager::setNextSequence (0x8002D640)
 # Args: r3 = gfSceneManager*, r4 = const char* seqName, r5 = int arg
-# Redirects sqBoot's first sequence transition to "sqTraining", arg = 0.
+# Redirects sqBoot's first sequence transition to "sqVsMelee", arg = 0.
 # ----------------------------------------------------------------------------
 .globl hook_set_next_seq
 hook_set_next_seq:
@@ -71,11 +72,11 @@ hook_set_next_seq:
     cmpw    r0, r12
     bne     .Lseq_orig
 
-    # Mark redirected and switch target to "sqTraining", arg = 0
+    # Mark redirected and switch target to "sqVsMelee", arg = 0
     li      r0, 1
     stw     r0, 0x00(r11)
-    lis     r4, str_sqTraining@h
-    ori     r4, r4, str_sqTraining@l
+    lis     r4, str_sqVsMelee@h
+    ori     r4, r4, str_sqVsMelee@l
     li      r5, 0
 
 .Lseq_orig:
@@ -83,53 +84,69 @@ hook_set_next_seq:
     b       FN_SET_NEXT_SEQ_CONT
 
 # ----------------------------------------------------------------------------
-# Hook 2: sqTraining::setNext state 0 (0x806F15A4)
-# Invariants from sqTraining::setNext prologue:
-#   r14 = 7 (scMelee state), r15 = this, r22 = 0, r23 = 0x805A0000, r30 = 1
-# Populates gmSelCharData (P1 Mario human, P2 Fox CPU), runs
-# sqTraining::setupMelee (0x806F1948) with Final Destination (0x02), assigns
-# GC Port 1 to P1 in gmGlobalModeMelee (+0x9F), and loops to 0x806F1924.
+# Hook 2: sqVsMelee::setNext state 15 (0x806DCE28)
+# Project+ patches sqVsMelee::start() to enter state 15 immediately.
+# Invariants from sqVsMelee::setNext prologue:
+#   r14 = 8 (state 8 -> scMemoryChange(0) -> state 9 scMelee),
+#   r15 = this, r22 = 0x805A0000, r25 = 0, r29 = 3, r30 = 1.
+# Configures 2P Human Versus (P1 Mario on GC Port 1, P2 Fox on GC Port 2),
+# 99 stocks, infinite time (0 min), no items, pause off, runs
+# sqVsMelee::setupMelee (0x806DCE94) with Final Destination (0x02), and
+# jumps to state 8 via 0x806DCE70.
 # ----------------------------------------------------------------------------
-.globl hook_sqtraining_state0
-hook_sqtraining_state0:
-    lwz     r3, 0x00E0(r23)             # g_GameGlobal
-    lwz     r3, 0x0010(r3)              # gmSelCharData
+.globl hook_sqvsmelee_state15
+hook_sqvsmelee_state15:
+    # Initialize gmSelCharData cleanly (sets all 4 slots to None, nameId=0x78)
+    bl      FN_INIT_SEL_CHAR_DATA
+
+    lwz     r3, 0x00E0(r22)             # g_GameGlobal
+    lwz     r4, 0x0010(r3)              # gmSelCharData
 
     # P1 (+0xB8): Mario (0x00), Human (0), Costume 0, Controller 1 (GC Port 1)
     li      r5, CHAR_MARIO
-    stb     r5, 0x00B8(r3)
-    li      r5, 0
-    stb     r5, 0x00B9(r3)
-    stb     r5, 0x00BD(r3)
+    stb     r5, 0x00B8(r4)
+    stb     r25, 0x00B9(r4)             # state = 0 (Human)
+    stb     r25, 0x00BD(r4)             # costume = 0
     li      r5, 1
-    stb     r5, 0x00BF(r3)
+    stb     r5, 0x00BF(r4)              # controllerNo = 1 (GC Port 1)
 
-    # P2 (+0x114): Fox (0x07), CPU (1), Costume 0
+    # P2 (+0x114): Fox (0x07), Human (0), Costume 0, Controller 2 (GC Port 2)
     li      r5, CHAR_FOX
-    stb     r5, 0x0114(r3)
+    stb     r5, 0x0114(r4)
+    stb     r25, 0x0115(r4)             # state = 0 (Human)
+    stb     r25, 0x0119(r4)             # costume = 0
+    li      r5, 2
+    stb     r5, 0x011B(r4)              # controllerNo = 2 (GC Port 2)
+
+    # Configure Versus rules in gmRules (g_GameGlobal+0x1C):
+    # Stock mode (1), 99 stocks, handicap off (0), 1.0x damage (10),
+    # infinite time (0), friendly fire on (1), pause off (0).
+    lwz     r4, 0x001C(r3)              # gmRules
     li      r5, 1
-    stb     r5, 0x0115(r3)
-    li      r5, 0
-    stb     r5, 0x0119(r3)
+    stb     r5, 0x0002(r4)              # rule = 1 (Stock)
+    li      r5, VERSUS_STOCKS
+    stb     r5, 0x0004(r4)              # stockCount = 99
+    stb     r25, 0x0005(r4)             # handicap = 0 (OFF)
+    li      r5, 10
+    stb     r5, 0x0006(r4)              # damageRatio = 10 (1.0x)
+    stb     r25, 0x0008(r4)             # stockTimeLimit = 0 (infinite)
+    li      r5, 1
+    stb     r5, 0x0009(r4)              # teamAttack = 1 (ON)
+    stb     r25, 0x000A(r4)             # pauseSwitch = 0 (OFF)
 
-    # Set sqTraining state=1 (scMemoryChange), nextState=7 (scMelee), arg=0 (melee heap)
-    stw     r30, 0x0008(r15)
-    stw     r14, 0x000C(r15)
-    stb     r22, 0x0010(r15)
+    # Disable all items (itemSwitch frequency byte +0x00 = 0)
+    bl      FN_GET_ITEM_SWITCH
+    stb     r25, 0x0000(r3)
 
-    # Call sqTraining::setupMelee(this, STAGE_FD)
+    # Call sqVsMelee::setupMelee(this, STAGE_FD)
     mr      r3, r15
     li      r4, STAGE_FD
-    bl      FN_SQTRAINING_SETUP
+    bl      FN_SQVSMELEE_SETUP
 
-    # Assign GC Port 1 (controllerNo = 1) to P1 in gmGlobalModeMelee (+0x98 + 0x07)
-    lwz     r3, 0x00E0(r23)             # g_GameGlobal
-    lwz     r3, 0x0008(r3)              # gmGlobalModeMelee
-    li      r5, 1
-    stb     r5, 0x009F(r3)
-
+    # Transition to state 8 (scMemoryChange(0) -> state 9 scMelee)
+    stw     r14, 0x0008(r15)
     li      r16, 1
-    b       FN_SQTRAINING_LOOP
+    b       FN_SQVSMELEE_LOOP
 
 # ----------------------------------------------------------------------------
 # Hook 4: Called in place of `bl GXCopyDisp` at 0x80023FE0
@@ -378,6 +395,6 @@ hook_gx_copy_disp:
     addi    r1, r1, 0x80
     blr
 
-str_sqTraining:
-    .asciz  "sqTraining"
+str_sqVsMelee:
+    .asciz  "sqVsMelee"
     .balign 4

@@ -8,10 +8,10 @@ Input Integrity's Lossless Adapter Manager 2 ships with a Slippi lag test for Me
 
 1. **Zero-SD-Copy Project+ 3.2.1 Payload (`src/pplus_lag_test/ppc/lag_test_payload.s`):**
    - Installed via conditional Dolphin `[OnFrame]` patches in an isolated temporary User directory (`RSBE01.ini`, `00000000.ini`, and `ID-<launcher_stem>.ini`), pointing read-only at your existing `sd.raw`.
-   - Automatically boots straight from power-on into a live Training match on Final Destination (Mario vs Fox) in ~5 seconds with zero manual menu input.
-   - Suppresses Training pause so the Lossless Adapter's blind Melee setup macro cannot open a menu or exit the match.
+   - Automatically boots straight from power-on into a live **2-player Human Versus match** (`sqVsMelee` -> `scMelee`) on Final Destination (P1 Mario on GC Port 1 vs P2 Fox on GC Port 2, **99 stocks, infinite time, no items, pause disabled**) in ~6.7 seconds with zero manual menu input - matching Lossless Adapter's Melee 2-player 99-stock infinite-time ruleset with zero CPU AI interference.
+   - Suppresses in-match pause (`0x80110310` plus `pauseSwitch = 0`) so the Lossless Adapter's blind Melee setup macro cannot open a menu or exit the match.
    - Emits a 2-second boot-ready rumble handshake (`PADControlMotor` on Ports 1 to 4) once the match starts so the adapter's stock `Slippi lag test` firmware completes setup.
-   - Reads P1 and P2 game pads (`gfPadSystem::getGamePadStatus`) right before `GXCopyDisp` and draws an edge-to-edge pure white (`#FFFFFF` on `X`) or pure black (`#000000` on `A`) GX quad over the rendered frame. Verified live in D3D Dolphin to flip on the exact same game frame (0-frame delta) as Mario entering JumpSquat (`0x0A`).
+   - Reads P1 and P2 game pads (`gfPadSystem::getGamePadStatus`) right before `GXCopyDisp` and draws an edge-to-edge pure white (`#FFFFFF` on `X`) or pure black (`#000000` on `A`) GX quad over the rendered frame. Verified live in D3D Dolphin to flip on the exact same game frame (0-frame delta) as both Mario (P1) and Fox (P2) entering JumpSquat (`0x0A`).
 2. **RAM-Only Lossless Adapter USB Client (`src/pplus_lag_test/usb_protocol.py`):**
    - Speaks only volatile RAM-only control transfers for the adapter's stock `LAG_TEST_AUTO_MELEE` mode (`VID 0x057E`, `PID 0x0337`, whitelisted `bRequest` IDs `{27, 28, 29, 30, 31, 32, 42, 100, 101, 200, 201}`).
    - Structurally omits all bootloader, firmware update, and flash-write commands. Switch your adapter into Slippi Lag Test mode first using the adapter button or Lossless Adapter Manager 2.
@@ -58,7 +58,7 @@ pplus-lag-test analyze path/to/capture.json --html report.html
 pip install -e ".[usb]"
 pplus-lag-test run
 
-# Optional: skip auto-boot to test manual CSS / Versus navigation instead of direct FD Training
+# Optional: skip auto-boot to navigate CSS / SSS manually instead of direct 2P 99-stock Versus
 pplus-lag-test run --no-auto-boot
 ```
 
@@ -69,11 +69,11 @@ To target regular Project+ Dolphin instead of Brawl Online, select **Regular P+ 
 ## Verification Status
 
 - **Verified in isolated headless Brawl Online Dolphin 0.2.16 (D3D backend, virtual GC controller, read-only `sd.raw`):**
-  - Automatic power-on boot straight into Final Destination Training Mode (`scMelee`), Mario vs Fox (~5 seconds).
+  - Automatic power-on boot straight into 2-player Human Versus (`sqVsMelee` -> `scMelee`, P1 Mario on GC Port 1 vs P2 Fox on GC Port 2, 99 stocks, infinite time, no items, Final Destination, ~6.7 seconds).
   - Boot-ready rumble handshake delivered over Dolphin's SI bus (`rumble_status` verified `on=True, starts=1` on all 4 ports for 120 frames, then `on=False` at frame 121).
-  - Pause suppression against `Start`, `Start+B`, and `L+R+A+Start`.
+  - Pause suppression against `Start`, `Start+B`, and `L+R+A+Start` on both P1 and P2.
   - Edge-to-edge pure white (`mean_luma = 255.00`) and pure black (`mean_luma = 0.00`) output on both Port 1 and Port 2.
-  - Exact 0-frame parity between Mario entering `JumpSquat` (`0x0A`) and the `X` black-to-white quad flip.
+  - Exact 0-frame parity between both Mario (P1) and Fox (P2) entering `JumpSquat` (`0x0A`) and the `X` black-to-white quad flip.
 - **Verified on host (`make check-host`):** 38 unit tests covering devkitPPC payload re-assembly match, GameSettings INI merging, Brawl Online delay profiles and launcher auto-detection, setup auditor checks, 48-byte USB struct codecs, RAM-only request and direction allowlist enforcement, FIFO USB capture order, ring-buffer log parsing, latency math, calibrated nits conversion, physical diagnostics, duplicate-INI read-only safety, HTML/SVG generation, and headless local GUI server / security / lifecycle watchdog checks.
 - **Pending live hardware pass:** End-to-end USB photodiode run with a physical Lossless Adapter connected to Dolphin (RAM-only `bRequest` transfer test + real CRT baseline calibration on Wii hardware).
 
