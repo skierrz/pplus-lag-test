@@ -40,6 +40,195 @@ MELEE_CRT_REFERENCE_MS = 58.2
 PPLUS_CRT_REFERENCE_ESTIMATE_MS = round(MELEE_CRT_REFERENCE_MS + FRAME_MS, 1)
 
 
+def adc_to_nits(adc_reading: float, photo_config_id: int, board_revision_bcd: int) -> float:
+    """Convert a 12-bit photodiode ADC sample to approximate luminance in nits.
+
+    Handles both newer rising-voltage Lossless Adapter revisions (>= 0x0302 / 770)
+    and older inverted-voltage revisions (< 0x0302, where light lowers ADC count).
+    """
+    rev = int(board_revision_bcd)
+    cfg = int(photo_config_id)
+    val = float(adc_reading)
+    if rev <= 0:
+        return 0.0
+
+    if rev >= 778:  # 0x030A+
+        gain = 10.0 if cfg == 0 else 1.0
+        return max(0.0, (val - 1241.0) * (373.0 / 2488.0) / 0.894 * gain)
+    if rev >= 771:  # 0x0303..0x0309 (e.g. rev 3.8 = 0x0308 = 776)
+        gain = 10.0 if cfg == 0 else 1.0
+        return max(0.0, (val - 682.0) * (373.0 / 2488.0) * gain)
+    if rev == 770:  # 0x0302
+        gain = 1.0 if cfg == 0 else 4.7
+        return max(0.0, (val - 682.0) * (373.0 / 2488.0) * gain)
+
+    # Older boards (< 0x0302): inverted 12-bit ADC (4095 - reading)
+    inv = max(0.0, 4095.0 - val)
+    if rev == 769:  # 0x0301
+        mult = {3: 1.0, 2: 2.0, 1: 4.0, 0: 8.0}.get(cfg, 1.0)
+        return max(0.0, mult * (inv - 10.0) * (423.0 / 616.0))
+    if rev < 512:  # rev 1.x
+        return max(0.0, inv * (1000.0 / 910.0))
+    # Rev 2.x / 3.0 fallback linear approximation
+    return max(0.0, inv * (373.0 / 2488.0))
+
+
+def convert_waveforms_to_nits(
+    waveforms: Sequence[Sequence[int]],
+    photo_config_id: int,
+    board_revision_bcd: int,
+) -> list[list[float]]:
+    """Convert all captured ADC waveforms to calibrated nits series.
+
+    Returns an empty list when ``board_revision_bcd <= 0`` (unknown board
+    revision), allowing callers to fall back cleanly to raw ADC units.
+    """
+    if int(board_revision_bcd) <= 0:
+        return []
+    return [
+        [round(adc_to_nits(v, photo_config_id, board_revision_bcd), 2) for v in series]
+        for series in waveforms
+    ]
+
+
+def compute_diagnostics(
+    analysis: RunAnalysis,
+    breakdown: LagBreakdown | None,
+    *,
+    crt_reference_ms: float = PPLUS_CRT_REFERENCE_ESTIMATE_MS,
+) -> list[dict[str, str]]:
+    """Produce physical sanity diagnostics matching Lossless Adapter test heuristics."""
+    diags: list[dict[str, str]] = []
+    if analysis.nb_measures == 0:
+        diags.append(
+            {
+                "severity": "fail",
+                "title": "No valid flash measurements",
+                "detail": "Ensure you press the adapter button to start flashes, hold for 20+ seconds, and press again to stop before closing Dolphin.",
+            }
+        )
+        return diags
+
+    if crt_reference_ms > 0.0:
+        headroom_frames = (crt_reference_ms - analysis.average80_ms) / FRAME_MS
+        if headroom_frames >= 1.5:
+            diags.append(
+                {
+                    "severity": "pass",
+                    "title": f"CRT headroom: {headroom_frames:+.2f} frames",
+                    "detail": (
+                        f"Offline average ({analysis.average80_ms:.2f} ms) is "
+                        f"{crt_reference_ms - analysis.average80_ms:.2f} ms faster than the "
+                        f"{crt_reference_ms:.1f} ms CRT baseline."
+                    ),
+                }
+            )
+        elif headroom_frames >= 0.0:
+            diags.append(
+                {
+                    "severity": "info",
+                    "title": f"CRT headroom: {headroom_frames:+.2f} frames",
+                    "detail": (
+                        f"Offline average ({analysis.average80_ms:.2f} ms) is close to the "
+                        f"{crt_reference_ms:.1f} ms CRT baseline; check Setup Audit items to reclaim latency."
+                    ),
+                }
+            )
+        else:
+            diags.append(
+                {
+                    "severity": "warn",
+                    "title": f"Slower than CRT baseline ({headroom_frames:+.2f} frames)",
+                    "detail": (
+                        f"Offline average ({analysis.average80_ms:.2f} ms) exceeds the "
+                        f"{crt_reference_ms:.1f} ms CRT baseline by {analysis.average80_ms - crt_reference_ms:.2f} ms."
+                    ),
+                }
+            )
+
+    if analysis.nb_measures < 40:
+        diags.append(
+            {
+                "severity": "warn",
+                "title": f"Low sample count (n={analysis.nb_measures})",
+                "detail": "Hold the adapter steady for 20+ seconds (100+ flashes) for tighter quantile accuracy.",
+            }
+        )
+
+    if 0.0 < analysis.polling_rate_hz < 900.0:
+        diags.append(
+            {
+                "severity": "warn",
+                "title": f"USB polling rate below 1000 Hz ({analysis.polling_rate_hz:.1f} Hz)",
+                "detail": "Check USB port, Zadig/WinUSB driver, and USB hub latency.",
+            }
+        )
+
+    if breakdown is not None:
+        if breakdown.unattributed_system_ms < -1.0:
+            diags.append(
+                {
+                    "severity": "warn",
+                    "title": f"Negative unattributed lag ({breakdown.unattributed_system_ms:+.2f} ms)",
+                    "detail": (
+                        "Verify the sensor was held at the vertical center of the display "
+                        "(holding near the top edge measures less than half-scanout latency) "
+                        "and that monitor refresh rate matches the reported Hz."
+                    ),
+                }
+            )
+        elif breakdown.unattributed_system_ms > 12.0:
+            diags.append(
+                {
+                    "severity": "warn",
+                    "title": f"High unattributed system lag ({breakdown.unattributed_system_ms:+.2f} ms)",
+                    "detail": (
+                        "Extra latency remains outside quantization, scanout, and pixel response. "
+                        "Check monitor Game/Low-Latency mode, VSync, exclusive fullscreen, and graphics backend."
+                    ),
+                }
+            )
+
+        if analysis.remanence_measured:
+            half_refresh = breakdown.display_scanout_ms
+            delta_10_80 = analysis.average80_ms - analysis.average10_ms
+            if 0.0 <= delta_10_80 < 1.0:
+                diags.append(
+                    {
+                        "severity": "pass",
+                        "title": "Sub-millisecond panel transition (< 1.0 ms)",
+                        "detail": "Characteristic of OLED, CRT, or strobed/BFI displays with near-instant pixel response.",
+                    }
+                )
+            elif (analysis.average80_ms - analysis.average60_ms) > 3.75 * max(
+                analysis.average60_ms - analysis.average10_ms, 0.01
+            ):
+                diags.append(
+                    {
+                        "severity": "info",
+                        "title": "Slow upper-tail luminance rise (60% to 80%)",
+                        "detail": "Panel brightness climbs quickly to 60% then settles more slowly (common on some LCD overdrive/VA panels).",
+                    }
+                )
+            if analysis.response_0_80_ms > 4.0 * half_refresh:
+                diags.append(
+                    {
+                        "severity": "warn",
+                        "title": f"Very slow pixel response ({analysis.response_0_80_ms:.2f} ms)",
+                        "detail": "Pixel transition time exceeds 2 full refresh cycles. Check display Overdrive / Response Time OSD settings.",
+                    }
+                )
+            elif analysis.response_0_80_ms > 3.0 * half_refresh:
+                diags.append(
+                    {
+                        "severity": "info",
+                        "title": f"Moderate pixel response ({analysis.response_0_80_ms:.2f} ms)",
+                        "detail": "Pixel transition time exceeds 1.5 refresh cycles.",
+                    }
+                )
+    return diags
+
+
 def linear_quantile(sorted_values: Sequence[float], q: float) -> float:
     """Linearly interpolated quantile matching standard continuous quantile semantics."""
     n = len(sorted_values)
@@ -137,6 +326,8 @@ class FullLagReport:
     online_projections: list[OnlineProjectionRow]
     audit: AuditReport | None
     capture: AdapterCapture | None = None
+    waveforms_nits: list[list[float]] = field(default_factory=list)
+    diagnostics: list[dict[str, str]] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
@@ -151,6 +342,8 @@ class FullLagReport:
             "online_projections": [p.to_dict() for p in self.online_projections],
             "audit": self.audit.to_dict() if self.audit else None,
             "capture": self.capture.to_dict() if self.capture else None,
+            "waveforms_nits": self.waveforms_nits,
+            "diagnostics": self.diagnostics,
             "notes": self.notes,
         }
 
@@ -422,10 +615,10 @@ def load_capture_json(path: Path) -> tuple[AdapterCapture, dict[str, Any]]:
         )
         raw_measures = [int(v) for v in raw.get("measures", [])]
         # In v5 single-run exports, measures[] is already sliced to this run (len == NumberOfMeasures)
-        if len(raw_measures) >= info.end_index and info.start_index > 0:
+        if len(raw_measures) >= info.end_index and info.start_index > 0 and info.end_index >= info.start_index:
             run_measures = raw_measures[info.start_index : info.end_index]
         else:
-            run_measures = raw_measures[: info.number_of_measures]
+            run_measures = raw_measures[: max(info.number_of_measures, 0)]
         waveforms = [
             [int(v) for v in (m.get("data") or [])]
             for m in raw.get("monitorResponses", [])
@@ -453,7 +646,12 @@ def load_capture_json(path: Path) -> tuple[AdapterCapture, dict[str, Any]]:
     raise ValueError(f"Unrecognized capture JSON format in {path}")
 
 
-def _render_waveform_svg(waveforms: Sequence[Sequence[int]], tick_us: int) -> str:
+def _render_waveform_svg(
+    waveforms: Sequence[Sequence[float]],
+    tick_us: int,
+    *,
+    y_label: str = "Light (nits)",
+) -> str:
     """Render an inline SVG photodiode luminance rise waveform chart."""
     non_empty = [w for w in waveforms if len(w) >= 2]
     if not non_empty:
@@ -465,9 +663,9 @@ def _render_waveform_svg(waveforms: Sequence[Sequence[int]], tick_us: int) -> st
     plot_h = h_px - pad_t - pad_b
 
     max_len = max(len(w) for w in non_empty)
-    all_vals = [v for w in non_empty for v in w]
+    all_vals = [float(v) for w in non_empty for v in w]
     vmin, vmax = min(all_vals), max(all_vals)
-    vspan = max(vmax - vmin, 1)
+    vspan = max(vmax - vmin, 1e-3)
     max_ms = (max_len - 1) * (tick_us / 1000.0)
 
     colors = ("#38bdf8", "#a78bfa", "#34d399", "#fbbf24")
@@ -477,7 +675,7 @@ def _render_waveform_svg(waveforms: Sequence[Sequence[int]], tick_us: int) -> st
         step = max(1, len(series) // 300)
         for i in range(0, len(series), step):
             x = pad_l + (i / max(max_len - 1, 1)) * plot_w
-            y = pad_t + plot_h - ((series[i] - vmin) / vspan) * plot_h
+            y = pad_t + plot_h - ((float(series[i]) - vmin) / vspan) * plot_h
             pts.append(f"{x:.1f},{y:.1f}")
         col = colors[idx % len(colors)]
         polylines.append(
@@ -510,7 +708,7 @@ def _render_waveform_svg(waveforms: Sequence[Sequence[int]], tick_us: int) -> st
         + "".join(grid)
         + "".join(polylines)
         + f'<text x="14" y="{pad_t + plot_h / 2:.1f}" fill="#94a3b8" font-size="11" '
-        f'transform="rotate(-90 14 {pad_t + plot_h / 2:.1f})" text-anchor="middle">ADC Light</text>'
+        f'transform="rotate(-90 14 {pad_t + plot_h / 2:.1f})" text-anchor="middle">{html.escape(y_label)}</text>'
         + "</svg>"
     )
 
@@ -621,7 +819,17 @@ def render_html_report(report: FullLagReport) -> str:
         """
 
     waveform_html = ""
-    if report.capture is not None and report.capture.waveforms:
+    if report.waveforms_nits:
+        tick_us = (
+            report.capture.runs[report.primary_run_index].microseconds_between_adc_reads
+            if report.capture and report.capture.runs and 0 <= report.primary_run_index < len(report.capture.runs)
+            else 100
+        )
+        waveform_html = (
+            "<h2>Photodiode Luminance Waveforms (Calibrated Nits)</h2>"
+            + _render_waveform_svg(report.waveforms_nits, tick_us, y_label="Luminance (nits)")
+        )
+    elif report.capture is not None and report.capture.waveforms:
         tick_us = (
             report.capture.runs[report.primary_run_index].microseconds_between_adc_reads
             if report.capture.runs and 0 <= report.primary_run_index < len(report.capture.runs)
@@ -629,7 +837,23 @@ def render_html_report(report: FullLagReport) -> str:
         )
         waveform_html = (
             "<h2>Photodiode Luminance Waveforms</h2>"
-            + _render_waveform_svg(report.capture.waveforms, tick_us)
+            + _render_waveform_svg(report.capture.waveforms, tick_us, y_label="ADC Light")
+        )
+
+    diag_html = ""
+    if report.diagnostics:
+        badge_map_d = {"pass": "ok", "info": "info", "warn": "warn", "fail": "fail"}
+        d_rows = "".join(
+            f"<tr><td><span class='badge {badge_map_d.get(d.get('severity', 'info'), 'info')}'>"
+            f"{esc(d.get('severity', 'info').upper())}</span></td>"
+            f"<td><strong>{esc(d.get('title', ''))}</strong></td>"
+            f"<td>{esc(d.get('detail', ''))}</td></tr>"
+            for d in report.diagnostics
+        )
+        diag_html = (
+            "<h2>Physical Sanity Diagnostics</h2>"
+            "<table><thead><tr><th>Status</th><th>Finding</th><th>Details</th></tr></thead>"
+            f"<tbody>{d_rows}</tbody></table>"
         )
 
     audit_html = ""
@@ -689,6 +913,7 @@ def render_html_report(report: FullLagReport) -> str:
     <h1>Project+ Lossless Adapter Lag Test Report</h1>
     <div class="muted">Target: {esc(report.target_emulator)} | Tool v{esc(report.tool_version)}</div>
     {summary_cards}
+    {diag_html}
     {quantile_rows}
     {breakdown_html}
     {proj_html}

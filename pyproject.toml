@@ -17,8 +17,11 @@ usb = ["pyusb>=1.2.1", "libusb-package>=1.0.26"]
 [project.scripts]
 pplus-lag-test = "pplus_lag_test.cli:main"
 
+[project.gui-scripts]
+pplus-lag-test-gui = "pplus_lag_test.gui:launch_gui"
+
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.setuptools.package-data]
-pplus_lag_test = ["ppc/*.s", "ppc/*.ld"]
+pplus_lag_test = ["ppc/*.s", "ppc/*.ld", "static/*.html"]

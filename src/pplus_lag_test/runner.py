@@ -25,6 +25,8 @@ from .analysis import (
     analyze_run,
     build_brawl_online_projections,
     compute_breakdown,
+    compute_diagnostics,
+    convert_waveforms_to_nits,
     render_html_report,
 )
 from .config_audit import (
@@ -107,6 +109,8 @@ def prepare_isolated_user_dir(
     brawl_iso: Path,
     sd_raw: Path,
     use_real_adapter: bool = True,
+    auto_boot: bool = True,
+    suppress_pause: bool = True,
 ) -> Path:
     """Populate a temporary Dolphin User directory for a clean lag-test run.
 
@@ -173,8 +177,8 @@ def prepare_isolated_user_dir(
     write_rsbe01_ini(
         target_user_dir,
         launcher_path=launcher_dol,
-        auto_boot=True,
-        suppress_pause=True,
+        auto_boot=auto_boot,
+        suppress_pause=suppress_pause,
     )
     return target_user_dir
 
@@ -194,6 +198,8 @@ class RunOptions:
     crt_reference_label: str = "Est. P+ Wii + CRT (58.2 + 1f)"
     await_button_press: bool = False
     use_variance_reduction: bool = True
+    auto_boot: bool = True
+    suppress_pause: bool = True
     mock_adapter: bool = False
     skip_dolphin_launch: bool = False
     reclaim_timeout_s: float = 10.0
@@ -244,6 +250,20 @@ def build_report_from_capture(
         if (primary is not None and include_online_projections)
         else []
     )
+    waveforms_nits = (
+        convert_waveforms_to_nits(
+            capture.waveforms,
+            capture.dynamic_data.photo_config_id,
+            capture.static_data.board_revision_bcd,
+        )
+        if (capture.waveforms and capture.static_data.board_revision_bcd > 0)
+        else []
+    )
+    diagnostics = (
+        compute_diagnostics(primary, breakdown, crt_reference_ms=crt_reference_ms)
+        if primary is not None
+        else []
+    )
     notes = list(extra_notes or [])
     notes.append(
         "CRT reference baseline defaults to Melee CRT (58.2 ms) + 1 frame (~74.9 ms) for Brawl's "
@@ -261,8 +281,20 @@ def build_report_from_capture(
         online_projections=projections,
         audit=audit,
         capture=capture,
+        waveforms_nits=waveforms_nits,
+        diagnostics=diagnostics,
         notes=notes,
     )
+
+
+def unique_output_stem(output_dir: Path, base_stem: str) -> str:
+    """Return a non-colliding filename stem inside output_dir (checks .json and .html)."""
+    stem = base_stem
+    idx = 2
+    while (output_dir / f"{stem}.json").exists() or (output_dir / f"{stem}.html").exists():
+        stem = f"{base_stem}-{idx}"
+        idx += 1
+    return stem
 
 
 def run_lag_test(
@@ -341,6 +373,8 @@ def run_lag_test(
                 brawl_iso=install.brawl_iso,
                 sd_raw=install.sd_raw,
                 use_real_adapter=True,
+                auto_boot=opts.auto_boot,
+                suppress_pause=opts.suppress_pause,
             )
             cmd = [
                 str(install.dolphin_exe),
@@ -411,9 +445,10 @@ def run_lag_test(
 
     opts.output_dir.mkdir(parents=True, exist_ok=True)
     stamp = time.strftime("%Y-%m-%d-%H-%M-%S")
-    json_path = opts.output_dir / f"pplus-lag-test-{stamp}.json"
-    html_path = opts.output_dir / f"pplus-lag-test-{stamp}.html"
-    json_path.write_text(json.dumps(report.to_dict(), indent=2), encoding="utf-8")
+    stem = unique_output_stem(opts.output_dir, f"pplus-lag-test-{stamp}")
+    json_path = opts.output_dir / f"{stem}.json"
+    html_path = opts.output_dir / f"{stem}.html"
+    json_path.write_text(json.dumps(report.to_dict(), indent=2, allow_nan=False), encoding="utf-8")
     html_path.write_text(render_html_report(report), encoding="utf-8")
     log(f"Saved JSON: {json_path}")
     log(f"Saved HTML: {html_path}")

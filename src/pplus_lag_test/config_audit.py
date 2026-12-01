@@ -348,16 +348,20 @@ def detect_brawl_online_install(appdata_dir: Path | None = None) -> DolphinInsta
             if cand.is_file():
                 dolphin_exe = cand
                 break
-        launcher_dir = netplay / "Launcher"
         launcher_dol = None
-        for dol_name in (
-            "Project+ Offline Launcher.dol",
-            "Project+ Launcher.dol",
-            "Project+ Netplay Launcher.dol",
-        ):
-            cand = launcher_dir / dol_name
-            if cand.is_file():
-                launcher_dol = cand
+        for launcher_dir in (netplay / "User" / "Launcher", netplay / "Launcher"):
+            if not launcher_dir.is_dir():
+                continue
+            for dol_name in (
+                "Project+ Offline Launcher.dol",
+                "Project+ Launcher.dol",
+                "Project+ Netplay Launcher.dol",
+            ):
+                cand = launcher_dir / dol_name
+                if cand.is_file():
+                    launcher_dol = cand
+                    break
+            if launcher_dol is not None:
                 break
         user_dir = netplay / "User"
         if not user_dir.is_dir():
@@ -369,13 +373,15 @@ def detect_brawl_online_install(appdata_dir: Path | None = None) -> DolphinInsta
         if settings_path.is_file():
             try:
                 raw = json.loads(settings_path.read_text(encoding="utf-8", errors="replace"))
-                version = str(raw.get("lastRunVersion", ""))
-                iso_str = raw.get("settings", {}).get("isoPath", "")
-                if iso_str:
-                    p = Path(iso_str)
-                    if p.is_file():
-                        iso_path = p
-            except (OSError, json.JSONDecodeError):
+                if isinstance(raw, dict):
+                    version = str(raw.get("lastRunVersion") or "")
+                    settings_obj = raw.get("settings")
+                    iso_str = settings_obj.get("isoPath", "") if isinstance(settings_obj, dict) else ""
+                    if isinstance(iso_str, str) and iso_str:
+                        p = Path(iso_str)
+                        if p.is_file():
+                            iso_path = p
+            except (OSError, json.JSONDecodeError, TypeError, AttributeError):
                 pass
 
         sd_raw = None
@@ -441,13 +447,15 @@ def audit_dolphin_setup(
     if launcher_settings_path and launcher_settings_path.is_file():
         try:
             raw = json.loads(launcher_settings_path.read_text(encoding="utf-8", errors="replace"))
-            if not dolphin_version:
-                dolphin_version = str(raw.get("lastRunVersion", ""))
-            if "InputDelay" not in dolphin_ini.get("Online", {}):
-                s_delay = raw.get("settings", {}).get("inputDelay")
-                if isinstance(s_delay, int) and not isinstance(s_delay, bool):
-                    input_delay = s_delay
-        except (OSError, json.JSONDecodeError):
+            if isinstance(raw, dict):
+                if not dolphin_version:
+                    dolphin_version = str(raw.get("lastRunVersion") or "")
+                if "InputDelay" not in dolphin_ini.get("Online", {}):
+                    settings_obj = raw.get("settings")
+                    s_delay = settings_obj.get("inputDelay") if isinstance(settings_obj, dict) else None
+                    if isinstance(s_delay, int) and not isinstance(s_delay, bool):
+                        input_delay = s_delay
+        except (OSError, json.JSONDecodeError, TypeError, AttributeError):
             pass
 
     if monitors is None:

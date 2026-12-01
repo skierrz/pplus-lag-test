@@ -1,6 +1,7 @@
 """Command-line interface for the Project+ Lossless Adapter lag test suite.
 
 Subcommands:
+  gui       Launch the local desktop GUI workbench.
   audit     Inspect Brawl Online / Project+ Dolphin configs and monitor refresh rates.
   run       Run a lag test (real RAM-only USB adapter or --mock offline dry-run).
   analyze   Analyze a saved pplus-lag-test JSON or LAM2 v5 JSON capture into HTML.
@@ -27,6 +28,7 @@ from .config_audit import (
     detect_brawl_online_install,
 )
 from .payload import write_rsbe01_ini
+from .gui import launch_gui
 from .runner import RunOptions, build_report_from_capture, run_lag_test
 
 
@@ -155,6 +157,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         crt_reference_label=crt_label,
         await_button_press=args.await_button_after_match,
         use_variance_reduction=not args.no_variance_reduction,
+        auto_boot=not args.no_auto_boot,
         mock_adapter=args.mock,
         skip_dolphin_launch=args.mock,
     )
@@ -215,7 +218,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="Set awaitButtonPressAfterMatchStart=1 in adapter runtime config",
     )
     s_run.add_argument("--no-variance-reduction", action="store_true")
+    s_run.add_argument(
+        "--no-auto-boot",
+        action="store_true",
+        help="Skip CSS/SSS auto-boot hooks so you can navigate manually to a match",
+    )
     s_run.add_argument("--mock", action="store_true", help="Offline dry-run with synthetic adapter data (never opens USB)")
+
+    s_gui = sub.add_parser("gui", help="Launch the desktop graphical frontend")
+    s_gui.add_argument("--port", type=int, default=0, help="Localhost port (default: auto)")
+    s_gui.add_argument(
+        "--out-dir",
+        default="",
+        help="Directory for JSON + HTML reports (default: ./lag-test-results or ~/Documents/pplus-lag-test-results)",
+    )
+    s_gui.add_argument("--no-open", action="store_true", help="Start local server without opening an app window")
 
     return p
 
@@ -231,6 +248,12 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_analyze(args)
     if args.cmd == "run":
         return _cmd_run(args)
+    if args.cmd == "gui":
+        return launch_gui(
+            port=args.port,
+            output_dir=Path(args.out_dir) if args.out_dir else None,
+            open_browser=not args.no_open,
+        )
     return 2
 
 

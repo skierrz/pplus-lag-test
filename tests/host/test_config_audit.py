@@ -19,6 +19,7 @@ from pplus_lag_test.config_audit import (  # noqa: E402
     audit_dolphin_setup,
     brawl_online_delay_for_ping,
     brawl_online_delay_label,
+    detect_brawl_online_install,
 )
 
 
@@ -148,6 +149,33 @@ class ConfigAuditTests(unittest.TestCase):
             self.assertEqual(rep.gfx_backend, "Vulkan")
             self.assertEqual(rep.primary_refresh_hz, 75)
             self.assertTrue(any("75 Hz displays" in f.message for f in rep.findings))
+
+    def test_detect_brawl_online_install_finds_user_launcher_dol(self):
+        with tempfile.TemporaryDirectory() as td:
+            bo = Path(td)
+            netplay = bo / "netplay"
+            user = netplay / "User"
+            (user / "Launcher").mkdir(parents=True)
+            (user / "Wii").mkdir(parents=True)
+            (user / "Config").mkdir(parents=True)
+            (netplay / "Dolphin.exe").write_bytes(b"exe")
+            (user / "Launcher" / "Project+ Offline Launcher.dol").write_bytes(b"dol")
+            (user / "Wii" / "sd.raw").write_bytes(b"sd")
+            iso = bo / "brawl.iso"
+            iso.write_bytes(b"iso")
+            (bo / "Settings").write_text(
+                '{"lastRunVersion": "0.2.16", "settings": {"isoPath": "'
+                + str(iso).replace("\\", "\\\\")
+                + '"}}',
+                encoding="utf-8",
+            )
+            inst = detect_brawl_online_install(bo)
+            self.assertIsNotNone(inst)
+            assert inst is not None
+            self.assertEqual(inst.version, "0.2.16")
+            self.assertEqual(inst.launcher_dol.name, "Project+ Offline Launcher.dol")
+            self.assertEqual(inst.sd_raw.name, "sd.raw")
+            self.assertEqual(inst.brawl_iso.name, "brawl.iso")
 
 
 if __name__ == "__main__":

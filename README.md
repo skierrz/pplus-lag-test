@@ -18,18 +18,33 @@ Input Integrity's Lossless Adapter Manager 2 ships with a Slippi lag test for Me
 3. **Brawl Online & Project+ Setup Auditor (`src/pplus_lag_test/config_audit.py`):**
    - Auto-detects Brawl Online (`%APPDATA%/Brawl Online`) or audits any custom Project+ Dolphin User folder.
    - Checks `VSync`, `ImmediateXFBEnable`, `EarlyXFBOutput`, `RushFramePresentation`, `SmoothEarlyPresentation`, `RollbackPresentPacing`, exclusive fullscreen vs borderless/windowed, graphics and audio backends, `[Online] InputDelay` profiles, and Windows display refresh rates vs max supported refresh rate.
-4. **Latency Analysis & HTML Report (`src/pplus_lag_test/analysis.py`):**
-   - Computes median-window outlier filtering (`<= 30 ms`), quantiles (`0.1%` through `99.9%`), 10% / 60% / 80% / 90% threshold averages, display `0% -> 80%` pixel response time, attributable vs unattributed system latency breakdown, and inline SVG luminance rise waveforms.
+4. **Latency Analysis, Nits Calibration & HTML Report (`src/pplus_lag_test/analysis.py`):**
+   - Computes median-window outlier filtering (`<= 30 ms`), quantiles (`0.1%` through `99.9%`), 10% / 60% / 80% / 90% threshold averages, display `0% -> 80%` pixel response time, calibrated luminance waveforms in nits (supporting both rev 3.2+ rising ADC and older inverted ADC adapter boards), attributable vs unattributed system latency breakdown, physical sanity diagnostics, and inline SVG reports.
    - Models Brawl Online's gameplay-rollback (`Gprb::Session`) delay pipeline honestly: Brawl Online runs 0 frames of added delay offline; online matches add GekkoNet local delay (`1f` below ~73 ms ping, `2f` at ~74 to 123 ms ping on Normal Auto), enable GC host-decoded inputs (saving up to 1 frame relative to Brawl's offline async pad queue), and optionally hold presentation by `0 to 8 ms` when `RollbackPresentPacing = True`.
+5. **Local Desktop GUI (`src/pplus_lag_test/gui.py`, `launch_gui.pyw`):**
+   - Zero-CDN local web workbench bound strictly to `127.0.0.1` with per-session CSRF token protection, launched in a standalone Edge/Chrome `--app` window (or default browser).
+   - Never polls USB automatically on startup; provides on-demand RAM-only adapter checking, Brawl Online auto-detection + live Setup Audit, Mock Preview and live hardware runs, saved run history with side-by-side A/B comparison deltas, interactive Canvas luminance (Nits / ADC) and histogram charts, JSON / LAM2 v5 capture import, and standalone HTML export.
 
 ## Quick Start
 
-Requires Python 3.10+. Auditing, analysis, INI generation, and `--mock` dry-runs use only the Python standard library. Live USB capture requires `pyusb` and `libusb-package` (or a system `libusb-1.0` library).
+Requires Python 3.10+. The Desktop GUI, auditing, analysis, INI generation, and `--mock` dry-runs use only the Python standard library. Live USB capture requires `pyusb` and `libusb-package` (or a system `libusb-1.0` library).
+
+### Desktop GUI (Recommended)
+
+- **Windows double-click:** Double-click [`launch_gui.pyw`](launch_gui.pyw) in the repository root (opens the desktop app window with no console window).
+- **From a terminal:**
 
 ```sh
-# Install CLI in editable mode (works identically on Windows PowerShell, cmd, and POSIX shells)
+# Install CLI and GUI entrypoints in editable mode
 pip install -e .
 
+# Launch the Desktop GUI (add .[usb] below for live hardware capture)
+pplus-lag-test gui
+```
+
+### Command Line
+
+```sh
 # 1. Audit your Brawl Online Dolphin config and monitor refresh rates (read-only)
 pplus-lag-test audit
 
@@ -42,11 +57,14 @@ pplus-lag-test analyze path/to/capture.json --html report.html
 # 4. Run a live hardware lag test (adapter already in Slippi Lag Test mode)
 pip install -e ".[usb]"
 pplus-lag-test run
+
+# Optional: skip auto-boot to test manual CSS / Versus navigation instead of direct FD Training
+pplus-lag-test run --no-auto-boot
 ```
 
-Without installing, you can run directly from the repo root by setting `PYTHONPATH=src` (on Windows PowerShell: `$env:PYTHONPATH="src"; python -m pplus_lag_test audit`).
+Without installing, you can run directly from the repo root by setting `PYTHONPATH=src` (on Windows PowerShell: `$env:PYTHONPATH="src"; python -m pplus_lag_test gui`).
 
-To target regular Project+ Dolphin instead of Brawl Online, pass `--kind project_plus` along with `--dolphin`, `--launcher-dol`, `--user-dir`, `--brawl-iso`, and `--sd-raw`.
+To target regular Project+ Dolphin instead of Brawl Online, select **Regular P+ Dolphin** in the GUI or pass `--kind project_plus` along with `--dolphin`, `--launcher-dol`, `--user-dir`, `--brawl-iso`, and `--sd-raw`.
 
 ## Verification Status
 
@@ -56,7 +74,7 @@ To target regular Project+ Dolphin instead of Brawl Online, pass `--kind project
   - Pause suppression against `Start`, `Start+B`, and `L+R+A+Start`.
   - Edge-to-edge pure white (`mean_luma = 255.00`) and pure black (`mean_luma = 0.00`) output on both Port 1 and Port 2.
   - Exact 0-frame parity between Mario entering `JumpSquat` (`0x0A`) and the `X` black-to-white quad flip.
-- **Verified on host (`make check-host`):** 27 unit tests covering devkitPPC payload re-assembly match, GameSettings INI merging, Brawl Online delay profiles, setup auditor checks, 48-byte USB struct codecs, RAM-only request and direction allowlist enforcement, FIFO USB capture order, ring-buffer log parsing, latency math, duplicate-INI read-only safety, and HTML/SVG generation.
+- **Verified on host (`make check-host`):** 38 unit tests covering devkitPPC payload re-assembly match, GameSettings INI merging, Brawl Online delay profiles and launcher auto-detection, setup auditor checks, 48-byte USB struct codecs, RAM-only request and direction allowlist enforcement, FIFO USB capture order, ring-buffer log parsing, latency math, calibrated nits conversion, physical diagnostics, duplicate-INI read-only safety, HTML/SVG generation, and headless local GUI server / security / lifecycle watchdog checks.
 - **Pending live hardware pass:** End-to-end USB photodiode run with a physical Lossless Adapter connected to Dolphin (RAM-only `bRequest` transfer test + real CRT baseline calibration on Wii hardware).
 
 ## Development & Testing

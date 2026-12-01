@@ -1,0 +1,1663 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Project+ Lossless Adapter Lag Test</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #080c12;
+      --rail: #0c121c;
+      --panel: #111927;
+      --panel-2: #162032;
+      --border: #1e2c42;
+      --border-hi: #2e4363;
+      --text: #e6edf7;
+      --muted: #8ea1bc;
+      --dim: #5d708a;
+      --accent: #22d3ee;
+      --accent-dim: rgba(34, 211, 238, 0.14);
+      --ok: #34d399;
+      --ok-bg: rgba(52, 211, 153, 0.14);
+      --warn: #fbbf24;
+      --warn-bg: rgba(251, 191, 36, 0.14);
+      --fail: #f87171;
+      --fail-bg: rgba(248, 113, 113, 0.14);
+      --info: #60a5fa;
+      --info-bg: rgba(96, 165, 250, 0.14);
+      --mono: "Cascadia Code", "JetBrains Mono", Consolas, ui-monospace, monospace;
+      --sans: "Segoe UI", system-ui, -apple-system, Roboto, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      font-size: 14px;
+      line-height: 1.45;
+      overflow: hidden;
+    }
+    .shell {
+      display: grid;
+      grid-template-columns: 248px 1fr;
+      height: 100vh;
+    }
+    .rail {
+      background: var(--rail);
+      border-right: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      padding: 18px 14px;
+      gap: 14px;
+      overflow-y: auto;
+    }
+    .brand {
+      padding: 4px 6px 12px;
+      border-bottom: 1px solid var(--border);
+    }
+    .brand-title {
+      font-size: 16px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+      color: #f8fafc;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .brand-dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: var(--accent);
+      box-shadow: 0 0 10px var(--accent);
+      flex: none;
+    }
+    .brand-sub {
+      margin-top: 5px;
+      font-size: 11px;
+      font-family: var(--mono);
+      color: var(--ok);
+      background: var(--ok-bg);
+      border: 1px solid rgba(52, 211, 153, 0.28);
+      border-radius: 4px;
+      padding: 3px 7px;
+      display: inline-block;
+    }
+    .nav {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .nav button {
+      background: transparent;
+      border: 1px solid transparent;
+      color: var(--muted);
+      text-align: left;
+      padding: 9px 11px;
+      border-radius: 7px;
+      font-size: 13.5px;
+      font-weight: 600;
+      cursor: pointer;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      transition: background 120ms, color 120ms, border-color 120ms;
+    }
+    .nav button:hover {
+      background: rgba(255, 255, 255, 0.04);
+      color: var(--text);
+    }
+    .nav button.active {
+      background: var(--accent-dim);
+      border-color: rgba(34, 211, 238, 0.35);
+      color: #f8fafc;
+    }
+    .rail-sec-title {
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--dim);
+      padding: 6px 6px 2px;
+      font-weight: 700;
+    }
+    .history-list {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      flex: 1;
+      overflow-y: auto;
+      min-height: 90px;
+    }
+    .hist-item {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 7px 9px;
+      cursor: pointer;
+      text-align: left;
+      color: var(--text);
+      transition: border-color 120ms, background 120ms;
+    }
+    .hist-item:hover { border-color: var(--border-hi); background: var(--panel-2); }
+    .hist-item.selected { border-color: var(--accent); background: var(--accent-dim); }
+    .hist-ms { font-family: var(--mono); font-size: 14px; font-weight: 700; color: var(--accent); }
+    .hist-meta { font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .rail-footer {
+      border-top: 1px solid var(--border);
+      padding-top: 10px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 11.5px;
+      color: var(--dim);
+    }
+    .main {
+      overflow-y: auto;
+      padding: 22px 26px 40px;
+    }
+    .view { display: none; max-width: 1160px; margin: 0 auto; }
+    .view.active { display: block; }
+    .page-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-end;
+      gap: 16px;
+      margin-bottom: 18px;
+      flex-wrap: wrap;
+    }
+    h1 {
+      margin: 0;
+      font-size: 21px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+      color: #f8fafc;
+    }
+    .subtitle {
+      margin: 4px 0 0;
+      color: var(--muted);
+      font-size: 13px;
+    }
+    .panel {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px 18px;
+      margin-bottom: 16px;
+    }
+    .panel-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 12px;
+      flex-wrap: wrap;
+    }
+    .panel-title {
+      font-size: 13px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: #cbd5e1;
+      margin: 0;
+    }
+    .row { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+    .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+    .grid-4 { display: grid; grid-template-columns: repeat(4, minmax(170px, 1fr)); gap: 12px; margin-bottom: 16px; }
+    @media (max-width: 980px) {
+      .grid-2 { grid-template-columns: 1fr; }
+      .grid-4 { grid-template-columns: repeat(2, 1fr); }
+    }
+    .btn {
+      background: var(--panel-2);
+      border: 1px solid var(--border-hi);
+      color: var(--text);
+      padding: 8px 14px;
+      border-radius: 7px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      transition: background 120ms, border-color 120ms, opacity 120ms;
+    }
+    .btn:hover:not(:disabled) { background: #1f2e47; border-color: #3d5780; }
+    .btn:disabled { opacity: 0.48; cursor: not-allowed; }
+    .btn-primary {
+      background: #0891b2;
+      border-color: #22d3ee;
+      color: #f8fafc;
+    }
+    .btn-primary:hover:not(:disabled) { background: #06b6d4; }
+    .btn-ghost {
+      background: transparent;
+      border-color: var(--border);
+      color: var(--muted);
+      padding: 6px 10px;
+      font-size: 12px;
+    }
+    .btn-ghost:hover:not(:disabled) { color: var(--text); border-color: var(--border-hi); }
+    .seg {
+      display: inline-flex;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 2px;
+    }
+    .seg button {
+      background: transparent;
+      border: none;
+      color: var(--muted);
+      padding: 6px 12px;
+      border-radius: 5px;
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .seg button.active {
+      background: var(--panel-2);
+      color: var(--accent);
+    }
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      margin-bottom: 10px;
+    }
+    .field label {
+      font-size: 12px;
+      color: var(--muted);
+      font-weight: 600;
+    }
+    .field input[type="text"], .field input[type="number"], select {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      color: var(--text);
+      border-radius: 6px;
+      padding: 7px 10px;
+      font-family: var(--mono);
+      font-size: 12.5px;
+      width: 100%;
+    }
+    .field input:focus, select:focus {
+      outline: none;
+      border-color: var(--accent);
+    }
+    select { width: auto; font-family: var(--sans); }
+    .check-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 13px;
+      color: var(--text);
+      cursor: pointer;
+      user-select: none;
+    }
+    .badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 4px;
+      font-family: var(--mono);
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+    }
+    .b-pass { background: var(--ok-bg); color: var(--ok); }
+    .b-info { background: var(--info-bg); color: var(--info); }
+    .b-warn { background: var(--warn-bg); color: var(--warn); }
+    .b-fail { background: var(--fail-bg); color: var(--fail); }
+    .kpi {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px 16px;
+    }
+    .kpi-label {
+      font-size: 11.5px;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      font-weight: 600;
+    }
+    .kpi-val {
+      font-family: var(--mono);
+      font-size: 26px;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+      color: var(--accent);
+      margin: 4px 0;
+    }
+    .kpi-val.good { color: var(--ok); }
+    .kpi-val.warn { color: var(--warn); }
+    .kpi-val.bad { color: var(--fail); }
+    .kpi-sub {
+      font-size: 12px;
+      color: var(--muted);
+      font-family: var(--mono);
+    }
+    .delta-pill {
+      display: inline-block;
+      margin-left: 8px;
+      padding: 1px 6px;
+      border-radius: 4px;
+      font-size: 11.5px;
+      font-family: var(--mono);
+      font-weight: 700;
+      vertical-align: middle;
+    }
+    .delta-better { background: var(--ok-bg); color: var(--ok); }
+    .delta-worse { background: var(--fail-bg); color: var(--fail); }
+    .delta-flat { background: var(--info-bg); color: var(--info); }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12.8px;
+    }
+    th, td {
+      text-align: left;
+      padding: 8px 10px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+    th {
+      color: var(--muted);
+      font-size: 11.5px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      background: rgba(255, 255, 255, 0.02);
+    }
+    td.num, th.num { font-family: var(--mono); font-variant-numeric: tabular-nums; text-align: right; }
+    code {
+      font-family: var(--mono);
+      font-size: 12px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 1px 5px;
+    }
+    .adapter-box {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 14px;
+      padding: 12px 14px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      flex-wrap: wrap;
+    }
+    .log-box {
+      background: #05080d;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px 14px;
+      font-family: var(--mono);
+      font-size: 12px;
+      color: #cbd5e1;
+      max-height: 220px;
+      overflow-y: auto;
+      white-space: pre-wrap;
+      line-height: 1.5;
+    }
+    .warn-banner {
+      background: var(--warn-bg);
+      border: 1px solid rgba(251, 191, 36, 0.35);
+      border-radius: 8px;
+      padding: 10px 13px;
+      color: #fde68a;
+      font-size: 12.5px;
+      margin-bottom: 12px;
+    }
+    .chart-wrap {
+      position: relative;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px;
+    }
+    canvas { display: block; width: 100%; height: 240px; }
+    .chart-readout {
+      font-family: var(--mono);
+      font-size: 11.5px;
+      color: var(--muted);
+      margin-top: 6px;
+      min-height: 18px;
+    }
+    .stack-bar {
+      display: flex;
+      height: 20px;
+      border-radius: 6px;
+      overflow: hidden;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      margin: 8px 0 12px;
+    }
+    .stack-seg { height: 100%; transition: width 200ms; }
+    .legend {
+      display: flex;
+      gap: 14px;
+      flex-wrap: wrap;
+      font-size: 12px;
+      color: var(--muted);
+      margin-bottom: 10px;
+    }
+    .legend-dot {
+      display: inline-block;
+      width: 9px;
+      height: 9px;
+      border-radius: 2px;
+      margin-right: 5px;
+      vertical-align: middle;
+    }
+    .diag-list { display: flex; flex-direction: column; gap: 8px; }
+    .diag-item {
+      display: flex;
+      gap: 10px;
+      align-items: flex-start;
+      padding: 9px 12px;
+      border-radius: 7px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+    }
+    .diag-title { font-weight: 600; color: #f1f5f9; font-size: 13px; }
+    .diag-detail { color: var(--muted); font-size: 12.3px; margin-top: 2px; }
+    .empty-state {
+      text-align: center;
+      padding: 46px 20px;
+      color: var(--muted);
+    }
+    .empty-state h2 { margin: 0 0 8px; color: var(--text); font-size: 17px; }
+  </style>
+</head>
+<body>
+<div class="shell">
+  <aside class="rail">
+    <div class="brand">
+      <div class="brand-title"><span class="brand-dot"></span> P+ Lag Test</div>
+      <div class="brand-sub">RAM-ONLY | NO FLASH WRITES</div>
+    </div>
+
+    <nav class="nav">
+      <button id="nav-setup" class="active" onclick="switchView('setup')">
+        <span>Setup &amp; Run</span>
+        <span id="nav-audit-chip" class="badge b-info" style="display:none"></span>
+      </button>
+      <button id="nav-results" onclick="switchView('results')">
+        <span>Results &amp; Compare</span>
+        <span id="nav-runs-chip" class="badge b-info">0</span>
+      </button>
+      <button id="nav-about" onclick="switchView('about')">
+        <span>Protocol &amp; Safety</span>
+      </button>
+    </nav>
+
+    <div class="rail-sec-title">Saved Runs</div>
+    <div id="history-list" class="history-list">
+      <div style="font-size:12px;color:var(--dim);padding:6px;">No saved runs yet.</div>
+    </div>
+
+    <div class="rail-footer">
+      <span>v__PPLUS_VERSION__</span>
+      <button class="btn btn-ghost" onclick="quitApp()">Quit App</button>
+    </div>
+  </aside>
+
+  <main class="main">
+    <!-- ==================== VIEW 1: SETUP & RUN ==================== -->
+    <section id="view-setup" class="view active">
+      <div class="page-head">
+        <div>
+          <h1>Project+ Lossless Adapter Lag Test</h1>
+          <p class="subtitle">Uses your adapter's stock Slippi Lag Test mode with zero firmware writes and zero sd.raw copying.</p>
+        </div>
+        <div class="row">
+          <button class="btn" onclick="triggerImport()">Import JSON / LAM2 Capture</button>
+          <input id="import-input" type="file" accept=".json,.txt" style="display:none" onchange="handleImportFile(event)" />
+        </div>
+      </div>
+
+      <!-- Adapter Status -->
+      <div class="panel">
+        <div class="panel-head">
+          <h2 class="panel-title">1. Lossless Adapter Status (On-Demand RAM-Only Check)</h2>
+          <div class="row">
+            <button id="btn-check-adapter" class="btn" onclick="checkAdapter(false)">Check Adapter (RAM-Only)</button>
+          </div>
+        </div>
+        <div class="adapter-box">
+          <div>
+            <div class="row" style="gap:8px;margin-bottom:4px;">
+              <span id="adapter-badge" class="badge b-info">NOT CHECKED</span>
+              <strong id="adapter-headline">USB not polled yet</strong>
+            </div>
+            <div id="adapter-msg" style="font-size:12.5px;color:var(--muted);">
+              Click "Check Adapter" after switching your Lossless Adapter into stock Slippi Lag Test mode (via the adapter button or LAM2, with LAM2 closed). This app never flashes firmware.
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Target Emulator & Run Config -->
+      <div class="grid-2">
+        <div class="panel">
+          <div class="panel-head">
+            <h2 class="panel-title">2. Target Emulator</h2>
+            <div class="seg">
+              <button id="seg-bo" class="active" onclick="setInstallKind('brawl_online')">Brawl Online</button>
+              <button id="seg-pp" onclick="setInstallKind('project_plus')">Regular P+ Dolphin</button>
+            </div>
+          </div>
+          <div id="bo-auto-note" style="font-size:12.5px;color:var(--muted);margin-bottom:10px;"></div>
+          <div class="field">
+            <label for="in-dolphin">Dolphin Executable</label>
+            <input id="in-dolphin" type="text" placeholder="Auto-detected for Brawl Online" />
+          </div>
+          <div class="field">
+            <label for="in-launcher">Project+ Launcher (.dol)</label>
+            <input id="in-launcher" type="text" placeholder="Project+ Offline Launcher.dol" />
+          </div>
+          <div class="field">
+            <label for="in-userdir">Dolphin User Directory (read-only copy into temp folder)</label>
+            <input id="in-userdir" type="text" placeholder="Auto-detected User folder" />
+          </div>
+          <div class="field">
+            <label for="in-iso">Brawl NTSC-U Rev 2 ISO</label>
+            <input id="in-iso" type="text" placeholder="Super Smash Bros. Brawl (RSBE01).iso" />
+          </div>
+          <div class="field">
+            <label for="in-sd">Project+ sd.raw (mounted read-only, never copied)</label>
+            <input id="in-sd" type="text" placeholder="sd.raw" />
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <h2 class="panel-title">3. Test Options &amp; Launch</h2>
+          </div>
+
+          <div class="field">
+            <label for="sel-crt">CRT Comparison Baseline</label>
+            <select id="sel-crt" onchange="onCrtSelectChange()">
+              <option value="pplus_est">Est. Project+ Wii + CRT (74.9 ms = 58.2 + 1f)</option>
+              <option value="melee_crt">Melee Console + CRT + PDF (58.2 ms)</option>
+              <option value="custom">Custom Measured Wii + CRT Baseline...</option>
+            </select>
+          </div>
+          <div id="custom-crt-wrap" class="field" style="display:none">
+            <label for="in-crt-ms">Custom CRT Reference (ms)</label>
+            <input id="in-crt-ms" type="number" step="0.1" value="74.9" />
+          </div>
+
+          <div style="display:flex;flex-direction:column;gap:8px;margin:12px 0 14px;">
+            <label class="check-row">
+              <input id="chk-autoboot" type="checkbox" checked />
+              <span>Auto-boot straight to Final Destination (uncheck for manual CSS/Versus A/B test)</span>
+            </label>
+            <label class="check-row">
+              <input id="chk-varred" type="checkbox" checked />
+              <span>Enable adapter variance reduction (standard LAM2 behavior)</span>
+            </label>
+            <label class="check-row">
+              <input id="chk-await" type="checkbox" />
+              <span>Await extra button press after match start (only if needed)</span>
+            </label>
+          </div>
+
+          <div class="warn-banner">
+            <strong>Photosensitivity Warning:</strong> The stock Lossless Adapter flashes the screen pure black/white faster than 10 times/second. Hold the sensor at vertical center, press the adapter button once to start, look away for 20+ seconds, press the button again to stop, then close Dolphin.
+          </div>
+
+          <div class="row">
+            <button id="btn-run-hw" class="btn btn-primary" onclick="startRun(false)">Start Project+ Lag Test</button>
+            <button id="btn-run-mock" class="btn" onclick="startRun(true)">Preview with Mock Run</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Live Job Progress Console -->
+      <div id="job-panel" class="panel" style="display:none">
+        <div class="panel-head">
+          <div class="row" style="gap:8px;">
+            <h2 class="panel-title">Live Run Progress</h2>
+            <span id="job-badge" class="badge b-info">IDLE</span>
+          </div>
+          <button id="btn-open-job-result" class="btn btn-primary" style="display:none" onclick="openJobResult()">Open Result</button>
+        </div>
+        <div id="job-logs" class="log-box"></div>
+      </div>
+
+      <!-- Setup Audit -->
+      <div class="panel">
+        <div class="panel-head">
+          <div class="row" style="gap:10px;">
+            <h2 class="panel-title">4. Dolphin &amp; Display Setup Audit (Read-Only)</h2>
+            <span id="audit-summary-pills" class="row" style="gap:6px;"></span>
+          </div>
+          <button class="btn" onclick="runAudit()">Re-Audit Setup</button>
+        </div>
+        <div id="audit-meta" style="font-size:12.5px;color:var(--muted);margin-bottom:10px;"></div>
+        <div style="overflow-x:auto;">
+          <table>
+            <thead>
+              <tr><th>Status</th><th>Area</th><th>Setting</th><th>Actual</th><th>Recommended</th><th>Details</th></tr>
+            </thead>
+            <tbody id="audit-tbody">
+              <tr><td colspan="6" style="color:var(--muted);">Loading setup audit...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== VIEW 2: RESULTS & COMPARE ==================== -->
+    <section id="view-results" class="view">
+      <div class="page-head">
+        <div>
+          <h1 id="res-title">Results &amp; Waveform Inspector</h1>
+          <p id="res-subtitle" class="subtitle">Select a run from Saved Runs, import a capture, or run a Mock Preview.</p>
+        </div>
+        <div class="row">
+          <label style="font-size:12px;color:var(--muted);font-weight:600;">Compare vs:</label>
+          <select id="sel-compare" onchange="onCompareChange()">
+            <option value="">None (single run)</option>
+          </select>
+          <button id="btn-export-html" class="btn" disabled onclick="exportCurrentHtml()">Export Standalone HTML</button>
+        </div>
+      </div>
+
+      <div id="res-empty" class="panel empty-state">
+        <h2>No Lag Test Loaded Yet</h2>
+        <p>Run a Project+ lag test, click <strong>Preview with Mock Run</strong>, or import a saved JSON / LAM2 capture to inspect waveforms, quantiles, and Brawl Online delay projections.</p>
+        <div class="row" style="justify-content:center;margin-top:14px;">
+          <button class="btn btn-primary" onclick="switchView('setup')">Go to Setup &amp; Run</button>
+          <button class="btn" onclick="startRun(true)">Preview with Mock Run</button>
+        </div>
+      </div>
+
+      <div id="res-body" style="display:none">
+        <!-- 4 Hero KPI Cards -->
+        <div class="grid-4">
+          <div class="kpi">
+            <div class="kpi-label">Offline P+ Avg (80%)</div>
+            <div class="kpi-val" id="kpi-avg80">--</div>
+            <div class="kpi-sub" id="kpi-avg80-sub">--</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label" id="kpi-crt-label">vs CRT Reference</div>
+            <div class="kpi-val" id="kpi-crt">--</div>
+            <div class="kpi-sub" id="kpi-crt-sub">--</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label">Pixel Response (0% to 80%)</div>
+            <div class="kpi-val" id="kpi-resp">--</div>
+            <div class="kpi-sub" id="kpi-resp-sub">--</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label">Unattributed System Lag</div>
+            <div class="kpi-val" id="kpi-unattr">--</div>
+            <div class="kpi-sub" id="kpi-unattr-sub">--</div>
+          </div>
+        </div>
+
+        <!-- Diagnostics -->
+        <div id="diag-panel" class="panel" style="display:none">
+          <div class="panel-head">
+            <h2 class="panel-title">Physical Sanity Diagnostics</h2>
+          </div>
+          <div id="diag-list" class="diag-list"></div>
+        </div>
+
+        <!-- Waveforms + Histogram -->
+        <div class="grid-2">
+          <div class="panel">
+            <div class="panel-head" style="flex-wrap:nowrap;min-height:34px;">
+              <h2 class="panel-title">Luminance Rise (4 Traces)</h2>
+              <div class="seg">
+                <button id="wf-nits" class="active" onclick="setWaveformMode('nits')">Nits</button>
+                <button id="wf-adc" onclick="setWaveformMode('adc')">ADC</button>
+              </div>
+            </div>
+            <div class="chart-wrap">
+              <canvas id="canvas-waveform"></canvas>
+              <div id="wf-readout" class="chart-readout">Hover over chart to inspect exact ms and luminance.</div>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-head" style="flex-wrap:nowrap;min-height:34px;">
+              <h2 class="panel-title">Sample Distribution</h2>
+              <span id="hist-meta" style="font-family:var(--mono);font-size:11.5px;color:var(--muted);"></span>
+            </div>
+            <div class="chart-wrap">
+              <canvas id="canvas-hist"></canvas>
+              <div id="hist-readout" class="chart-readout">Vertical markers show 10%, 50% (Median), and 90% quantiles.</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Quantiles table -->
+        <div class="panel">
+          <div class="panel-head"><h2 class="panel-title">Latency Quantiles (Filtered, |x - median| &lt;= 30 ms)</h2></div>
+          <table>
+            <thead>
+              <tr><th class="num">Min</th><th class="num">0.1%</th><th class="num">1%</th><th class="num">10%</th><th class="num">50% (Median)</th><th class="num">90%</th><th class="num">99%</th><th class="num">99.9%</th><th class="num">Max</th></tr>
+            </thead>
+            <tbody id="quant-tbody"></tbody>
+          </table>
+        </div>
+
+        <!-- Breakdown -->
+        <div class="panel">
+          <div class="panel-head"><h2 class="panel-title">Attributable vs Unattributed Latency Breakdown</h2></div>
+          <div id="stack-bar" class="stack-bar"></div>
+          <div id="stack-legend" class="legend"></div>
+          <table>
+            <thead>
+              <tr><th>Component</th><th class="num">Latency</th><th>Explanation</th></tr>
+            </thead>
+            <tbody id="breakdown-tbody"></tbody>
+          </table>
+        </div>
+
+        <!-- Brawl Online Effective Latency Projections -->
+        <div id="proj-panel" class="panel" style="display:none">
+          <div class="panel-head">
+            <h2 class="panel-title">Brawl Online Effective Latency Projections (Gprb::Session)</h2>
+          </div>
+          <p style="margin:0 0 10px;font-size:12.5px;color:var(--muted);">
+            Brawl Online runs 0f added delay offline. Online GameCube matches enable host-decoded input (saving up to 1f vs Brawl's offline async pad queue), add GekkoNet local input delay by ping/profile, and optionally hold presentation by 0 to 8 ms when <code>RollbackPresentPacing = True</code>.
+          </p>
+          <table>
+            <thead>
+              <tr><th>Scenario</th><th class="num">Delay</th><th class="num">Est. w/ Host Decode</th><th class="num">Conservative (+D Raw)</th><th>Present Pacing</th><th class="num">vs CRT Ref</th><th>Notes</th></tr>
+            </thead>
+            <tbody id="proj-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== VIEW 3: PROTOCOL & SAFETY ==================== -->
+    <section id="view-about" class="view">
+      <div class="page-head">
+        <div>
+          <h1>Protocol &amp; Hardware Safety Architecture</h1>
+          <p class="subtitle">Clean-room Project+ instrumentation interoperable with Input Integrity's stock Lossless Adapter lag-test firmware.</p>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="panel">
+          <div class="panel-head"><h2 class="panel-title">Hardware Safety Guarantees</h2></div>
+          <ul style="margin:0;padding-left:18px;color:var(--muted);line-height:1.7;">
+            <li><strong>Zero firmware writes / no custom firmware:</strong> The USB client implements ONLY the 11 volatile RAM-only control requests of stock <code>LAG_TEST_AUTO_MELEE</code> mode (<code>27..32, 42, 100, 101, 200, 201</code>) with a strict per-request direction allowlist. Bootloader and flash-write commands do not exist in this codebase.</li>
+            <li><strong>Zero automatic USB polling:</strong> Opening this app never touches your Lossless Adapter until you explicitly click <em>Check Adapter</em> or <em>Start Project+ Lag Test</em>.</li>
+            <li><strong>Read-only sd.raw &amp; isolated User dir:</strong> Every test runs in a temporary User directory copying Config/Shaders/Cache and mounting your existing <code>sd.raw</code> read-only (<code>WiiSDCardAllowWrites = False</code>).</li>
+            <li><strong>Localhost-only + CSRF protected:</strong> This GUI server binds strictly to <code>127.0.0.1</code> and validates <code>Host</code>, <code>Origin</code>, and a per-session random CSRF token on every write endpoint.</li>
+          </ul>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head"><h2 class="panel-title">Project+ 3.2.1 Payload (0-Frame Parity)</h2></div>
+          <ul style="margin:0;padding-left:18px;color:var(--muted);line-height:1.7;">
+            <li>Installed via conditional Dolphin <code>[OnFrame]</code> patches at unused MEM1 <code>0x80003900</code> (<code>RSBE01.ini</code>, <code>00000000.ini</code>, and <code>ID-&lt;launcher&gt;.ini</code>).</li>
+            <li>Auto-boots cleanly through <code>scMemoryChange(0)</code> straight into Final Destination Training Mode (Mario vs Fox) in ~5 seconds, suppressing Training pause against the adapter's ~5.6s blind init macro.</li>
+            <li>Issues a 120-frame <code>PADControlMotor(0..3, 1)</code> boot-ready rumble pulse on match start, then cleanly turns motors off at frame 121.</li>
+            <li>Draws an edge-to-edge pure white (<code>X</code>) or pure black (<code>A</code>) GX quad right before <code>GXCopyDisp</code> after the full 3D match renders - verified live in D3D Dolphin at exact 0-frame parity with Mario entering JumpSquat (<code>0x0A</code>).</li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head"><h2 class="panel-title">Credits &amp; License</h2></div>
+        <p style="margin:0;color:var(--muted);font-size:13px;">
+          Licensed under GNU GPL v3.0 or later. Built to interoperate cleanly with <strong>Input Integrity</strong>'s Lossless Adapter hardware without redistributing proprietary binaries. Target pipeline verified directly against <strong>Brawl Online</strong> (<code>sarahkittyy/brawlonline.net</code>), <strong>Project+</strong>, and <strong>doldecomp/brawl</strong>.
+        </p>
+      </div>
+    </section>
+  </main>
+</div>
+
+<script>
+const CSRF_TOKEN = "__PPLUS_CSRF_TOKEN__";
+const FRAME_MS = (1000.0 * 1001.0) / 60000.0;
+const TRACE_COLORS = ["#22d3ee", "#a78bfa", "#34d399", "#fbbf24"];
+
+let appInfo = null;
+let installKind = "brawl_online";
+let savedRuns = [];
+let currentRunName = "";
+let currentReport = null;
+let compareReport = null;
+let waveformMode = "nits";
+let jobPollTimer = null;
+let pollErrors = 0;
+let loadRunSeq = 0;
+let heartbeatTimer = null;
+let appStopped = false;
+
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g, c => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+  }[c]));
+}
+
+function num(v, fallback = 0) {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function fmt(v, digits = 2, fallback = 0) {
+  return num(v, fallback).toFixed(digits);
+}
+
+function setRunControlsDisabled(disabled) {
+  document.getElementById("btn-run-hw").disabled = disabled;
+  document.getElementById("btn-run-mock").disabled = disabled;
+  document.getElementById("btn-check-adapter").disabled = disabled;
+}
+
+async function apiGet(path) {
+  const r = await fetch(path, { cache: "no-store" });
+  const data = await r.json();
+  if (!r.ok) throw new Error(data.error || `HTTP ${r.status}`);
+  return data;
+}
+
+async function apiPost(path, body) {
+  const r = await fetch(path, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-CSRF-Token": CSRF_TOKEN,
+    },
+    body: JSON.stringify(body || {}),
+  });
+  const data = await r.json();
+  if (!r.ok) throw new Error(data.error || `HTTP ${r.status}`);
+  return data;
+}
+
+function switchView(name) {
+  for (const v of ["setup", "results", "about"]) {
+    document.getElementById("view-" + v).classList.toggle("active", v === name);
+    document.getElementById("nav-" + v).classList.toggle("active", v === name);
+  }
+  if (name === "results" && currentReport) {
+    requestAnimationFrame(() => {
+      drawWaveforms();
+      drawHistogram();
+    });
+  }
+}
+
+function setInstallKind(kind) {
+  installKind = kind;
+  document.getElementById("seg-bo").classList.toggle("active", kind === "brawl_online");
+  document.getElementById("seg-pp").classList.toggle("active", kind === "project_plus");
+  if (kind === "brawl_online" && appInfo && appInfo.brawl_online) {
+    const bo = appInfo.brawl_online;
+    document.getElementById("in-dolphin").value = bo.dolphin_exe || "";
+    document.getElementById("in-launcher").value = bo.launcher_dol || "";
+    document.getElementById("in-userdir").value = bo.user_dir || "";
+    document.getElementById("in-iso").value = bo.brawl_iso || "";
+    document.getElementById("in-sd").value = bo.sd_raw || "";
+    document.getElementById("bo-auto-note").textContent = bo.detected
+      ? `Auto-detected Brawl Online ${bo.version || ""} installation.`
+      : "Brawl Online not found in default AppData folder; fill paths manually.";
+  } else {
+    document.getElementById("bo-auto-note").textContent =
+      "Specify paths for your standalone Project+ Dolphin build (Dolphin.exe, Project+ Launcher.dol, User dir, Brawl ISO, sd.raw).";
+  }
+  runAudit();
+}
+
+function onCrtSelectChange() {
+  const v = document.getElementById("sel-crt").value;
+  document.getElementById("custom-crt-wrap").style.display = v === "custom" ? "flex" : "none";
+}
+
+async function initApp() {
+  try {
+    appInfo = await apiGet("/api/info");
+    setInstallKind("brawl_online");
+    await refreshRuns();
+  } catch (err) {
+    console.error(err);
+  }
+}
+
+async function runAudit() {
+  const tbody = document.getElementById("audit-tbody");
+  tbody.innerHTML = '<tr><td colspan="6" style="color:var(--muted);">Running read-only setup audit...</td></tr>';
+  try {
+    const rep = await apiPost("/api/audit", {
+      kind: installKind,
+      user_dir: document.getElementById("in-userdir").value.trim(),
+    });
+    renderAudit(rep);
+  } catch (err) {
+    document.getElementById("audit-meta").textContent = "";
+    document.getElementById("audit-summary-pills").innerHTML = '<span class="badge b-warn">UNAVAILABLE</span>';
+    tbody.innerHTML = `<tr><td colspan="6" style="color:var(--warn);">${esc(err.message)}</td></tr>`;
+  }
+}
+
+function renderAudit(rep) {
+  const counts = { pass: 0, warn: 0, fail: 0, info: 0 };
+  for (const f of rep.findings || []) {
+    if (counts[f.severity] !== undefined) counts[f.severity]++;
+  }
+  const pills = [];
+  if (counts.fail) pills.push(`<span class="badge b-fail">${counts.fail} FAIL</span>`);
+  if (counts.warn) pills.push(`<span class="badge b-warn">${counts.warn} WARN</span>`);
+  pills.push(`<span class="badge b-pass">${counts.pass} PASS</span>`);
+  document.getElementById("audit-summary-pills").innerHTML = pills.join("");
+
+  const chip = document.getElementById("nav-audit-chip");
+  chip.style.display = "inline-block";
+  if (counts.fail) { chip.className = "badge b-fail"; chip.textContent = `${counts.fail} FAIL`; }
+  else if (counts.warn) { chip.className = "badge b-warn"; chip.textContent = `${counts.warn} WARN`; }
+  else { chip.className = "badge b-pass"; chip.textContent = "OK"; }
+
+  document.getElementById("audit-meta").textContent =
+    `${rep.install_kind} ${rep.dolphin_version || ""} | GFX: ${rep.gfx_backend} | Audio: ${rep.audio_backend} | Online Delay: ${rep.online_input_delay_label} | User: ${rep.user_dir}`;
+
+  const tbody = document.getElementById("audit-tbody");
+  tbody.innerHTML = (rep.findings || []).map(f => {
+    const cls = f.severity === "pass" ? "b-pass" : f.severity === "fail" ? "b-fail" : f.severity === "warn" ? "b-warn" : "b-info";
+    return `<tr>
+      <td><span class="badge ${cls}">${esc(f.severity)}</span></td>
+      <td>${esc(f.category)}</td>
+      <td>${esc(f.setting)}</td>
+      <td><code>${esc(f.actual)}</code></td>
+      <td><code>${esc(f.recommended)}</code></td>
+      <td style="color:var(--muted);">${esc(f.message)}</td>
+    </tr>`;
+  }).join("");
+}
+
+async function checkAdapter(mock) {
+  const btn = document.getElementById("btn-check-adapter");
+  btn.disabled = true;
+  document.getElementById("adapter-badge").className = "badge b-info";
+  document.getElementById("adapter-badge").textContent = "CHECKING";
+  document.getElementById("adapter-headline").textContent = "Querying DeviceId (bRequest=42, RAM-only)...";
+  try {
+    const st = await apiPost("/api/adapter-status", { mock: Boolean(mock) });
+    const badge = document.getElementById("adapter-badge");
+    if (st.ready_for_lag_test) {
+      badge.className = "badge b-pass";
+      badge.textContent = "READY";
+      document.getElementById("adapter-headline").textContent =
+        `Slippi Lag Test Mode (Board rev ${st.board_revision || "?"}, FW v${st.program_version || "?"})`;
+    } else if (st.connected) {
+      badge.className = "badge b-warn";
+      badge.textContent = st.device_mode || "WRONG MODE";
+      document.getElementById("adapter-headline").textContent = `Adapter connected, switch mode first`;
+    } else {
+      badge.className = "badge b-fail";
+      badge.textContent = "NOT FOUND";
+      document.getElementById("adapter-headline").textContent = "Lossless Adapter not accessible";
+    }
+    document.getElementById("adapter-msg").textContent = st.message || "";
+  } catch (err) {
+    document.getElementById("adapter-badge").className = "badge b-fail";
+    document.getElementById("adapter-badge").textContent = "ERROR";
+    document.getElementById("adapter-headline").textContent = "Adapter query failed";
+    document.getElementById("adapter-msg").textContent = err.message;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function startRun(isMock) {
+  const crtPreset = document.getElementById("sel-crt").value;
+  const payload = {
+    kind: installKind,
+    dolphin_exe: document.getElementById("in-dolphin").value.trim(),
+    launcher_dol: document.getElementById("in-launcher").value.trim(),
+    user_dir: document.getElementById("in-userdir").value.trim(),
+    brawl_iso: document.getElementById("in-iso").value.trim(),
+    sd_raw: document.getElementById("in-sd").value.trim(),
+    crt_preset: crtPreset,
+    crt_reference_ms: parseFloat(document.getElementById("in-crt-ms").value) || 74.9,
+    auto_boot: document.getElementById("chk-autoboot").checked,
+    use_variance_reduction: document.getElementById("chk-varred").checked,
+    await_button_press: document.getElementById("chk-await").checked,
+    mock: Boolean(isMock),
+  };
+
+  document.getElementById("job-panel").style.display = "block";
+  document.getElementById("btn-open-job-result").style.display = "none";
+  setRunControlsDisabled(true);
+  pollErrors = 0;
+  document.getElementById("job-logs").textContent = "Starting run...";
+
+  try {
+    await apiPost("/api/run", payload);
+    pollJob();
+  } catch (err) {
+    document.getElementById("job-badge").className = "badge b-fail";
+    document.getElementById("job-badge").textContent = "ERROR";
+    document.getElementById("job-logs").textContent = "ERROR: " + err.message;
+    setRunControlsDisabled(false);
+  }
+}
+
+async function pollJob() {
+  if (jobPollTimer) clearTimeout(jobPollTimer);
+  try {
+    const job = await apiGet("/api/job");
+    pollErrors = 0;
+    const badge = document.getElementById("job-badge");
+    const logs = document.getElementById("job-logs");
+    logs.textContent = (job.logs || []).join("\n");
+    logs.scrollTop = logs.scrollHeight;
+
+    if (job.status === "running") {
+      badge.className = "badge b-info";
+      badge.textContent = `RUNNING (${String(job.mode || "").toUpperCase()})`;
+      jobPollTimer = setTimeout(pollJob, 400);
+    } else if (job.status === "done") {
+      badge.className = "badge b-pass";
+      badge.textContent = "COMPLETE";
+      setRunControlsDisabled(false);
+      if (job.result_filename) {
+        document.getElementById("btn-open-job-result").style.display = "inline-flex";
+        document.getElementById("btn-open-job-result").dataset.file = job.result_filename;
+        await loadRun(job.result_filename);
+        switchView("results");
+      } else {
+        await refreshRuns();
+      }
+    } else if (job.status === "error") {
+      badge.className = "badge b-fail";
+      badge.textContent = "FAILED";
+      setRunControlsDisabled(false);
+    }
+  } catch (err) {
+    pollErrors++;
+    if (pollErrors <= 5) {
+      jobPollTimer = setTimeout(pollJob, 800);
+      return;
+    }
+    document.getElementById("job-badge").className = "badge b-warn";
+    document.getElementById("job-badge").textContent = "POLL LOST";
+    document.getElementById("job-logs").textContent += `\nWARNING: Lost contact with local server (${err.message}).`;
+    setRunControlsDisabled(false);
+  }
+}
+
+async function openJobResult() {
+  const f = document.getElementById("btn-open-job-result").dataset.file;
+  if (f) {
+    await loadRun(f);
+    switchView("results");
+  }
+}
+
+function triggerImport() {
+  document.getElementById("import-input").click();
+}
+
+async function handleImportFile(ev) {
+  const file = ev.target.files && ev.target.files[0];
+  ev.target.value = "";
+  if (!file) return;
+  try {
+    const content = await file.text();
+    const res = await apiPost("/api/import", { filename: file.name, content });
+    await loadRun(res.filename);
+    switchView("results");
+  } catch (err) {
+    alert("Import failed: " + err.message);
+  }
+}
+
+async function refreshRuns() {
+  const data = await apiGet("/api/runs");
+  savedRuns = data.runs || [];
+  document.getElementById("nav-runs-chip").textContent = String(savedRuns.length);
+
+  const list = document.getElementById("history-list");
+  if (!savedRuns.length) {
+    list.innerHTML = '<div style="font-size:12px;color:var(--dim);padding:6px;">No saved runs yet.</div>';
+  } else {
+    list.innerHTML = savedRuns.map(r => {
+      const sel = r.filename === currentRunName ? " selected" : "";
+      const tag = r.is_mock ? " [MOCK]" : "";
+      return `<button class="hist-item${sel}" data-filename="${esc(r.filename)}">
+        <div class="hist-ms">${fmt(r.average80_ms, 2)} ms${tag}</div>
+        <div class="hist-meta">${esc(r.filename)}</div>
+        <div class="hist-meta">n=${Math.trunc(num(r.nb_measures))} | ${fmt(r.polling_rate_hz, 0)} Hz</div>
+      </button>`;
+    }).join("");
+  }
+
+  const cmp = document.getElementById("sel-compare");
+  const prevCmp = cmp.value;
+  cmp.innerHTML = '<option value="">None (single run)</option>' + savedRuns
+    .filter(r => r.filename !== currentRunName)
+    .map(r => `<option value="${esc(r.filename)}">${fmt(r.average80_ms, 2)} ms - ${esc(r.filename)}</option>`)
+    .join("");
+  if (prevCmp && prevCmp !== currentRunName && savedRuns.some(r => r.filename === prevCmp)) {
+    cmp.value = prevCmp;
+  } else {
+    compareReport = null;
+  }
+}
+
+async function selectHistoryRun(filename) {
+  await loadRun(filename);
+  switchView("results");
+}
+
+async function loadRun(filename) {
+  const seq = ++loadRunSeq;
+  try {
+    const rep = await apiGet("/api/runs/" + encodeURIComponent(filename));
+    if (seq !== loadRunSeq) return;
+    currentRunName = filename;
+    currentReport = rep;
+    await refreshRuns();
+    if (seq !== loadRunSeq) return;
+    renderResults();
+  } catch (err) {
+    alert("Could not load run: " + err.message);
+  }
+}
+
+async function onCompareChange() {
+  const fn = document.getElementById("sel-compare").value;
+  try {
+    if (!fn) {
+      compareReport = null;
+    } else {
+      compareReport = await apiGet("/api/runs/" + encodeURIComponent(fn));
+    }
+    renderResults();
+  } catch (err) {
+    compareReport = null;
+    document.getElementById("sel-compare").value = "";
+    alert("Could not load comparison run: " + err.message);
+    renderResults();
+  }
+}
+
+function exportCurrentHtml() {
+  if (!currentRunName) return;
+  window.location.href = "/api/runs/" + encodeURIComponent(currentRunName) + "/html";
+}
+
+function getPrimary(rep) {
+  if (!rep || !Array.isArray(rep.run_analyses) || !rep.run_analyses.length) return null;
+  const idx = Math.trunc(num(rep.primary_run_index, 0));
+  return rep.run_analyses[idx] || rep.run_analyses[0];
+}
+
+function deltaHtml(valA, valB) {
+  const a = Number(valA);
+  const b = Number(valB);
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return "";
+  const d = a - b;
+  const cls = Math.abs(d) < 0.05 ? "delta-flat" : (d < 0 ? "delta-better" : "delta-worse");
+  const sign = d >= 0 ? "+" : "";
+  return `<span class="delta-pill ${cls}">${sign}${d.toFixed(2)} ms</span>`;
+}
+
+function renderResults() {
+  const p = getPrimary(currentReport);
+  document.getElementById("btn-export-html").disabled = !currentReport;
+  if (!currentReport || !p) {
+    document.getElementById("res-empty").style.display = "block";
+    document.getElementById("res-body").style.display = "none";
+    return;
+  }
+  document.getElementById("res-empty").style.display = "none";
+  document.getElementById("res-body").style.display = "block";
+
+  const pB = getPrimary(compareReport);
+  const bd = currentReport.breakdown;
+  const bdB = compareReport ? compareReport.breakdown : null;
+
+  document.getElementById("res-title").textContent = currentReport.target_emulator || "Project+ Lag Test Result";
+  document.getElementById("res-subtitle").textContent =
+    `${currentRunName} | n=${Math.trunc(num(p.nb_measures))} (${Math.trunc(num(p.outliers_excluded))} outliers filtered) | Polling ${fmt(p.polling_rate_hz, 1)} Hz`;
+
+  // KPI 1: Avg80
+  const avg80 = num(p.average80_ms);
+  document.getElementById("kpi-avg80").innerHTML =
+    `${avg80.toFixed(2)} ms${pB ? deltaHtml(avg80, pB.average80_ms) : ""}`;
+  document.getElementById("kpi-avg80-sub").textContent =
+    `Median ${fmt(p.median_ms, 2)} ms | 10%-90%: ${fmt(p.quantile10_ms, 1)} to ${fmt(p.quantile90_ms, 1)} ms`;
+
+  // KPI 2: vs CRT
+  const crtMs = num(currentReport.crt_reference_ms, 74.9);
+  const deltaCrt = avg80 - crtMs;
+  const headroomFrames = (crtMs - avg80) / FRAME_MS;
+  const kpiCrt = document.getElementById("kpi-crt");
+  document.getElementById("kpi-crt-label").textContent = `vs ${currentReport.crt_reference_label || "CRT Baseline"}`;
+  kpiCrt.className = "kpi-val " + (deltaCrt <= 0 ? "good" : (deltaCrt <= 8 ? "warn" : "bad"));
+  kpiCrt.textContent = `${deltaCrt >= 0 ? "+" : ""}${deltaCrt.toFixed(2)} ms`;
+  document.getElementById("kpi-crt-sub").textContent =
+    `Ref ${crtMs.toFixed(1)} ms | Headroom ${headroomFrames >= 0 ? "+" : ""}${headroomFrames.toFixed(2)}f`;
+
+  // KPI 3: Pixel Response
+  const kpiResp = document.getElementById("kpi-resp");
+  if (p.remanence_measured) {
+    kpiResp.innerHTML = `${fmt(p.response_0_80_ms, 2)} ms${pB && pB.remanence_measured ? deltaHtml(p.response_0_80_ms, pB.response_0_80_ms) : ""}`;
+    document.getElementById("kpi-resp-sub").textContent =
+      `10%: ${fmt(p.average10_ms, 2)} | 60%: ${fmt(p.average60_ms, 2)} | 90%: ${fmt(p.average90_ms, 2)} ms`;
+  } else {
+    kpiResp.textContent = "n/a";
+    document.getElementById("kpi-resp-sub").textContent = "Remanence deltas not measured";
+  }
+
+  // KPI 4: Unattributed
+  const kpiUn = document.getElementById("kpi-unattr");
+  if (bd) {
+    const unattr = num(bd.unattributed_system_ms);
+    kpiUn.className = "kpi-val " + (unattr < -1 || unattr > 12 ? "warn" : "good");
+    kpiUn.innerHTML = `${unattr >= 0 ? "+" : ""}${unattr.toFixed(2)} ms${bdB ? deltaHtml(unattr, bdB.unattributed_system_ms) : ""}`;
+    document.getElementById("kpi-unattr-sub").textContent =
+      `Refresh ${Math.trunc(num(bd.refresh_hz, 60))} Hz | Poll ${fmt(bd.polling_rate_hz, 0)} Hz`;
+  } else {
+    kpiUn.className = "kpi-val";
+    kpiUn.textContent = "n/a";
+    document.getElementById("kpi-unattr-sub").textContent = "--";
+  }
+
+  // Diagnostics
+  const diags = Array.isArray(currentReport.diagnostics) ? currentReport.diagnostics : [];
+  const diagPanel = document.getElementById("diag-panel");
+  if (diags.length) {
+    diagPanel.style.display = "block";
+    document.getElementById("diag-list").innerHTML = diags.map(d => {
+      const cls = d.severity === "pass" ? "b-pass" : d.severity === "fail" ? "b-fail" : d.severity === "warn" ? "b-warn" : "b-info";
+      return `<div class="diag-item">
+        <span class="badge ${cls}">${esc(d.severity)}</span>
+        <div>
+          <div class="diag-title">${esc(d.title)}</div>
+          <div class="diag-detail">${esc(d.detail)}</div>
+        </div>
+      </div>`;
+    }).join("");
+  } else {
+    diagPanel.style.display = "none";
+  }
+
+  // Quantiles table
+  document.getElementById("quant-tbody").innerHTML = `<tr>
+    <td class="num">${fmt(p.min_ms, 2)}</td>
+    <td class="num">${fmt(p.quantile01_ms, 2)}</td>
+    <td class="num">${fmt(p.quantile1_ms, 2)}</td>
+    <td class="num">${fmt(p.quantile10_ms, 2)}</td>
+    <td class="num"><strong>${fmt(p.median_ms, 2)}</strong></td>
+    <td class="num">${fmt(p.quantile90_ms, 2)}</td>
+    <td class="num">${fmt(p.quantile99_ms, 2)}</td>
+    <td class="num">${fmt(p.quantile999_ms, 2)}</td>
+    <td class="num">${fmt(p.max_ms, 2)}</td>
+  </tr>`;
+
+  // Breakdown stacked bar + table
+  if (bd) {
+    const hz = Math.trunc(num(bd.refresh_hz, 60));
+    const pollHz = fmt(bd.polling_rate_hz, 0);
+    const unattr = num(bd.unattributed_system_ms);
+    const parts = [
+      { label: "59.94 Hz Engine", ms: num(bd.game_quantization_ms), color: "#38bdf8", desc: "Half-frame quantization (16.683 / 2)" },
+      { label: `Scanout (${hz} Hz)`, ms: num(bd.display_scanout_ms), color: "#818cf8", desc: `Vertical center scanout (500 / ${hz} Hz)` },
+      { label: "Pixel Response", ms: num(bd.pixel_response_ms), color: "#34d399", desc: "Estimated 0% to 80% luminance transition" },
+      { label: `USB Poll (${pollHz} Hz)`, ms: num(bd.usb_polling_ms), color: "#f59e0b", desc: `500 / ${pollHz} Hz` },
+      { label: "GCC Wire", ms: num(bd.gcc_controller_ms), color: "#94a3b8", desc: "GameCube controller wire overhead" },
+      { label: "Unattributed System", ms: Math.max(0, unattr), rawMs: unattr, color: "#f87171", desc: "Emulator, OS/GPU queue, and monitor scaler/processing" },
+    ];
+    const total = parts.reduce((acc, x) => acc + Math.max(0, x.ms), 0) || 1;
+    document.getElementById("stack-bar").innerHTML = parts
+      .map(x => `<div class="stack-seg" style="width:${(Math.max(0, x.ms) / total * 100).toFixed(2)}%;background:${x.color}" title="${esc(x.label)}: ${(x.rawMs ?? x.ms).toFixed(2)} ms"></div>`)
+      .join("");
+    document.getElementById("stack-legend").innerHTML = parts
+      .map(x => `<span><span class="legend-dot" style="background:${x.color}"></span>${esc(x.label)} (${(x.rawMs ?? x.ms).toFixed(2)} ms)</span>`)
+      .join("");
+    document.getElementById("breakdown-tbody").innerHTML = parts
+      .map(x => `<tr><td>${esc(x.label)}</td><td class="num">${(x.rawMs ?? x.ms).toFixed(2)} ms</td><td style="color:var(--muted);">${esc(x.desc)}</td></tr>`)
+      .join("");
+  } else {
+    document.getElementById("stack-bar").innerHTML = "";
+    document.getElementById("stack-legend").innerHTML = "";
+    document.getElementById("breakdown-tbody").innerHTML =
+      '<tr><td colspan="3" style="color:var(--muted);">No latency breakdown available for this capture.</td></tr>';
+  }
+
+  // Brawl Online Projections
+  const projs = Array.isArray(currentReport.online_projections) ? currentReport.online_projections : [];
+  const projPanel = document.getElementById("proj-panel");
+  if (projs.length) {
+    projPanel.style.display = "block";
+    document.getElementById("proj-tbody").innerHTML = projs.map(r => {
+      const vsCrt = num(r.vs_crt_delta_ms);
+      return `<tr>
+        <td>${esc(r.scenario)}</td>
+        <td class="num">${Math.trunc(num(r.delay_frames))}f</td>
+        <td class="num"><strong>${fmt(r.projected_with_host_decode_ms, 2)} ms</strong></td>
+        <td class="num">${fmt(r.projected_no_host_decode_ms, 2)} ms</td>
+        <td>${esc(r.present_pacing_range_ms)}</td>
+        <td class="num">${vsCrt >= 0 ? "+" : ""}${vsCrt.toFixed(2)} ms</td>
+        <td style="color:var(--muted);">${esc(r.notes)}</td>
+      </tr>`;
+    }).join("");
+  } else {
+    projPanel.style.display = "none";
+  }
+
+  requestAnimationFrame(() => {
+    drawWaveforms();
+    drawHistogram();
+  });
+}
+
+function setWaveformMode(mode) {
+  waveformMode = mode;
+  document.getElementById("wf-nits").classList.toggle("active", mode === "nits");
+  document.getElementById("wf-adc").classList.toggle("active", mode === "adc");
+  drawWaveforms();
+}
+
+function getActiveWaveforms() {
+  if (!currentReport) return { series: [], tickMs: 0.1, unit: "ADC", hasNits: false };
+  const cap = currentReport.capture;
+  const pidx = Math.trunc(num(currentReport.primary_run_index, 0));
+  const run = cap && Array.isArray(cap.runs) && cap.runs[pidx];
+  const rawUs = num(run && run.microseconds_between_adc_reads, 100);
+  const tickMs = (rawUs > 0 ? rawUs : 100) / 1000.0;
+  const hasNits = Array.isArray(currentReport.waveforms_nits) && currentReport.waveforms_nits.length > 0;
+  if (waveformMode === "nits" && hasNits) {
+    return { series: currentReport.waveforms_nits, tickMs, unit: "nits", hasNits };
+  }
+  const raw = (cap && Array.isArray(cap.waveforms)) ? cap.waveforms : [];
+  return { series: raw, tickMs, unit: "ADC", hasNits };
+}
+
+function setupCanvas(canvas) {
+  const dpr = window.devicePixelRatio || 1;
+  const rect = canvas.getBoundingClientRect();
+  const w = Math.max(120, Math.round(rect.width));
+  const h = 240;
+  const bw = Math.round(w * dpr);
+  const bh = Math.round(h * dpr);
+  canvas.width = bw;
+  canvas.height = bh;
+  const ctx = canvas.getContext("2d");
+  ctx.setTransform(bw / w, 0, 0, bh / h, 0, 0);
+  return { ctx, w, h };
+}
+
+function drawWaveforms(hoverX) {
+  const canvas = document.getElementById("canvas-waveform");
+  if (!canvas) return;
+  const { ctx, w, h } = setupCanvas(canvas);
+  ctx.clearRect(0, 0, w, h);
+
+  const { series, tickMs, unit, hasNits } = getActiveWaveforms();
+  document.getElementById("wf-nits").disabled = !hasNits;
+  document.getElementById("wf-nits").classList.toggle("active", unit === "nits");
+  document.getElementById("wf-adc").classList.toggle("active", unit === "ADC");
+
+  const defaultReadout = "Hover over chart to inspect exact ms and luminance.";
+  const nonEmpty = series.filter(s => Array.isArray(s) && s.length >= 2);
+  if (!nonEmpty.length) {
+    document.getElementById("wf-readout").textContent = defaultReadout;
+    ctx.fillStyle = "#64748b";
+    ctx.font = "13px sans-serif";
+    ctx.fillText("No photodiode waveform data in this capture.", 20, h / 2);
+    return;
+  }
+
+  const pad = { l: 50, r: 16, t: 16, b: 30 };
+  const pw = Math.max(20, w - pad.l - pad.r);
+  const ph = h - pad.t - pad.b;
+
+  let maxLen = 0;
+  let vmin = Infinity, vmax = -Infinity;
+  for (const s of nonEmpty) {
+    if (s.length > maxLen) maxLen = s.length;
+    for (let i = 0; i < s.length; i++) {
+      const v = num(s[i], 0);
+      if (v < vmin) vmin = v;
+      if (v > vmax) vmax = v;
+    }
+  }
+  const vspan = Math.max(vmax - vmin, 1e-3);
+  const maxMs = Math.max(maxLen - 1, 1) * tickMs;
+
+  // Grid
+  ctx.strokeStyle = "#1e2c42";
+  ctx.lineWidth = 1;
+  ctx.font = "11px Consolas, monospace";
+  ctx.fillStyle = "#8ea1bc";
+  for (let i = 0; i <= 4; i++) {
+    const y = pad.t + (i / 4) * ph;
+    ctx.beginPath(); ctx.moveTo(pad.l, y); ctx.lineTo(w - pad.r, y); ctx.stroke();
+    const val = vmax - (i / 4) * vspan;
+    ctx.textAlign = "right";
+    ctx.fillText(val.toFixed(0), pad.l - 6, y + 4);
+  }
+  for (let i = 0; i <= 5; i++) {
+    const x = pad.l + (i / 5) * pw;
+    ctx.beginPath(); ctx.moveTo(x, pad.t); ctx.lineTo(x, pad.t + ph); ctx.stroke();
+    ctx.textAlign = "center";
+    ctx.fillText(((i / 5) * maxMs).toFixed(0) + "ms", x, h - 10);
+  }
+
+  // Traces
+  nonEmpty.slice(0, 4).forEach((s, idx) => {
+    ctx.strokeStyle = TRACE_COLORS[idx % TRACE_COLORS.length];
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    const step = Math.max(1, Math.floor(s.length / 400));
+    for (let i = 0; i < s.length; i += step) {
+      const x = pad.l + (i / Math.max(maxLen - 1, 1)) * pw;
+      const y = pad.t + ph - ((num(s[i], 0) - vmin) / vspan) * ph;
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+  });
+
+  // Hover crosshair
+  if (typeof hoverX === "number" && hoverX >= pad.l && hoverX <= w - pad.r) {
+    const idx = Math.round(((hoverX - pad.l) / pw) * (maxLen - 1));
+    ctx.strokeStyle = "rgba(226, 232, 240, 0.4)";
+    ctx.setLineDash([3, 3]);
+    ctx.beginPath(); ctx.moveTo(hoverX, pad.t); ctx.lineTo(hoverX, pad.t + ph); ctx.stroke();
+    ctx.setLineDash([]);
+    const vals = nonEmpty.slice(0, 4).map((s, k) => `T${k + 1}=${num(s[Math.min(idx, s.length - 1)], 0).toFixed(1)}`);
+    document.getElementById("wf-readout").textContent =
+      `t = ${(idx * tickMs).toFixed(1)} ms | ${vals.join("  ")} (${unit})`;
+  } else {
+    document.getElementById("wf-readout").textContent = defaultReadout;
+  }
+}
+
+function drawHistogram() {
+  const canvas = document.getElementById("canvas-hist");
+  const metaEl = document.getElementById("hist-meta");
+  if (!canvas || !currentReport) return;
+  const { ctx, w, h } = setupCanvas(canvas);
+  ctx.clearRect(0, 0, w, h);
+
+  const p = getPrimary(currentReport);
+  const cap = currentReport.capture;
+  const pidx = Math.trunc(num(currentReport.primary_run_index, 0));
+  const run = cap && Array.isArray(cap.runs) && cap.runs[pidx];
+  const rawTicks = cap && Array.isArray(cap.measures_by_run) && cap.measures_by_run[pidx];
+  if (!p || !run || !Array.isArray(rawTicks) || !rawTicks.length) {
+    metaEl.textContent = "";
+    ctx.fillStyle = "#64748b";
+    ctx.font = "13px sans-serif";
+    ctx.fillText("No individual sample data available.", 20, h / 2);
+    return;
+  }
+
+  const rawUs = num(run.microseconds_between_adc_reads, 100);
+  const tickMs = (rawUs > 0 ? rawUs : 100) / 1000.0;
+  const expectedCount = Math.trunc(num(run.end_index, 0)) - Math.trunc(num(run.start_index, 0));
+  const slicedTicks = (expectedCount > 0 && rawTicks.length > expectedCount)
+    ? rawTicks.slice(0, expectedCount)
+    : rawTicks;
+  const addedDelayMs = num(p.added_delay_frames, 0) * FRAME_MS;
+  const med = num(p.median_ms, 0);
+
+  const allMs = [];
+  for (let i = 0; i < slicedTicks.length; i++) {
+    allMs.push(num(slicedTicks[i], 0) * tickMs + addedDelayMs);
+  }
+  let samples = allMs.filter(ms => Math.abs(ms - med) <= 30.0);
+  if (!samples.length) samples = allMs;
+  if (!samples.length) {
+    metaEl.textContent = "";
+    return;
+  }
+
+  let minMs = Infinity, maxMs = -Infinity;
+  for (let i = 0; i < samples.length; i++) {
+    if (samples[i] < minMs) minMs = samples[i];
+    if (samples[i] > maxMs) maxMs = samples[i];
+  }
+  const span = Math.max(maxMs - minMs, 1.0);
+  const bins = Math.min(28, Math.max(8, Math.round(Math.sqrt(samples.length) * 1.6)));
+  const counts = new Array(bins).fill(0);
+  for (let i = 0; i < samples.length; i++) {
+    const b = Math.min(bins - 1, Math.max(0, Math.floor(((samples[i] - minMs) / span) * bins)));
+    counts[b]++;
+  }
+  let maxCount = 1;
+  for (let i = 0; i < counts.length; i++) {
+    if (counts[i] > maxCount) maxCount = counts[i];
+  }
+  metaEl.textContent = `n=${samples.length} | spread=${(maxMs - minMs).toFixed(2)} ms`;
+
+  const pad = { l: 38, r: 16, t: 22, b: 30 };
+  const pw = Math.max(20, w - pad.l - pad.r);
+  const ph = h - pad.t - pad.b;
+
+  // Bars
+  const bw = pw / bins;
+  for (let i = 0; i < bins; i++) {
+    const bh = (counts[i] / maxCount) * ph;
+    ctx.fillStyle = "rgba(34, 211, 238, 0.45)";
+    ctx.strokeStyle = "#22d3ee";
+    ctx.lineWidth = 1;
+    const x = pad.l + i * bw + 1;
+    const y = pad.t + ph - bh;
+    ctx.fillRect(x, y, Math.max(2, bw - 2), bh);
+  }
+
+  // Quantile markers (clamped inside plot area and offset if overlapping)
+  const markers = [
+    { q: num(p.quantile10_ms, minMs), label: "10%", color: "#94a3b8" },
+    { q: med, label: "Med", color: "#34d399" },
+    { q: num(p.quantile90_ms, maxMs), label: "90%", color: "#fbbf24" },
+  ];
+  ctx.font = "11px Consolas, monospace";
+  let lastLabelX = -Infinity;
+  let labelRow = 0;
+  for (const m of markers) {
+    const rawMx = pad.l + ((m.q - minMs) / span) * pw;
+    const mx = Math.min(pad.l + pw, Math.max(pad.l, rawMx));
+    ctx.strokeStyle = m.color;
+    ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(mx, pad.t); ctx.lineTo(mx, pad.t + ph); ctx.stroke();
+    ctx.fillStyle = m.color;
+    ctx.textAlign = "center";
+    if (mx - lastLabelX < 28) {
+      labelRow = (labelRow + 1) % 2;
+    } else {
+      labelRow = 0;
+    }
+    const ly = labelRow === 0 ? (pad.t - 6) : (pad.t + 11);
+    ctx.fillText(m.label, mx, ly);
+    lastLabelX = mx;
+  }
+
+  // X axis labels
+  ctx.fillStyle = "#8ea1bc";
+  for (let i = 0; i <= 4; i++) {
+    const x = pad.l + (i / 4) * pw;
+    const val = minMs + (i / 4) * span;
+    ctx.textAlign = "center";
+    ctx.fillText(val.toFixed(1) + "ms", x, h - 10);
+  }
+}
+
+function startHeartbeat() {
+  if (heartbeatTimer) clearInterval(heartbeatTimer);
+  heartbeatTimer = setInterval(() => {
+    if (appStopped) return;
+    apiPost("/api/heartbeat", {}).catch(() => {});
+  }, 5000);
+}
+
+async function quitApp() {
+  try {
+    await apiPost("/api/shutdown", {});
+  } catch (err) {
+    alert("Cannot quit right now: " + err.message);
+    return;
+  }
+  appStopped = true;
+  if (heartbeatTimer) clearInterval(heartbeatTimer);
+  document.body.innerHTML =
+    '<div style="display:flex;height:100vh;align-items:center;justify-content:center;color:#94a3b8;font-family:sans-serif;">Project+ Lag Test server stopped. You can close this window.</div>';
+}
+
+document.addEventListener("DOMContentLoaded", () => {
+  document.getElementById("history-list").addEventListener("click", ev => {
+    const btn = ev.target.closest("button.hist-item[data-filename]");
+    if (btn && btn.dataset.filename) {
+      selectHistoryRun(btn.dataset.filename);
+    }
+  });
+
+  const wf = document.getElementById("canvas-waveform");
+  wf.addEventListener("mousemove", ev => {
+    const rect = wf.getBoundingClientRect();
+    drawWaveforms(ev.clientX - rect.left);
+  });
+  wf.addEventListener("mouseleave", () => drawWaveforms());
+
+  window.addEventListener("resize", () => {
+    if (currentReport) { drawWaveforms(); drawHistogram(); }
+  });
+
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && !appStopped) {
+      apiPost("/api/heartbeat", {}).catch(() => {});
+    }
+  });
+
+  window.addEventListener("pagehide", () => {
+    if (appStopped) return;
+    try {
+      fetch("/api/client-close", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-CSRF-Token": CSRF_TOKEN,
+        },
+        body: "{}",
+        keepalive: true,
+      });
+    } catch (_) {}
+  });
+
+  startHeartbeat();
+  initApp();
+});
+</script>
+</body>
+</html>
