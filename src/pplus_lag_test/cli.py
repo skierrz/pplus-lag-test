@@ -2,7 +2,7 @@
 
 Subcommands:
   gui       Launch the local desktop GUI workbench.
-  audit     Inspect Brawl Online Dolphin, EmissaryRecomp, or P+ Dolphin configs and monitors.
+  audit     Inspect Brawl Online, Brawlback, EmissaryRecomp, or P+ Dolphin configs and monitors.
   run       Run a lag test (real RAM-only USB adapter or --mock offline dry-run).
   analyze   Analyze a saved pplus-lag-test JSON or LAM2 v5 JSON capture into HTML.
   emit-ini  Export the Project+ 3.2.1 [OnFrame] GameSettings INI files for Dolphin.
@@ -29,6 +29,7 @@ from .config_audit import (
     audit_dolphin_setup,
     audit_emissary_setup,
     detect_brawl_online_install,
+    resolve_brawlback_metadata,
     resolve_emissary_metadata,
 )
 from .gui import launch_gui
@@ -56,6 +57,18 @@ def _print_audit(report: AuditReport) -> None:
             f"VSync={report.vsync_mode} | Interp={interp_str} | "
             f"Quality={report.resolution_multiplier:g}x {report.msaa}xMSAA | "
             f"OnlineDelay={report.online_input_delay_label}"
+        )
+    elif report.install_kind == "brawlback":
+        res_str = (
+            "Auto"
+            if report.brawlback_internal_resolution == 0
+            else f"{report.brawlback_internal_resolution}x"
+        )
+        print(
+            f"Summary: GFX={report.gfx_backend} | Res={res_str} | "
+            f"Audio={report.audio_backend} | VSync={report.vsync} | ImmXFB={report.immediate_xfb} | "
+            f"Fullscreen={report.fullscreen} (Borderless={report.borderless_fullscreen}) | "
+            f"OnlineLatency={report.online_input_delay_label}"
         )
     else:
         print(
@@ -94,6 +107,22 @@ def _cmd_audit(args: argparse.Namespace) -> int:
             emissary_version=em_ver,
             emissary_game_dir=game_dir,
             online_user_dir=online_ud,
+            launcher_settings_path=settings_path,
+        )
+    elif args.kind == "brawlback":
+        explicit_user = Path(args.user_dir) if args.user_dir else None
+        user_dir, bb_ver, settings_path = resolve_brawlback_metadata(explicit_user)
+        if user_dir is None or not user_dir.is_dir():
+            print(
+                "error: could not locate Brawlback Dolphin User directory. "
+                "Pass --user-dir PATH explicitly.",
+                file=sys.stderr,
+            )
+            return 2
+        report = audit_dolphin_setup(
+            user_dir,
+            install_kind="brawlback",
+            dolphin_version=bb_ver,
             launcher_settings_path=settings_path,
         )
     else:
@@ -181,32 +210,77 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
         print(f"error: --crt-reference-ms must be a positive finite number, got {crt_ms!r}", file=sys.stderr)
         return 2
 
+    is_lam2 = meta.get("source_format") == "lam2_v5"
+    raw_saved = meta.get("raw") if (not is_lam2 and isinstance(meta.get("raw"), dict)) else {}
+    saved_target = str(raw_saved.get("target_emulator") or "").strip() if raw_saved else ""
+    saved_audit = AuditReport.from_dict(raw_saved.get("audit")) if raw_saved else None
+
+    if args.kind is not None:
+        eff_kind = args.kind
+    elif saved_audit is not None and saved_audit.install_kind in (
+        "brawl_online",
+        "brawlback",
+        "emissary_recomp",
+        "project_plus",
+    ):
+        eff_kind = saved_audit.install_kind
+    elif "brawlback" in saved_target.lower():
+        eff_kind = "brawlback"
+    elif "emissary" in saved_target.lower():
+        eff_kind = "emissary_recomp"
+    else:
+        eff_kind = "brawl_online"
+
     audit = None
     if args.user_dir:
-        if args.kind == "emissary_recomp":
+        if eff_kind == "emissary_recomp":
             audit = audit_emissary_setup(Path(args.user_dir))
+        elif eff_kind == "brawlback":
+            bb_u, bb_ver, bb_settings = resolve_brawlback_metadata(Path(args.user_dir))
+            if bb_u is not None and bb_u.is_dir():
+                audit = audit_dolphin_setup(
+                    bb_u,
+                    install_kind="brawlback",
+                    dolphin_version=bb_ver,
+                    launcher_settings_path=bb_settings,
+                )
         else:
-            audit = audit_dolphin_setup(Path(args.user_dir), install_kind=args.kind)
+            audit = audit_dolphin_setup(Path(args.user_dir), install_kind=eff_kind)
+    elif saved_audit is not None and (args.kind is None or saved_audit.install_kind == args.kind):
+        audit = saved_audit
 
-    is_lam2 = meta.get("source_format") == "lam2_v5"
-    saved_target = ""
-    if not is_lam2 and isinstance(meta.get("raw"), dict):
-        saved_target = str(meta["raw"].get("target_emulator") or "").strip()
     if is_lam2:
         target_label = "Imported LAM2 Capture"
+    elif args.kind is not None and (
+        not saved_target or (saved_audit is not None and saved_audit.install_kind != args.kind)
+    ):
+        if args.kind == "emissary_recomp":
+            target_label = "EmissaryRecomp"
+        elif args.kind == "brawlback":
+            target_label = "Brawlback Dolphin"
+        elif args.kind == "brawl_online":
+            target_label = "Brawl Online Dolphin"
+        else:
+            target_label = "Project+ Dolphin"
     elif saved_target:
         target_label = saved_target
-    elif args.kind == "emissary_recomp":
+    elif eff_kind == "emissary_recomp":
         target_label = "EmissaryRecomp"
+    elif eff_kind == "brawlback":
+        target_label = "Brawlback Dolphin"
     else:
         target_label = "Project+ Dolphin"
+
     report = build_report_from_capture(
         capture,
         audit,
         target_emulator=target_label,
+        install_kind=eff_kind,
         crt_reference_ms=crt_ms,
         crt_reference_label=crt_label,
-        include_online_projections=(args.kind in ("brawl_online", "emissary_recomp") and not is_lam2),
+        include_online_projections=(
+            eff_kind in ("brawl_online", "brawlback", "emissary_recomp") and not is_lam2
+        ),
     )
 
     if report.run_analyses:
@@ -271,16 +345,16 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     stage_choices = tuple(STAGE_PRESETS.keys())
-    kind_choices = ("brawl_online", "emissary_recomp", "project_plus")
+    kind_choices = ("brawl_online", "brawlback", "emissary_recomp", "project_plus")
 
     p = argparse.ArgumentParser(
         prog="pplus-lag-test",
-        description="Project+ Lossless Adapter lag test suite (Brawl Online Dolphin, EmissaryRecomp & P+ Dolphin).",
+        description="Project+ Lossless Adapter lag test suite (Brawl Online, Brawlback, EmissaryRecomp & P+ Dolphin).",
     )
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    s_audit = sub.add_parser("audit", help="Audit Dolphin / EmissaryRecomp settings and monitor refresh rates")
+    s_audit = sub.add_parser("audit", help="Audit Brawl Online, Brawlback, EmissaryRecomp, or Dolphin configs and monitors")
     s_audit.add_argument("--user-dir", default="", help="Dolphin User or EmissaryRecomp UserData directory")
     s_audit.add_argument("--emissary-game-dir", default="", help="Optional extracted Brawl game/DATA path (EmissaryRecomp)")
     s_audit.add_argument("--online-user-dir", default="", help="Optional Brawl Online netplay/User path for online delay audit")
@@ -308,7 +382,12 @@ def build_parser() -> argparse.ArgumentParser:
     s_an.add_argument("--html", default="", help="Output path for standalone HTML report")
     s_an.add_argument("--json-out", default="", help="Output path for analyzed JSON")
     s_an.add_argument("--user-dir", default="", help="Optional Dolphin User or EmissaryRecomp UserData directory")
-    s_an.add_argument("--kind", choices=kind_choices, default="brawl_online")
+    s_an.add_argument(
+        "--kind",
+        choices=kind_choices,
+        default=None,
+        help="Override target emulator kind (default: infer from saved JSON)",
+    )
     s_an.add_argument("--crt-reference-ms", type=float, default=PPLUS_CRT_REFERENCE_ESTIMATE_MS)
     s_an.add_argument("--crt-reference-label", default="Est. P+ Wii + CRT (58.2 + 1f)")
     s_an.add_argument("--melee-crt", action="store_true", help="Compare against Melee CRT 58.2 ms")

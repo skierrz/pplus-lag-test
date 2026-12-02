@@ -15,6 +15,7 @@ from pplus_lag_test.analysis import (  # noqa: E402
     FRAME_MS,
     analyze_run,
     build_brawl_online_projections,
+    build_brawlback_projections,
     compute_breakdown,
     linear_quantile,
     load_capture_json,
@@ -24,8 +25,10 @@ from pplus_lag_test.config_audit import parse_ini, parse_toml  # noqa: E402
 from pplus_lag_test.payload import GCT_FOOTER, GCT_HEADER  # noqa: E402
 from pplus_lag_test.runner import (  # noqa: E402
     RunOptions,
+    build_report_from_capture,
     prepare_isolated_emissary_dir,
     prepare_isolated_user_dir,
+    resolve_install,
     run_lag_test,
 )
 from pplus_lag_test.usb_protocol import LagTestRunInfo, MockAdapterClient  # noqa: E402
@@ -337,6 +340,170 @@ class AnalysisAndRunnerTests(unittest.TestCase):
             self.assertEqual(meta2["source_format"], "lam2_v5")
             res2 = analyze_run(cap2.runs[0], cap2.measures_by_run[0])
             self.assertAlmostEqual(res2.average80_ms, 32.0, places=3)
+
+    def test_build_brawlback_projections_and_html_report(self):
+        # Auto (Safe) mode: offline 0f + 1f/2f/3f additive whole-machine tiers (no -1f host-decode)
+        rows = build_brawlback_projections(
+            40.0,
+            latency_mode="safe",
+            override_enabled=False,
+            target_emulator="Brawlback Dolphin 1.0.0",
+            stage_label="Battlefield Duel 64",
+        )
+        self.assertEqual(len(rows), 4)
+        self.assertEqual(rows[0].delay_frames, 0)
+        self.assertAlmostEqual(rows[0].projected_no_host_decode_ms, 40.0, places=3)
+        self.assertEqual(rows[1].delay_frames, 1)
+        self.assertAlmostEqual(rows[1].projected_no_host_decode_ms, 40.0 + FRAME_MS, places=3)
+        self.assertAlmostEqual(rows[1].projected_with_host_decode_ms, 40.0 + FRAME_MS, places=3)
+
+        # Manual Override mode: configured override row included without duplicating 2f
+        rows_ov = build_brawlback_projections(
+            40.0,
+            override_enabled=True,
+            override_delay=2,
+            override_rollback=4,
+        )
+        self.assertEqual([r.delay_frames for r in rows_ov], [0, 2, 1, 3])
+        self.assertIn("Configured Override (2f delay / 4f rollback)", rows_ov[1].scenario)
+
+        # Manual Override clamping must stay consistent between scenario and notes
+        rows_clamped = build_brawlback_projections(
+            40.0,
+            override_enabled=True,
+            override_delay=99,
+            override_rollback=0,
+        )
+        self.assertIn("60f delay / 1f rollback", rows_clamped[1].scenario)
+        self.assertIn("60f delay / 1f rollback", rows_clamped[1].notes)
+
+        # HTML rendering for Brawlback uses GekkoNet Whole-Machine Rollback heading, not Host Decode
+        cap = MockAdapterClient(mean_latency_ms=40.0).collect_capture()
+        rep = build_report_from_capture(
+            cap,
+            None,
+            target_emulator="Brawlback Dolphin 1.0.0",
+            include_online_projections=True,
+        )
+        html_txt = render_html_report(rep)
+        self.assertIn("Brawlback Online Latency Projections (GekkoNet Whole-Machine Rollback)", html_txt)
+        self.assertNotIn("Est. Online (w/ Host Decode)", html_txt)
+
+    def test_prepare_isolated_user_dir_preserves_brawlback_gamesettings_and_overrides(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "src_user"
+            dst = root / "dst_user"
+            (src / "Config").mkdir(parents=True)
+            (src / "GameSettings").mkdir(parents=True)
+            (src / "Wii").mkdir(parents=True)
+            (src / "Config" / "Dolphin.ini").write_text("[DSP]\nVolume = 8\n", encoding="utf-8")
+            # Include BOM, safe [Core] keys, AND unsafe LocalGame keys/patches that MUST be stripped
+            (src / "GameSettings" / "ID-Project+ Offline Launcher.ini").write_bytes(
+                (
+                    "\ufeff[OnFrame]\n$[P+] Music Off\n0x90E60F34:dword:0x00000000\n"
+                    "[OnFrame_Enabled]\n$[P+] Music Off\n"
+                    "[Gecko_Enabled]\n$Evil Third Party Code\n"
+                    "[Video_Settings]\nInternalResolution = 8\n"
+                    "[Core]\nGPUDeterminismMode = fake-completion\nMMU = False\n"
+                    "WiiSDCardAllowWrites = True\nSIDevice0 = 12\nEmulationSpeed = 2.0\n"
+                ).encode("utf-8")
+            )
+            (src / "Wii" / "sd.raw").write_bytes(b"DO_NOT_COPY")
+            iso = root / "brawl.iso"
+            sd = root / "sd.raw"
+            dol = root / "Project+ Offline Launcher.dol"
+            iso.write_bytes(b"iso")
+            sd.write_bytes(b"sd")
+            dol.write_bytes(b"dol")
+
+            prepare_isolated_user_dir(
+                src,
+                dst,
+                launcher_dol=dol,
+                brawl_iso=iso,
+                sd_raw=sd,
+                use_real_adapter=True,
+                gfx_backend="Vulkan",
+                fullscreen=True,
+                internal_resolution=3,
+                aspect_ratio=5,
+            )
+            self.assertFalse((dst / "Wii" / "sd.raw").exists())
+            d_ini = parse_ini(dst / "Config" / "Dolphin.ini")
+            g_ini = parse_ini(dst / "Config" / "GFX.ini")
+            self.assertEqual(d_ini["Core"]["GFXBackend"], "Vulkan")
+            self.assertEqual(d_ini["Core"]["WiiSDCardAllowWrites"], "False")
+            self.assertEqual(d_ini["Core"]["SIDevice0"], "12")
+            self.assertEqual(d_ini["Display"]["Fullscreen"], "True")
+            self.assertEqual(g_ini["Settings"]["InternalResolution"], "3")
+            self.assertEqual(g_ini["Settings"]["AspectRatio"], "5")
+
+            gs_text = (dst / "GameSettings" / "ID-Project+ Offline Launcher.ini").read_text(encoding="utf-8")
+            self.assertIn("GPUDeterminismMode = fake-completion", gs_text)
+            self.assertIn("MMU = False", gs_text)
+            self.assertIn("$Project+ Lossless Adapter Lag Test", gs_text)
+            # Unsafe LocalGame overrides & third-party patches MUST NOT leak into isolated GameSettings
+            self.assertNotIn("WiiSDCardAllowWrites", gs_text)
+            self.assertNotIn("SIDevice0", gs_text)
+            self.assertNotIn("EmulationSpeed", gs_text)
+            self.assertNotIn("Video_Settings", gs_text)
+            self.assertNotIn("Evil Third Party Code", gs_text)
+            self.assertNotIn("Music Off", gs_text)
+
+            # Bool values must never be coerced into GFX.ini integer settings
+            dst2 = root / "dst_user_bool"
+            prepare_isolated_user_dir(
+                None,
+                dst2,
+                launcher_dol=dol,
+                brawl_iso=iso,
+                sd_raw=sd,
+                internal_resolution=True,  # type: ignore[arg-type]
+                aspect_ratio=True,  # type: ignore[arg-type]
+            )
+            self.assertFalse((dst2 / "Config" / "GFX.ini").exists())
+
+            # Portable Brawlback resolve_install falls back to Dolphin/Launcher + Dolphin.ini + Wii/sd.raw
+            port_bb = root / "portable_bb"
+            port_dolphin = port_bb / "Dolphin"
+            port_user = port_dolphin / "User"
+            (port_dolphin / "Launcher").mkdir(parents=True)
+            (port_user / "Config").mkdir(parents=True)
+            (port_user / "Wii").mkdir(parents=True)
+            (port_dolphin / "Dolphin.exe").write_bytes(b"exe")
+            (port_dolphin / "Launcher" / "Project+ Offline Launcher.dol").write_bytes(b"dol")
+            (port_user / "Wii" / "sd.raw").write_bytes(b"sd")
+            (port_user / "Config" / "Dolphin.ini").write_text(
+                f"[Core]\nDefaultISO = {iso}\n", encoding="utf-8"
+            )
+            inst = resolve_install(RunOptions(install_kind="brawlback", user_dir=port_user))
+            self.assertEqual(inst.dolphin_exe.name, "Dolphin.exe")
+            self.assertEqual(inst.launcher_dol.name, "Project+ Offline Launcher.dol")
+            self.assertEqual(inst.brawl_iso.resolve(), iso.resolve())
+            self.assertEqual(inst.sd_raw.name, "sd.raw")
+
+    def test_run_lag_test_brawlback_missing_paths_aborts_before_usb(self):
+        class NeverTouchUsbClient(MockAdapterClient):
+            def connect(self) -> None:
+                raise AssertionError("USB adapter must not be connected when Brawlback paths are missing!")
+
+        with tempfile.TemporaryDirectory() as td:
+            empty_user = Path(td) / "User"
+            empty_user.mkdir()
+            opts = RunOptions(
+                install_kind="brawlback",
+                dolphin_exe=Path("/nonexistent/Dolphin.exe"),
+                launcher_dol=Path("/nonexistent/Project+ Offline Launcher.dol"),
+                user_dir=empty_user,
+                brawl_iso=Path("/nonexistent/brawl.iso"),
+                sd_raw=Path("/nonexistent/sd.raw"),
+                mock_adapter=False,
+                skip_dolphin_launch=False,
+            )
+            with self.assertRaises(FileNotFoundError) as ctx:
+                run_lag_test(opts, client=NeverTouchUsbClient(), log=lambda _: None)
+            self.assertIn("Brawlback Client", str(ctx.exception))
 
 
 if __name__ == "__main__":

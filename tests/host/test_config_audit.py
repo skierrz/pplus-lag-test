@@ -1,4 +1,4 @@
-"""Host unit tests for Brawl Online Dolphin, EmissaryRecomp, and Project+ Dolphin setup auditing."""
+"""Host unit tests for Brawl Online, Brawlback, EmissaryRecomp, and Project+ Dolphin setup auditing."""
 
 from __future__ import annotations
 
@@ -15,14 +15,18 @@ from pplus_lag_test.config_audit import (  # noqa: E402
     DELAY_PROFILE_AGGRESSIVE,
     DELAY_PROFILE_NORMAL,
     DELAY_PROFILE_SMOOTH,
+    AuditReport,
     MonitorInfo,
     audit_dolphin_setup,
     audit_emissary_setup,
     brawl_online_delay_for_ping,
     brawl_online_delay_label,
+    brawlback_latency_label,
     detect_brawl_online_install,
+    detect_brawlback_install,
     detect_emissary_recomp_install,
     parse_toml,
+    read_brawlback_client_settings,
 )
 
 
@@ -315,6 +319,230 @@ class ConfigAuditTests(unittest.TestCase):
             self.assertEqual(by_setting["Config.toml [video] display_mode"].severity, "pass")
             self.assertEqual(by_setting["Config.toml [video] frame_interpolation_fps"].actual, "Off (60 FPS)")
             self.assertEqual(by_setting["Config.toml [paths] dvd_root"].severity, "pass")
+
+    def test_detect_brawlback_install_and_redacts_auth_fields(self):
+        import json as _json
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bb = root / "Brawlback Client"
+            dolphin = bb / "Dolphin"
+            user = dolphin / "User"
+            (user / "Launcher").mkdir(parents=True)
+            (user / "Config").mkdir(parents=True)
+            (user / "GameSettings").mkdir(parents=True)
+            (bb / "GameConfigs" / "project-plus").mkdir(parents=True)
+            (dolphin / "Dolphin.exe").write_bytes(b"exe")
+            (user / "Launcher" / "Project+ Offline Launcher.dol").write_bytes(b"dol")
+            (user / "Launcher" / "Project+ Netplay Launcher.dol").write_bytes(b"dol")
+            (bb / ".brawlback-release.json").write_text('{"version": "1.0.0"}', encoding="utf-8")
+            (bb / "GameConfigs" / "project-plus" / "game.json").write_text('{"key": "project-plus"}', encoding="utf-8")
+            iso = root / "brawl.iso"
+            sd = root / "sd.raw"
+            iso.write_bytes(b"iso")
+            sd.write_bytes(b"sd")
+
+            secret_token = "SUPER_SECRET_JWT_TOKEN_DO_NOT_LEAK"
+            secret_email = "private-owner@example.invalid"
+            client_dir = root / "ClientData"
+            client_dir.mkdir()
+            client_json = client_dir / "brawlback-client.json"
+            client_json.write_text(
+                _json.dumps(
+                    {
+                        "token": secret_token,
+                        "user": {
+                            "id": "u-1",
+                            "username": "secretuser",
+                            "display_name": "Secret User",
+                            "email": secret_email,
+                        },
+                        "settings": {
+                            "serverUrl": "https://private.invalid",
+                            "brawlIsoPath": str(iso),
+                            "projectPlusSdPath": str(sd),
+                            "videoBackend": "Vulkan",
+                            "startFullscreen": True,
+                            "aspectRatio": 5,
+                            "internalResolution": 3,
+                            "latencyMode": "safe",
+                            "latencyOverrideEnabled": False,
+                            "latencyOverrideDelay": 1,
+                            "latencyOverrideRollback": 5,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # Strict allowlist check on read_brawlback_client_settings
+            parsed = read_brawlback_client_settings(client_json)
+            parsed_dump = _json.dumps(parsed)
+            self.assertNotIn(secret_token, parsed_dump)
+            self.assertNotIn(secret_email, parsed_dump)
+            self.assertNotIn("serverUrl", parsed)
+            self.assertEqual(parsed["videoBackend"], "Vulkan")
+            self.assertTrue(parsed["startFullscreen"])
+            self.assertEqual(parsed["internalResolution"], 3)
+
+            inst = detect_brawlback_install(install_dir=bb, client_data_dir=client_dir)
+            self.assertIsNotNone(inst)
+            assert inst is not None
+            self.assertEqual(inst.kind, "brawlback")
+            self.assertEqual(inst.version, "1.0.0")
+            self.assertEqual(inst.dolphin_exe.name, "Dolphin.exe")
+            self.assertEqual(inst.launcher_dol.name, "Project+ Offline Launcher.dol")
+            self.assertEqual(inst.brawl_iso.resolve(), iso.resolve())
+            self.assertEqual(inst.sd_raw.resolve(), sd.resolve())
+
+            rep = audit_dolphin_setup(
+                user,
+                install_kind="brawlback",
+                dolphin_version=inst.version,
+                launcher_settings_path=inst.launcher_settings_path,
+                monitors=[MonitorInfo("DISPLAY1", "Test 240Hz", True, 1920, 1080, 240, 240)],
+            )
+            rep_dump = _json.dumps(rep.to_dict(), allow_nan=False)
+            self.assertNotIn(secret_token, rep_dump)
+            self.assertNotIn(secret_email, rep_dump)
+            self.assertEqual(rep.gfx_backend, "Vulkan")
+            self.assertTrue(rep.fullscreen)
+            self.assertEqual(rep.brawlback_internal_resolution, 3)
+
+    def test_audit_brawlback_overlays_client_settings_and_checks_determinism(self):
+        import json as _json
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            user = root / "User"
+            (user / "Config").mkdir(parents=True)
+            (user / "GameSettings").mkdir(parents=True)
+            # Sparse Dolphin.ini/GFX.ini (as shipped by Brawlback v1.0.0)
+            (user / "Config" / "Dolphin.ini").write_text("[DSP]\nVolume = 8\n", encoding="utf-8")
+            (user / "Config" / "GFX.ini").write_text("[Hardware]\nVSync = True\n", encoding="utf-8")
+            (user / "GameSettings" / "ID-Project+ Offline Launcher.ini").write_text(
+                "[Core]\nGPUDeterminismMode = fake-completion\nMMU = False\n",
+                encoding="utf-8",
+            )
+            client_json = root / "brawlback-client.json"
+            client_json.write_text(
+                _json.dumps(
+                    {
+                        "settings": {
+                            "videoBackend": "OGL",
+                            "startFullscreen": False,
+                            "internalResolution": 6,
+                            "latencyMode": "safe",
+                            "latencyOverrideEnabled": True,
+                            "latencyOverrideDelay": 2,
+                            "latencyOverrideRollback": 4,
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            monitors = [MonitorInfo("DISPLAY1", "Test 240Hz", True, 1920, 1080, 240, 240)]
+            bad = audit_dolphin_setup(
+                user,
+                install_kind="brawlback",
+                dolphin_version="1.0.0",
+                launcher_settings_path=client_json,
+                monitors=monitors,
+            )
+            fails = {f.setting for f in bad.findings if f.severity == "fail"}
+            warns = {f.setting for f in bad.findings if f.severity == "warn"}
+            self.assertIn("GFX.ini [Hardware] VSync", fails)
+            self.assertIn("Brawlback Client videoBackend", warns)
+            self.assertIn("Brawlback Client startFullscreen", warns)
+            self.assertIn("Brawlback Internal Resolution", warns)
+            self.assertEqual(bad.online_input_delay, 2)
+            self.assertEqual(bad.online_input_delay_label, "Manual (2f delay / 4f rollback)")
+            self.assertEqual(bad.brawlback_gpu_determinism, "fake-completion")
+
+            # Now clean Brawlback setup: Vulkan, fullscreen, 3x res, VSync off, Auto (Safe)
+            (user / "Config" / "GFX.ini").write_text("[Hardware]\nVSync = False\n", encoding="utf-8")
+            client_json.write_text(
+                _json.dumps(
+                    {
+                        "settings": {
+                            "videoBackend": "Vulkan",
+                            "startFullscreen": True,
+                            "internalResolution": 3,
+                            "latencyMode": "safe",
+                            "latencyOverrideEnabled": False,
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            good = audit_dolphin_setup(
+                user,
+                install_kind="brawlback",
+                dolphin_version="1.0.0",
+                launcher_settings_path=client_json,
+                monitors=monitors,
+            )
+            self.assertEqual([f for f in good.findings if f.severity in ("fail", "warn")], [])
+            self.assertEqual(good.online_input_delay_label, brawlback_latency_label("safe"))
+
+    def test_brawlback_edge_cases_bom_empty_backend_auto_res_mmu_and_from_dict(self):
+        import json as _json
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            user = root / "User"
+            (user / "Config").mkdir(parents=True)
+            (user / "GameSettings").mkdir(parents=True)
+            # Empty GFXBackend = must default to Vulkan; InternalResolution = 0 -> Auto (Window Size)
+            (user / "Config" / "Dolphin.ini").write_text("[Core]\nGFXBackend =\n", encoding="utf-8")
+            (user / "Config" / "GFX.ini").write_text(
+                "[Hardware]\nVSync = False\n[Settings]\nInternalResolution = 0\n",
+                encoding="utf-8",
+            )
+            # MMU = True must warn even when GPUDeterminismMode = fake-completion
+            (user / "GameSettings" / "ID-Project+ Offline Launcher.ini").write_bytes(
+                b"\xef\xbb\xbf[Core]\nGPUDeterminismMode = fake-completion\nMMU = True\n"
+            )
+            monitors = [MonitorInfo("DISPLAY1", "Test 240Hz", True, 1920, 1080, 240, 240)]
+            rep = audit_dolphin_setup(user, install_kind="brawlback", monitors=monitors)
+            self.assertEqual(rep.gfx_backend, "Vulkan")
+            by_set = {f.setting: f for f in rep.findings}
+            self.assertEqual(by_set["Brawlback Internal Resolution"].severity, "info")
+            self.assertEqual(by_set["Brawlback Internal Resolution"].actual, "Auto (Window Size)")
+            self.assertEqual(by_set["Brawlback Rollback Execution"].severity, "warn")
+
+            # UTF-8 BOM on brawlback-client.json + Metal backend + AuditReport.from_dict roundtrip
+            client_json = root / "brawlback-client.json"
+            client_json.write_bytes(
+                b"\xef\xbb\xbf"
+                + _json.dumps(
+                    {
+                        "settings": {
+                            "videoBackend": "metal",
+                            "startFullscreen": True,
+                            "internalResolution": 2,
+                            "latencyOverrideEnabled": True,
+                            "latencyOverrideDelay": 2,
+                            "latencyOverrideRollback": 4,
+                        }
+                    }
+                ).encode("utf-8")
+            )
+            rep_mac = audit_dolphin_setup(
+                user,
+                install_kind="brawlback",
+                dolphin_version="1.0.0",
+                launcher_settings_path=client_json,
+                monitors=monitors,
+            )
+            self.assertEqual(rep_mac.gfx_backend, "Metal")
+            rehydrated = AuditReport.from_dict(rep_mac.to_dict())
+            self.assertIsNotNone(rehydrated)
+            assert rehydrated is not None
+            self.assertEqual(rehydrated.install_kind, "brawlback")
+            self.assertEqual(rehydrated.brawlback_override_delay, 2)
+            self.assertEqual(rehydrated.brawlback_override_rollback, 4)
+            self.assertEqual(rehydrated.primary_refresh_hz, 240)
 
 
 if __name__ == "__main__":

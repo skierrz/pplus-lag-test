@@ -1,7 +1,8 @@
-"""Setup auditor for Brawl Online Dolphin, EmissaryRecomp, and regular Project+ Dolphin.
+"""Setup auditor for Brawl Online, Brawlback, EmissaryRecomp, and regular Project+ Dolphin.
 
-Inspects Dolphin.ini, GFX.ini, EmissaryRecomp Config.toml, Brawl Online launcher
-Settings, and host display refresh rates (on Windows via EnumDisplayDevicesW /
+Inspects Dolphin.ini, GFX.ini, Brawlback Client settings (allowlisted non-auth
+fields only), EmissaryRecomp Config.toml, Brawl Online launcher Settings, and
+host display refresh rates (on Windows via EnumDisplayDevicesW /
 EnumDisplaySettingsW) to flag latency-adding misconfigurations before running a
 photodiode lag test.
 """
@@ -27,6 +28,41 @@ DELAY_PROFILE_NORMAL = 0
 DELAY_PROFILE_AGGRESSIVE = -1
 DELAY_PROFILE_SMOOTH = -2
 DELAY_FIXED_ZERO = -3
+
+BRAWLBACK_VIDEO_BACKENDS = ("D3D", "D3D12", "Vulkan", "OGL", "Metal")
+_BRAWLBACK_BACKEND_CANONICAL = {
+    "d3d": "D3D",
+    "d3d11": "D3D",
+    "d3d12": "D3D12",
+    "vulkan": "Vulkan",
+    "ogl": "OGL",
+    "metal": "Metal",
+}
+BRAWLBACK_LATENCY_MODES = ("safe", "normal", "aggressive")
+
+_BRAWLBACK_SETTINGS_STR_KEYS = (
+    "brawlIsoPath",
+    "projectPlusSdPath",
+    "videoBackend",
+    "latencyMode",
+)
+_BRAWLBACK_SETTINGS_BOOL_KEYS = (
+    "startFullscreen",
+    "latencyOverrideEnabled",
+)
+_BRAWLBACK_SETTINGS_INT_KEYS = (
+    "aspectRatio",
+    "internalResolution",
+    "latencyOverrideDelay",
+    "latencyOverrideRollback",
+)
+
+
+def normalize_brawlback_backend(raw: str | None) -> str | None:
+    """Normalize a Brawlback ``videoBackend`` string to a canonical Dolphin backend name."""
+    if not isinstance(raw, str):
+        return None
+    return _BRAWLBACK_BACKEND_CANONICAL.get(raw.strip().lower())
 
 # Brawl Online GameplaySession.h delay profiles: list of (max_game_rtt_ms, delay_frames).
 # Game RTT = control_rtt_ms + FRAME_MS (one frame cadence added in GameRoundTrip).
@@ -93,6 +129,60 @@ def brawl_online_delay_for_ping(setting: int, control_rtt_ms: float) -> int:
     # Beyond the highest threshold, Brawl Online adds 1 frame per +50 ms (capped at 9)
     extra = int((game_rtt - table[-1][0]) // 50.0) + 1
     return min(9, table[-1][1] + extra)
+
+
+def brawlback_latency_label(
+    latency_mode: str = "safe",
+    *,
+    override_enabled: bool = False,
+    override_delay: int = 1,
+    override_rollback: int = 5,
+) -> str:
+    """Human-readable summary of a Brawlback Client online latency setting."""
+    if override_enabled:
+        d_raw = 1 if isinstance(override_delay, bool) else int(override_delay)
+        r_raw = 5 if isinstance(override_rollback, bool) else int(override_rollback)
+        d_clamped = max(0, min(60, d_raw))
+        r_clamped = max(1, min(10, r_raw))
+        return f"Manual ({d_clamped}f delay / {r_clamped}f rollback)"
+    norm = (latency_mode or "safe").strip().lower()
+    if norm not in BRAWLBACK_LATENCY_MODES:
+        norm = "safe"
+    return f"Auto ({norm.capitalize()})"
+
+
+def read_brawlback_client_settings(path: Path | None) -> dict[str, Any]:
+    """Read ONLY allowlisted non-sensitive settings from ``brawlback-client.json``.
+
+    Brawlback Client stores auth tokens and user profile metadata alongside
+    ``settings`` in the same JSON file. This helper strictly reads only known
+    graphics/path/latency keys inside ``settings`` and discards all other fields.
+    """
+    if path is None or not path.is_file():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8-sig", errors="replace"))
+    except (OSError, json.JSONDecodeError, TypeError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    settings = raw.get("settings")
+    if not isinstance(settings, dict):
+        return {}
+    out: dict[str, Any] = {}
+    for key in _BRAWLBACK_SETTINGS_STR_KEYS:
+        val = settings.get(key)
+        if isinstance(val, str):
+            out[key] = val
+    for key in _BRAWLBACK_SETTINGS_BOOL_KEYS:
+        val = settings.get(key)
+        if isinstance(val, bool):
+            out[key] = val
+    for key in _BRAWLBACK_SETTINGS_INT_KEYS:
+        val = settings.get(key)
+        if isinstance(val, int) and not isinstance(val, bool):
+            out[key] = val
+    return out
 
 
 def parse_ini(path: Path) -> dict[str, dict[str, str]]:
@@ -261,9 +351,9 @@ class AuditFinding:
 
 @dataclass
 class DolphinInstall:
-    """Detected Brawl Online Dolphin, EmissaryRecomp, or regular Project+ Dolphin install."""
+    """Detected Brawl Online, Brawlback, EmissaryRecomp, or regular Project+ install."""
 
-    kind: str  # "brawl_online", "emissary_recomp", or "project_plus"
+    kind: str  # "brawl_online", "brawlback", "emissary_recomp", or "project_plus"
     dolphin_exe: Path | None
     launcher_dol: Path | None
     user_dir: Path | None
@@ -278,7 +368,7 @@ class DolphinInstall:
 
 @dataclass
 class AuditReport:
-    """Complete setup audit for Dolphin / EmissaryRecomp, Brawl Online, and attached displays."""
+    """Complete setup audit for Dolphin / Brawlback / EmissaryRecomp and attached displays."""
 
     install_kind: str
     dolphin_version: str
@@ -306,6 +396,13 @@ class AuditReport:
     resolution_multiplier: float = 0.0
     msaa: int = 0
     anisotropy: int = 0
+    # Brawlback-specific launch/rollback telemetry (empty/zero on other targets)
+    brawlback_latency_mode: str = ""
+    brawlback_override_enabled: bool = False
+    brawlback_override_delay: int = 1
+    brawlback_override_rollback: int = 5
+    brawlback_internal_resolution: int = 0
+    brawlback_gpu_determinism: str = ""
 
     @property
     def primary_refresh_hz(self) -> int:
@@ -319,6 +416,114 @@ class AuditReport:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+    @classmethod
+    def from_dict(cls, raw: Any) -> AuditReport | None:
+        """Rehydrate an ``AuditReport`` from a serialized JSON dict safely."""
+        if not isinstance(raw, dict):
+            return None
+        install_kind = str(raw.get("install_kind") or "").strip()
+        if not install_kind:
+            return None
+
+        def _s(key: str, default: str = "") -> str:
+            v = raw.get(key)
+            return str(v) if v is not None else default
+
+        def _b(key: str, default: bool = False) -> bool:
+            v = raw.get(key)
+            return v if isinstance(v, bool) else default
+
+        def _i(key: str, default: int = 0) -> int:
+            v = raw.get(key)
+            if isinstance(v, bool) or v is None:
+                return default
+            try:
+                return int(v)
+            except (TypeError, ValueError):
+                return default
+
+        def _f(key: str, default: float = 0.0) -> float:
+            v = raw.get(key)
+            if isinstance(v, bool) or v is None:
+                return default
+            try:
+                fv = float(v)
+                return fv if math.isfinite(fv) else default
+            except (TypeError, ValueError):
+                return default
+
+        monitors: list[MonitorInfo] = []
+        raw_mons = raw.get("monitors")
+        if isinstance(raw_mons, list):
+            for m in raw_mons:
+                if not isinstance(m, dict):
+                    continue
+                try:
+                    monitors.append(
+                        MonitorInfo(
+                            device_name=str(m.get("device_name") or ""),
+                            friendly_name=str(m.get("friendly_name") or ""),
+                            is_primary=bool(m.get("is_primary", False)),
+                            width=int(m.get("width", 0)) if not isinstance(m.get("width"), bool) else 0,
+                            height=int(m.get("height", 0)) if not isinstance(m.get("height"), bool) else 0,
+                            refresh_hz=int(m.get("refresh_hz", 0)) if not isinstance(m.get("refresh_hz"), bool) else 0,
+                            max_refresh_hz=int(m.get("max_refresh_hz", 0)) if not isinstance(m.get("max_refresh_hz"), bool) else 0,
+                        )
+                    )
+                except (TypeError, ValueError):
+                    continue
+
+        findings: list[AuditFinding] = []
+        raw_findings = raw.get("findings")
+        if isinstance(raw_findings, list):
+            for f in raw_findings:
+                if not isinstance(f, dict):
+                    continue
+                findings.append(
+                    AuditFinding(
+                        severity=str(f.get("severity") or "info"),
+                        category=str(f.get("category") or ""),
+                        setting=str(f.get("setting") or ""),
+                        actual=str(f.get("actual") or ""),
+                        recommended=str(f.get("recommended") or ""),
+                        message=str(f.get("message") or ""),
+                    )
+                )
+
+        return cls(
+            install_kind=install_kind,
+            dolphin_version=_s("dolphin_version"),
+            user_dir=_s("user_dir"),
+            gfx_backend=_s("gfx_backend"),
+            audio_backend=_s("audio_backend"),
+            fullscreen=_b("fullscreen"),
+            borderless_fullscreen=_b("borderless_fullscreen"),
+            vsync=_b("vsync"),
+            immediate_xfb=_b("immediate_xfb", True),
+            early_xfb=_b("early_xfb", True),
+            rush_frame_presentation=_b("rush_frame_presentation"),
+            smooth_early_presentation=_b("smooth_early_presentation"),
+            rollback_present_pacing=_b("rollback_present_pacing"),
+            online_session_backend=_s("online_session_backend"),
+            online_input_delay=_i("online_input_delay", 0),
+            online_input_delay_label=_s("online_input_delay_label"),
+            monitors=monitors,
+            findings=findings,
+            display_mode=_s("display_mode"),
+            vsync_mode=_s("vsync_mode"),
+            frame_interpolation_fps=_i("frame_interpolation_fps", 0),
+            frame_interpolation_mode=_s("frame_interpolation_mode"),
+            resolution_multiplier=_f("resolution_multiplier", 0.0),
+            msaa=_i("msaa", 0),
+            anisotropy=_i("anisotropy", 0),
+            brawlback_latency_mode=_s("brawlback_latency_mode"),
+            brawlback_override_enabled=_b("brawlback_override_enabled"),
+            brawlback_override_delay=_i("brawlback_override_delay", 1),
+            brawlback_override_rollback=_i("brawlback_override_rollback", 5),
+            brawlback_internal_resolution=_i("brawlback_internal_resolution", 0),
+            brawlback_gpu_determinism=_s("brawlback_gpu_determinism"),
+        )
 
 
 def detect_monitors() -> list[MonitorInfo]:
@@ -641,6 +846,239 @@ def detect_emissary_recomp_install(
             online_user_dir=online_user_dir,
         )
     return None
+
+
+def _brawlback_install_root_candidates(install_dir: Path | None = None) -> list[Path]:
+    candidates: list[Path] = []
+    if install_dir is not None:
+        candidates.append(install_dir)
+    else:
+        env_local = os.environ.get("LOCALAPPDATA")
+        if env_local:
+            candidates.append(Path(env_local) / "Programs" / "Brawlback Client")
+            candidates.append(Path(env_local) / "Brawlback Client")
+        env_pf = os.environ.get("PROGRAMFILES")
+        if env_pf:
+            candidates.append(Path(env_pf) / "Brawlback Client")
+        xdg_data = os.environ.get("XDG_DATA_HOME")
+        if xdg_data:
+            candidates.append(Path(xdg_data) / "Brawlback Client")
+        candidates.append(Path.home() / "Brawlback Client")
+        candidates.append(Path.home() / ".local" / "share" / "Brawlback Client")
+        candidates.append(Path("/Applications") / "Brawlback Client")
+        candidates.append(Path.home() / "Applications" / "Brawlback Client")
+    return candidates
+
+
+def _brawlback_client_settings_candidates(
+    client_data_dir: Path | None = None,
+    install_root: Path | None = None,
+) -> list[Path]:
+    candidates: list[Path] = []
+    if client_data_dir is not None:
+        candidates.append(client_data_dir / "brawlback-client.json")
+        candidates.append(client_data_dir / "Client" / "brawlback-client.json")
+        if install_root is not None:
+            candidates.append(install_root / "Client" / "brawlback-client.json")
+            candidates.append(install_root / "brawlback-client.json")
+        return candidates
+    if install_root is not None:
+        candidates.append(install_root / "Client" / "brawlback-client.json")
+        candidates.append(install_root / "brawlback-client.json")
+    env_local = os.environ.get("LOCALAPPDATA")
+    if env_local:
+        candidates.append(Path(env_local) / "gg.brawlback.client" / "Client" / "brawlback-client.json")
+    xdg_data = os.environ.get("XDG_DATA_HOME")
+    if xdg_data:
+        candidates.append(Path(xdg_data) / "gg.brawlback.client" / "Client" / "brawlback-client.json")
+    candidates.append(Path.home() / ".local" / "share" / "gg.brawlback.client" / "Client" / "brawlback-client.json")
+    candidates.append(
+        Path.home() / "Library" / "Application Support" / "gg.brawlback.client" / "Client" / "brawlback-client.json"
+    )
+    return candidates
+
+
+def _read_brawlback_release_version(install_root: Path) -> str:
+    rel_json = install_root / ".brawlback-release.json"
+    if not rel_json.is_file():
+        return ""
+    try:
+        raw = json.loads(rel_json.read_text(encoding="utf-8-sig", errors="replace"))
+        if isinstance(raw, dict):
+            ver = raw.get("version")
+            if isinstance(ver, str):
+                return ver.strip()
+    except (OSError, json.JSONDecodeError, TypeError):
+        pass
+    return ""
+
+
+def _find_brawlback_user_dir(dolphin_dir: Path) -> Path | None:
+    for name in ("User", "user"):
+        cand = dolphin_dir / name
+        if cand.is_dir():
+            return cand
+    return None
+
+
+def _find_brawlback_exe(dolphin_dir: Path) -> Path | None:
+    for rel in (
+        Path("Dolphin.exe"),
+        Path("Dolphin.AppImage"),
+        Path("Dolphin.app") / "Contents" / "MacOS" / "Dolphin",
+        Path("dolphin-emu"),
+    ):
+        cand = dolphin_dir / rel
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _find_brawlback_launcher(dolphin_dir: Path, user_dir: Path | None) -> Path | None:
+    search_dirs: list[Path] = []
+    if user_dir is not None:
+        search_dirs.append(user_dir / "Launcher")
+    search_dirs.append(dolphin_dir / "Launcher")
+    for ldir in search_dirs:
+        if not ldir.is_dir():
+            continue
+        for dol_name in (
+            "Project+ Offline Launcher.dol",
+            "Project+ Netplay Launcher.dol",
+            "Project+ Launcher.dol",
+        ):
+            cand = ldir / dol_name
+            if cand.is_file():
+                return cand
+    return None
+
+
+def _has_brawlback_marker(
+    install_root: Path,
+    dolphin_dir: Path,
+    user_dir: Path | None,
+) -> bool:
+    return (
+        (install_root / ".brawlback-release.json").is_file()
+        or (install_root / "GameConfigs" / "project-plus" / "game.json").is_file()
+        or (dolphin_dir / "brawlback-dolphin-nogui.exe").is_file()
+        or (
+            user_dir is not None
+            and (user_dir / "Launcher" / "Project+ Netplay Launcher.dol").is_file()
+        )
+    )
+
+
+def detect_brawlback_install(
+    install_dir: Path | None = None,
+    client_data_dir: Path | None = None,
+) -> DolphinInstall | None:
+    """Auto-detect the Brawlback Client installation and its bundled Dolphin."""
+    for bb_root in _brawlback_install_root_candidates(install_dir):
+        if not bb_root.is_dir():
+            continue
+        dolphin_dir: Path | None = None
+        for sub in ("Dolphin", "dolphin"):
+            if (bb_root / sub).is_dir():
+                dolphin_dir = bb_root / sub
+                break
+        effective_root = bb_root
+        if dolphin_dir is None:
+            # Allow caller to point install_dir directly at the Dolphin folder
+            if _find_brawlback_exe(bb_root) is not None or _find_brawlback_user_dir(bb_root) is not None:
+                dolphin_dir = bb_root
+                effective_root = bb_root.parent
+            else:
+                continue
+
+        dolphin_exe = _find_brawlback_exe(dolphin_dir)
+        user_dir = _find_brawlback_user_dir(dolphin_dir)
+        launcher_dol = _find_brawlback_launcher(dolphin_dir, user_dir)
+        if install_dir is None and not _has_brawlback_marker(effective_root, dolphin_dir, user_dir):
+            continue
+        if dolphin_exe is None and user_dir is None:
+            continue
+
+        version = _read_brawlback_release_version(effective_root)
+        client_json: Path | None = None
+        for cand in _brawlback_client_settings_candidates(client_data_dir, effective_root):
+            if cand.is_file():
+                client_json = cand
+                break
+
+        bb_settings = read_brawlback_client_settings(client_json)
+        iso_path: Path | None = None
+        raw_iso = bb_settings.get("brawlIsoPath", "")
+        if isinstance(raw_iso, str) and raw_iso and Path(raw_iso).is_file():
+            iso_path = Path(raw_iso)
+
+        sd_raw: Path | None = None
+        raw_sd = bb_settings.get("projectPlusSdPath", "")
+        if isinstance(raw_sd, str) and raw_sd and Path(raw_sd).is_file():
+            sd_raw = Path(raw_sd)
+
+        if user_dir is not None:
+            dolphin_ini = parse_ini(user_dir / "Config" / "Dolphin.ini")
+            if sd_raw is None:
+                sd_str = _ini_get(dolphin_ini, "General", "WiiSDCardPath")
+                if sd_str and Path(sd_str).is_file():
+                    sd_raw = Path(sd_str)
+                elif (user_dir / "Wii" / "sd.raw").is_file():
+                    sd_raw = user_dir / "Wii" / "sd.raw"
+            if iso_path is None:
+                def_iso = _ini_get(dolphin_ini, "Core", "DefaultISO")
+                if def_iso and Path(def_iso).is_file():
+                    iso_path = Path(def_iso)
+
+        return DolphinInstall(
+            kind="brawlback",
+            dolphin_exe=dolphin_exe,
+            launcher_dol=launcher_dol,
+            user_dir=user_dir,
+            brawl_iso=iso_path,
+            sd_raw=sd_raw,
+            version=version,
+            launcher_settings_path=client_json,
+        )
+    return None
+
+
+def resolve_brawlback_metadata(
+    user_dir: Path | None,
+) -> tuple[Path | None, str, Path | None]:
+    """Resolve Brawlback Dolphin User dir, client version, and ``brawlback-client.json``.
+
+    Only inherits the OS-default ``gg.brawlback.client`` settings file when
+    ``user_dir`` is omitted, matches the auto-detected install, or sits inside a
+    portable Brawlback Client root (recognized by Brawlback layout markers).
+    """
+    bb = detect_brawlback_install()
+    if user_dir is None:
+        if bb is None:
+            return None, "", None
+        return bb.user_dir, bb.version, bb.launcher_settings_path
+
+    resolved_user = user_dir.resolve()
+    if bb is not None and bb.user_dir is not None and bb.user_dir.resolve() == resolved_user:
+        return user_dir, bb.version, bb.launcher_settings_path
+
+    dolphin_dir = resolved_user.parent
+    install_root = dolphin_dir.parent if dolphin_dir.name.lower() == "dolphin" else dolphin_dir
+    version = _read_brawlback_release_version(install_root)
+    settings_path: Path | None = None
+    for cand in (
+        install_root / "Client" / "brawlback-client.json",
+        install_root / "brawlback-client.json",
+    ):
+        if cand.is_file():
+            settings_path = cand
+            break
+    if settings_path is None and _has_brawlback_marker(install_root, dolphin_dir, resolved_user):
+        for cand in _brawlback_client_settings_candidates(None, None):
+            if cand.is_file():
+                settings_path = cand
+                break
+    return user_dir, version, settings_path
 
 
 def resolve_emissary_metadata(
@@ -1053,13 +1491,15 @@ def audit_dolphin_setup(
     launcher_settings_path: Path | None = None,
     monitors: list[MonitorInfo] | None = None,
 ) -> AuditReport:
-    """Audit a Brawl Online or regular Project+ Dolphin user directory for display lag."""
+    """Audit a Brawl Online, Brawlback, or regular Project+ Dolphin user directory for display lag."""
     cfg_dir = user_dir / "Config"
     dolphin_ini = parse_ini(cfg_dir / "Dolphin.ini")
     gfx_ini = parse_ini(cfg_dir / "GFX.ini")
 
-    gfx_backend = _ini_get(dolphin_ini, "Core", "GFXBackend", "D3D")
-    audio_backend = _ini_get(dolphin_ini, "DSP", "Backend", "Cubeb")
+    is_brawlback = install_kind == "brawlback"
+    default_backend = "Vulkan" if is_brawlback else "D3D"
+    gfx_backend = _ini_get(dolphin_ini, "Core", "GFXBackend").strip() or default_backend
+    audio_backend = _ini_get(dolphin_ini, "DSP", "Backend", "Cubeb").strip() or "Cubeb"
     fullscreen = _ini_bool(dolphin_ini, "Display", "Fullscreen", False)
     render_to_main = _ini_bool(dolphin_ini, "Display", "RenderToMain", False)
     borderless = _ini_bool(gfx_ini, "Settings", "BorderlessFullscreen", False)
@@ -1067,19 +1507,87 @@ def audit_dolphin_setup(
     immediate_xfb = _ini_bool(gfx_ini, "Hacks", "ImmediateXFBEnable", True)
     early_xfb = _ini_bool(gfx_ini, "Hacks", "EarlyXFBOutput", True)
     cap_immediate_xfb = _ini_bool(gfx_ini, "Hacks", "CapImmediateXFB", False)
-    rush_present = _ini_bool(dolphin_ini, "Core", "RushFramePresentation", True)
-    smooth_early = _ini_bool(dolphin_ini, "Core", "SmoothEarlyPresentation", False)
+    rush_present = False if is_brawlback else _ini_bool(dolphin_ini, "Core", "RushFramePresentation", True)
+    smooth_early = False if is_brawlback else _ini_bool(dolphin_ini, "Core", "SmoothEarlyPresentation", False)
     precision_timing = _ini_bool(dolphin_ini, "Core", "PrecisionFrameTiming", True)
-    rollback_pacing = _ini_bool(dolphin_ini, "Core", "RollbackPresentPacing", True)
+    rollback_pacing = False if is_brawlback else _ini_bool(dolphin_ini, "Core", "RollbackPresentPacing", True)
     sync_gpu = _ini_bool(dolphin_ini, "Core", "SyncGPU", False)
     emu_speed = _ini_float(dolphin_ini, "Core", "EmulationSpeed", 1.0)
     oc_enable = _ini_bool(dolphin_ini, "Core", "OverclockEnable", False)
     vi_oc_enable = _ini_bool(dolphin_ini, "Core", "VIOverclockEnable", False)
-    session_backend = _ini_get(dolphin_ini, "Online", "SessionBackend", "gameplay")
-    input_delay = _ini_int(dolphin_ini, "Online", "InputDelay", DELAY_PROFILE_NORMAL)
+    session_backend = "whole_machine" if is_brawlback else _ini_get(dolphin_ini, "Online", "SessionBackend", "gameplay")
+    input_delay = 0 if is_brawlback else _ini_int(dolphin_ini, "Online", "InputDelay", DELAY_PROFILE_NORMAL)
 
-    # Check launcher Settings JSON if available (Brawl Online launcher syncs inputDelay)
-    if launcher_settings_path and launcher_settings_path.is_file():
+    # Brawlback-specific effective settings (overlay brawlback-client.json launch ticket values)
+    bb_client_exists = bool(launcher_settings_path and launcher_settings_path.is_file())
+    bb_client_loaded = False
+    bb_gfx_from_client = False
+    bb_invalid_backend: str | None = None
+    bb_fs_from_client = False
+    bb_invalid_res: int | None = None
+    bb_latency_mode = "safe" if is_brawlback else ""
+    bb_override_enabled = False
+    bb_override_delay = 1
+    bb_override_rollback = 5
+    bb_internal_res = _ini_int(gfx_ini, "Settings", "InternalResolution", 1) if is_brawlback else 0
+    bb_gpu_det = ""
+    bb_mmu = False
+    bb_cpu_thread = _ini_bool(dolphin_ini, "Core", "CPUThread", False)
+
+    if is_brawlback:
+        bb_settings = read_brawlback_client_settings(launcher_settings_path)
+        if bb_settings:
+            bb_client_loaded = True
+            raw_vb = bb_settings.get("videoBackend", "")
+            norm_vb = normalize_brawlback_backend(raw_vb)
+            if norm_vb is not None:
+                gfx_backend = norm_vb
+                bb_gfx_from_client = True
+            elif isinstance(raw_vb, str) and raw_vb.strip():
+                bb_invalid_backend = raw_vb.strip()
+                gfx_backend = bb_invalid_backend
+                bb_gfx_from_client = True
+            if "startFullscreen" in bb_settings:
+                fullscreen = bool(bb_settings["startFullscreen"])
+                bb_fs_from_client = True
+            if "internalResolution" in bb_settings:
+                ir = int(bb_settings["internalResolution"])
+                if 1 <= ir <= 12:
+                    bb_internal_res = ir
+                else:
+                    bb_invalid_res = ir
+            lm = str(bb_settings.get("latencyMode", "safe")).strip().lower()
+            if lm in BRAWLBACK_LATENCY_MODES:
+                bb_latency_mode = lm
+            if "latencyOverrideEnabled" in bb_settings:
+                bb_override_enabled = bool(bb_settings["latencyOverrideEnabled"])
+            if "latencyOverrideDelay" in bb_settings:
+                bb_override_delay = max(0, min(60, int(bb_settings["latencyOverrideDelay"])))
+            if "latencyOverrideRollback" in bb_settings:
+                bb_override_rollback = max(1, min(10, int(bb_settings["latencyOverrideRollback"])))
+            input_delay = bb_override_delay if bb_override_enabled else 0
+
+        gs_dir = user_dir / "GameSettings"
+        for gs_name in (
+            "ID-Project+ Offline Launcher.ini",
+            "ID-Project+ Netplay Launcher.ini",
+            "ID-Project+ Launcher.ini",
+        ):
+            gs_path = gs_dir / gs_name
+            if not gs_path.is_file():
+                continue
+            gs_ini = parse_ini(gs_path)
+            core_sec = gs_ini.get("Core", {})
+            if "MMU" in core_sec and not bb_gpu_det:
+                bb_mmu = _ini_bool(gs_ini, "Core", "MMU", False)
+            det = core_sec.get("GPUDeterminismMode", "").strip()
+            if det:
+                bb_gpu_det = det
+                if "MMU" in core_sec:
+                    bb_mmu = _ini_bool(gs_ini, "Core", "MMU", False)
+                break
+    elif launcher_settings_path and launcher_settings_path.is_file():
+        # Check Brawl Online launcher Settings JSON if available (syncs inputDelay)
         try:
             raw = json.loads(launcher_settings_path.read_text(encoding="utf-8", errors="replace"))
             if isinstance(raw, dict):
@@ -1133,10 +1641,14 @@ def audit_dolphin_setup(
         )
 
     # 4. Fullscreen & Borderless
+    fs_setting_name = (
+        "Brawlback Client startFullscreen" if bb_fs_from_client else "Dolphin.ini [Display] Fullscreen"
+    )
     if not fullscreen:
         add(
-            "warn", "Display", "Dolphin.ini [Display] Fullscreen", "False", "True",
-            "Windowed mode goes through the OS desktop compositor (DWM), adding latency.",
+            "warn", "Display", fs_setting_name, "False", "True",
+            "Windowed mode goes through the OS desktop compositor (DWM), adding latency."
+            + (" Enable 'Start in full screen' under Brawlback Settings > Graphics." if is_brawlback else ""),
         )
     elif borderless:
         add(
@@ -1155,17 +1667,20 @@ def audit_dolphin_setup(
         )
 
     # 5. Graphics backend
+    gfx_setting_name = (
+        "Brawlback Client videoBackend" if bb_gfx_from_client else "Dolphin.ini [Core] GFXBackend"
+    )
     backend_norm = gfx_backend.strip().upper()
     if backend_norm in ("D3D", "D3D11", "D3D12", "VULKAN", "METAL"):
-        add("pass", "Video", "Dolphin.ini [Core] GFXBackend", gfx_backend, "D3D11 / D3D12 / Vulkan",
+        add("pass", "Video", gfx_setting_name, gfx_backend, "D3D11 / D3D12 / Vulkan",
             f"Low-latency graphics backend ({gfx_backend}) selected.")
     else:
         add(
-            "warn", "Video", "Dolphin.ini [Core] GFXBackend", gfx_backend, "D3D11 / D3D12 / Vulkan",
+            "warn", "Video", gfx_setting_name, gfx_backend, "D3D11 / D3D12 / Vulkan",
             f"{gfx_backend} typically exhibits higher frame presentation latency than D3D11/D3D12/Vulkan.",
         )
 
-    # 6. Modern Dolphin / Brawl Online frame presentation settings
+    # 6. Modern Dolphin / Brawl Online / Brawlback pipeline checks
     if install_kind == "brawl_online":
         if not rush_present:
             add(
@@ -1217,6 +1732,88 @@ def audit_dolphin_setup(
                 "warn", "Online", "Dolphin.ini [Online] SessionBackend", session_backend, "gameplay",
                 "SessionBackend is not 'gameplay'; whole-machine rollback uses heavier full-state snapshots.",
             )
+    elif is_brawlback:
+        if not bb_client_loaded:
+            if bb_client_exists:
+                add(
+                    "warn", "Core", "Brawlback Client Settings", "Empty or unreadable settings",
+                    "Valid brawlback-client.json",
+                    "brawlback-client.json exists but contained no recognized settings; checks reflect Dolphin INI defaults.",
+                )
+            else:
+                add(
+                    "info", "Core", "Brawlback Client Settings", "Not found (using Dolphin INI)", "brawlback-client.json",
+                    "brawlback-client.json was not found; graphics and latency checks reflect Dolphin INI defaults only.",
+                )
+        if bb_invalid_res is not None:
+            add(
+                "warn", "Video", "Brawlback Internal Resolution", str(bb_invalid_res), "1x to 3x",
+                f"brawlback-client.json specifies out-of-range internalResolution ({bb_invalid_res}); "
+                "select 1x to 3x under Brawlback Settings > Graphics.",
+            )
+        elif bb_internal_res == 0:
+            add(
+                "info", "Video", "Brawlback Internal Resolution", "Auto (Window Size)", "1x to 3x",
+                "Dolphin InternalResolution=0 (Auto Window Size) scales with output resolution and may "
+                "render at 4x+ on 1440p/4K displays; use 1x to 3x fixed scale for consistent frame pacing.",
+            )
+        elif bb_internal_res < 0 or bb_internal_res > 12:
+            add(
+                "warn", "Video", "Brawlback Internal Resolution", str(bb_internal_res), "1x to 3x",
+                f"Unrecognized InternalResolution ({bb_internal_res}); use 1x to 3x for low-latency rendering.",
+            )
+        elif bb_internal_res >= 4:
+            add(
+                "warn", "Video", "Brawlback Internal Resolution", f"{bb_internal_res}x", "1x to 3x",
+                "4x+ internal resolution increases GPU frame time and can add frame-pacing jitter under "
+                "single-core rollback emulation.",
+            )
+        else:
+            add(
+                "pass", "Video", "Brawlback Internal Resolution", f"{bb_internal_res}x", "1x to 3x",
+                f"Internal resolution ({bb_internal_res}x) is within low-latency targets.",
+            )
+
+        gpu_det_disp = bb_gpu_det or "default"
+        core_mode = "Dual-Core" if bb_cpu_thread else "Single-Core"
+        if bb_mmu:
+            add(
+                "warn", "Core", "Brawlback Rollback Execution",
+                f"{core_mode}, GPUDeterminism={gpu_det_disp}, MMU=True",
+                "fake-completion, MMU=False",
+                "MMU emulation is enabled in Project+ GameSettings, adding significant CPU overhead; "
+                "Brawlback ships with MMU=False and GPUDeterminismMode=fake-completion.",
+            )
+        elif bb_gpu_det.lower() == "fake-completion":
+            add(
+                "pass", "Core", "Brawlback Rollback Execution",
+                f"{core_mode}, GPUDeterminism={gpu_det_disp}, MMU=False",
+                "fake-completion, MMU=False",
+                "Brawlback Dolphin runs deterministic single-core execution (JIT64 SC) with "
+                "fake-completion GPU determinism for GekkoNet whole-machine rollback (vi_begin_field).",
+            )
+        else:
+            add(
+                "info", "Core", "Brawlback Rollback Execution",
+                f"{core_mode}, GPUDeterminism={gpu_det_disp}, MMU=False",
+                "fake-completion, MMU=False",
+                "Brawlback Project+ normally sets GPUDeterminismMode=fake-completion and MMU=False "
+                "in User/GameSettings/ID-Project+ Offline Launcher.ini.",
+            )
+
+        bb_delay_label = brawlback_latency_label(
+            bb_latency_mode,
+            override_enabled=bb_override_enabled,
+            override_delay=bb_override_delay,
+            override_rollback=bb_override_rollback,
+        )
+        add(
+            "info", "Online", "Brawlback Online Latency",
+            bb_delay_label, "Auto (Safe) or Manual 1 to 2f",
+            "Offline lag test runs at 0f added delay (matching Brawlback offline mode). Online "
+            "matches use GekkoNet whole-machine rollback on vi_begin_field and add +16.683 ms per "
+            "frame of input delay.",
+        )
 
     # 7. Core emulation sanity checks
     if sync_gpu:
@@ -1249,6 +1846,17 @@ def audit_dolphin_setup(
     # 9. Display refresh rate checks
     _audit_monitors(monitors, findings)
 
+    final_delay_label = (
+        brawlback_latency_label(
+            bb_latency_mode,
+            override_enabled=bb_override_enabled,
+            override_delay=bb_override_delay,
+            override_rollback=bb_override_rollback,
+        )
+        if is_brawlback
+        else brawl_online_delay_label(input_delay)
+    )
+
     return AuditReport(
         install_kind=install_kind,
         dolphin_version=dolphin_version,
@@ -1265,7 +1873,13 @@ def audit_dolphin_setup(
         rollback_present_pacing=rollback_pacing,
         online_session_backend=session_backend,
         online_input_delay=input_delay,
-        online_input_delay_label=brawl_online_delay_label(input_delay),
+        online_input_delay_label=final_delay_label,
         monitors=monitors,
         findings=findings,
+        brawlback_latency_mode=bb_latency_mode,
+        brawlback_override_enabled=bb_override_enabled,
+        brawlback_override_delay=bb_override_delay,
+        brawlback_override_rollback=bb_override_rollback,
+        brawlback_internal_resolution=bb_internal_res,
+        brawlback_gpu_determinism=bb_gpu_det,
     )

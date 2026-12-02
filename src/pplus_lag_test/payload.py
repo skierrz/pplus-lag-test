@@ -530,7 +530,7 @@ def generate_rsbe01_ini(
     sections: list[tuple[str, list[str]]] = []
     cur_name: str | None = None
     cur_lines: list[str] = []
-    for raw_line in existing_ini.splitlines():
+    for raw_line in existing_ini.lstrip("\ufeff").splitlines():
         stripped = raw_line.strip()
         if stripped.startswith("[") and stripped.endswith("]"):
             if cur_name is not None:
@@ -643,7 +643,7 @@ def write_rsbe01_ini(
     for fname in filenames:
         ini_path = gs_dir / fname
         existing = (
-            ini_path.read_text(encoding="utf-8", errors="replace") if ini_path.exists() else ""
+            ini_path.read_text(encoding="utf-8-sig", errors="replace") if ini_path.exists() else ""
         )
         ini_path.write_text(
             generate_rsbe01_ini(

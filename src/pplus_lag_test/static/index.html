@@ -243,20 +243,23 @@
     .btn-ghost:hover:not(:disabled) { color: var(--text); border-color: var(--border-hi); }
     .seg {
       display: inline-flex;
+      flex-wrap: wrap;
       background: var(--bg);
       border: 1px solid var(--border);
       border-radius: 7px;
       padding: 2px;
+      gap: 2px;
     }
     .seg button {
       background: transparent;
       border: none;
       color: var(--muted);
-      padding: 6px 12px;
+      padding: 6px 10px;
       border-radius: 5px;
-      font-size: 12.5px;
+      font-size: 12.2px;
       font-weight: 600;
       cursor: pointer;
+      white-space: nowrap;
     }
     .seg button.active {
       background: var(--panel-2);
@@ -549,6 +552,7 @@
             <div class="seg">
               <button id="seg-bo" class="active" onclick="setInstallKind('brawl_online')">Brawl Online</button>
               <button id="seg-em" onclick="setInstallKind('emissary_recomp')">Emissary Recomp</button>
+              <button id="seg-bb" onclick="setInstallKind('brawlback')">Brawlback</button>
               <button id="seg-pp" onclick="setInstallKind('project_plus')">Regular P+</button>
             </div>
           </div>
@@ -698,7 +702,7 @@
 
       <div id="res-empty" class="panel empty-state">
         <h2>No Lag Test Loaded Yet</h2>
-        <p>Run a Project+ lag test, click <strong>Preview with Mock Run</strong>, or import a saved JSON / LAM2 capture to inspect waveforms, quantiles, and Brawl Online delay projections.</p>
+        <p>Run a Project+ lag test, click <strong>Preview with Mock Run</strong>, or import a saved JSON / LAM2 capture to inspect waveforms, quantiles, and online delay projections.</p>
         <div class="row" style="justify-content:center;margin-top:14px;">
           <button class="btn btn-primary" onclick="switchView('setup')">Go to Setup &amp; Run</button>
           <button class="btn" onclick="startRun(true)">Preview with Mock Run</button>
@@ -790,17 +794,17 @@
           </table>
         </div>
 
-        <!-- Brawl Online Effective Latency Projections -->
+        <!-- Online Effective Latency Projections -->
         <div id="proj-panel" class="panel" style="display:none">
           <div class="panel-head">
-            <h2 class="panel-title">Brawl Online Effective Latency Projections (Gprb::Session)</h2>
+            <h2 id="proj-title" class="panel-title">Brawl Online Effective Latency Projections (Gprb::Session)</h2>
           </div>
-          <p style="margin:0 0 10px;font-size:12.5px;color:var(--muted);">
+          <p id="proj-desc" style="margin:0 0 10px;font-size:12.5px;color:var(--muted);">
             Brawl Online runs 0f added delay offline. Online GameCube matches enable host-decoded input (saving up to 1f vs Brawl's offline async pad queue), add GekkoNet local input delay by ping/profile, and optionally hold presentation by 0 to 8 ms when <code>RollbackPresentPacing = True</code>.
           </p>
           <table>
             <thead>
-              <tr><th>Scenario</th><th class="num">Delay</th><th class="num">Est. w/ Host Decode</th><th class="num">Conservative (+D Raw)</th><th>Present Pacing</th><th class="num">vs CRT Ref</th><th>Notes</th></tr>
+              <tr id="proj-thead"><th>Scenario</th><th class="num">Delay</th><th class="num">Est. w/ Host Decode</th><th class="num">Conservative (+D Raw)</th><th>Present Pacing</th><th class="num">vs CRT Ref</th><th>Notes</th></tr>
             </thead>
             <tbody id="proj-tbody"></tbody>
           </table>
@@ -823,7 +827,7 @@
           <ul style="margin:0;padding-left:18px;color:var(--muted);line-height:1.7;">
             <li><strong>Zero firmware writes / no custom firmware:</strong> The USB client implements ONLY the 11 volatile RAM-only control requests of stock <code>LAG_TEST_AUTO_MELEE</code> mode (<code>27..32, 42, 100, 101, 200, 201</code>) with a strict per-request direction allowlist. Bootloader and flash-write commands do not exist in this codebase.</li>
             <li><strong>Zero automatic USB polling:</strong> Opening this app never touches your Lossless Adapter until you explicitly click <em>Check Adapter</em> or <em>Start Project+ Lag Test</em>.</li>
-            <li><strong>Zero multi-GB duplication (BYOF):</strong> Dolphin runs point <code>WiiSDCardPath</code> read-only at your existing <code>sd.raw</code> (<code>WiiSDCardAllowWrites = False</code>). EmissaryRecomp runs use hard links for <code>WiiCompiled.exe</code>, DLLs, and <code>sd.raw</code> with <code>BRAWL_SD_VOLATILE_WRITES=1</code> and point <code>dvd_root</code> read-only at your existing extracted <code>game/DATA</code> folder.</li>
+            <li><strong>Zero multi-GB duplication (BYOF):</strong> Dolphin and Brawlback runs point <code>WiiSDCardPath</code> read-only at your existing <code>sd.raw</code> (<code>WiiSDCardAllowWrites = False</code>, preserving Brawlback's exact SD hash check). EmissaryRecomp runs use hard links for <code>WiiCompiled.exe</code>, DLLs, and <code>sd.raw</code> with <code>BRAWL_SD_VOLATILE_WRITES=1</code> and point <code>dvd_root</code> read-only at your existing extracted <code>game/DATA</code> folder.</li>
             <li><strong>Localhost-only + CSRF protected:</strong> This GUI server binds strictly to <code>127.0.0.1</code> and validates <code>Host</code>, <code>Origin</code>, and a per-session random CSRF token on every write endpoint.</li>
           </ul>
         </div>
@@ -834,7 +838,7 @@
             <li>Installed at unused MEM1 <code>0x80003900</code> via conditional Dolphin <code>[OnFrame]</code> patches (<code>RSBE01.ini</code> / <code>ID-&lt;launcher&gt;.ini</code>) or conditional Gecko binary codes appended to an isolated EmissaryRecomp <code>RSBE01.gct</code>.</li>
             <li>Uses a Syringe-safe hook at <code>0x8002D644</code> (compatible with both offline P+ and Brawl Online <code>PPOnline.rel</code>) to auto-boot straight into a 2P Human 99-stock infinite-time Versus match on your chosen stage preset (default: low-variance Battlefield Duel 64 via ASL <code>0x4000</code>, with Training Greenscreen and HD tournament stages selectable).</li>
             <li>Issues a 120-frame <code>PADControlMotor(0..3, 1)</code> boot-ready rumble pulse on match start, then cleanly turns motors off at frame 121.</li>
-            <li>Draws an edge-to-edge pure white (<code>X</code>) or pure black (<code>A</code>) GX quad right before <code>GXCopyDisp</code> after the full 3D match renders - verified live on both Brawl Online Dolphin and EmissaryRecomp v0.7.7 at exact 0-frame parity with fighter JumpSquat (<code>0x0A</code>).</li>
+            <li>Draws an edge-to-edge pure white (<code>X</code>) or pure black (<code>A</code>) GX quad right before <code>GXCopyDisp</code> after the full 3D match renders - verified live at exact 0-frame parity with fighter JumpSquat (<code>0x0A</code>) on Brawl Online Dolphin and EmissaryRecomp, and verified live for auto-boot and GX quad output on Brawlback Dolphin <code>49df249</code>.</li>
           </ul>
         </div>
       </div>
@@ -842,7 +846,7 @@
       <div class="panel">
         <div class="panel-head"><h2 class="panel-title">Credits &amp; License</h2></div>
         <p style="margin:0;color:var(--muted);font-size:13px;">
-          Licensed under GNU GPL v3.0 or later. Built to interoperate cleanly with <strong>Input Integrity</strong>'s Lossless Adapter hardware without redistributing proprietary binaries or Nintendo game assets. Target pipelines verified directly against <strong>Brawl Online</strong> (<code>sarahkittyy/brawlonline.net</code>), <strong>EmissaryRecomp</strong> (<code>kalomaze/EmissaryRecomp</code> / BrawlRecompiled), <strong>Project+</strong>, and <strong>doldecomp/brawl</strong>.
+          Licensed under GNU GPL v3.0 or later. Built to interoperate cleanly with <strong>Input Integrity</strong>'s Lossless Adapter hardware without redistributing proprietary binaries or Nintendo game assets. Target pipelines verified directly against <strong>Brawl Online</strong> (<code>sarahkittyy/brawlonline.net</code>), <strong>Brawlback</strong> (<code>Brawlback-Team/brawlback-client</code>), <strong>EmissaryRecomp</strong> (<code>kalomaze/EmissaryRecomp</code> / BrawlRecompiled), <strong>Project+</strong>, and <strong>doldecomp/brawl</strong>.
         </p>
       </div>
     </section>
@@ -871,6 +875,7 @@ let appStopped = false;
 let kindInitialized = false;
 const pathDrafts = {
   brawl_online: { dolphin: "", launcher: "", userdir: "", iso: "", sd: "" },
+  brawlback: { dolphin: "", launcher: "", userdir: "", iso: "", sd: "" },
   project_plus: { dolphin: "", launcher: "", userdir: "", iso: "", sd: "" },
   emissary_recomp: { exe: "", userdir: "", game: "", sd: "", online_user_dir: "" },
 };
@@ -971,6 +976,7 @@ function setInstallKind(kind) {
   kindInitialized = true;
   document.getElementById("seg-bo").classList.toggle("active", kind === "brawl_online");
   document.getElementById("seg-em").classList.toggle("active", kind === "emissary_recomp");
+  document.getElementById("seg-bb").classList.toggle("active", kind === "brawlback");
   document.getElementById("seg-pp").classList.toggle("active", kind === "project_plus");
 
   const isEm = kind === "emissary_recomp";
@@ -978,7 +984,7 @@ function setInstallKind(kind) {
   document.getElementById("fields-emissary").style.display = isEm ? "block" : "none";
   document.getElementById("btn-run-hw").textContent = isEm
     ? "Start EmissaryRecomp Lag Test"
-    : "Start Project+ Lag Test";
+    : (kind === "brawlback" ? "Start Brawlback Lag Test" : "Start Project+ Lag Test");
 
   if (isEm) {
     const d = pathDrafts.emissary_recomp;
@@ -999,10 +1005,18 @@ function setInstallKind(kind) {
     document.getElementById("in-sd").value = d.sd;
     if (kind === "brawl_online") {
       const bo = appInfo && appInfo.brawl_online;
+      document.getElementById("in-dolphin").placeholder = "Auto-detected for Brawl Online";
       document.getElementById("bo-auto-note").textContent = (bo && bo.detected)
         ? `Auto-detected Brawl Online ${bo.version || ""} Dolphin installation.`
         : "Brawl Online not found in default AppData folder; fill paths manually.";
+    } else if (kind === "brawlback") {
+      const bb = appInfo && appInfo.brawlback;
+      document.getElementById("in-dolphin").placeholder = "Auto-detected for Brawlback";
+      document.getElementById("bo-auto-note").textContent = (bb && bb.detected)
+        ? `Auto-detected Brawlback ${bb.version || ""} Dolphin (mirrors Brawlback Client graphics settings, read-only sd.raw).`
+        : "Brawlback Client not found in default install folder; fill paths manually.";
     } else {
+      document.getElementById("in-dolphin").placeholder = "Path to Project+ Dolphin.exe";
       document.getElementById("bo-auto-note").textContent =
         "Specify paths for your standalone Project+ Dolphin build (Dolphin.exe, Project+ Launcher.dol, User dir, Brawl ISO, sd.raw).";
     }
@@ -1026,6 +1040,16 @@ async function initApp() {
         userdir: bo.user_dir || "",
         iso: bo.brawl_iso || "",
         sd: bo.sd_raw || "",
+      };
+    }
+    if (appInfo && appInfo.brawlback) {
+      const bb = appInfo.brawlback;
+      pathDrafts.brawlback = {
+        dolphin: bb.dolphin_exe || "",
+        launcher: bb.launcher_dol || "",
+        userdir: bb.user_dir || "",
+        iso: bb.brawl_iso || "",
+        sd: bb.sd_raw || "",
       };
     }
     if (appInfo && appInfo.emissary_recomp) {
@@ -1077,6 +1101,7 @@ async function runAudit() {
     if (seq !== auditSeq) return;
     document.getElementById("audit-meta").textContent = "";
     document.getElementById("audit-summary-pills").innerHTML = '<span class="badge b-warn">UNAVAILABLE</span>';
+    document.getElementById("nav-audit-chip").style.display = "none";
     tbody.innerHTML = `<tr><td colspan="6" style="color:var(--warn);">${esc(err.message)}</td></tr>`;
   }
 }
@@ -1104,6 +1129,11 @@ function renderAudit(rep) {
       : `${rep.frame_interpolation_fps} FPS (${rep.frame_interpolation_mode})`;
     document.getElementById("audit-meta").textContent =
       `emissary_recomp ${rep.dolphin_version || ""} | GFX: ${rep.gfx_backend} | Display: ${rep.display_mode} | V-Sync: ${rep.vsync_mode} | Interp: ${interpStr} | Online Delay: ${rep.online_input_delay_label} | UserData: ${rep.user_dir}`;
+  } else if (rep.install_kind === "brawlback") {
+    const resNum = Math.trunc(num(rep.brawlback_internal_resolution, 1));
+    const resLabel = resNum === 0 ? "Auto" : `${resNum}x`;
+    document.getElementById("audit-meta").textContent =
+      `brawlback ${rep.dolphin_version || ""} | GFX: ${rep.gfx_backend} | Res: ${resLabel} | Audio: ${rep.audio_backend} | Online Latency: ${rep.online_input_delay_label} | User: ${rep.user_dir}`;
   } else {
     document.getElementById("audit-meta").textContent =
       `${rep.install_kind} ${rep.dolphin_version || ""} | GFX: ${rep.gfx_backend} | Audio: ${rep.audio_backend} | Online Delay: ${rep.online_input_delay_label} | User: ${rep.user_dir}`;
@@ -1486,23 +1516,53 @@ function renderResults() {
       '<tr><td colspan="3" style="color:var(--muted);">No latency breakdown available for this capture.</td></tr>';
   }
 
-  // Brawl Online Projections
+  // Online Latency Projections (Brawl Online / EmissaryRecomp vs Brawlback)
   const projs = Array.isArray(currentReport.online_projections) ? currentReport.online_projections : [];
   const projPanel = document.getElementById("proj-panel");
   if (projs.length) {
     projPanel.style.display = "block";
-    document.getElementById("proj-tbody").innerHTML = projs.map(r => {
-      const vsCrt = num(r.vs_crt_delta_ms);
-      return `<tr>
-        <td>${esc(r.scenario)}</td>
-        <td class="num">${Math.trunc(num(r.delay_frames))}f</td>
-        <td class="num"><strong>${fmt(r.projected_with_host_decode_ms, 2)} ms</strong></td>
-        <td class="num">${fmt(r.projected_no_host_decode_ms, 2)} ms</td>
-        <td>${esc(r.present_pacing_range_ms)}</td>
-        <td class="num">${vsCrt >= 0 ? "+" : ""}${vsCrt.toFixed(2)} ms</td>
-        <td style="color:var(--muted);">${esc(r.notes)}</td>
-      </tr>`;
-    }).join("");
+    const isBrawlbackRep = Boolean(
+      (currentReport.audit && currentReport.audit.install_kind === "brawlback") ||
+      /brawlback/i.test(String(currentReport.target_emulator || ""))
+    );
+    if (isBrawlbackRep) {
+      document.getElementById("proj-title").textContent =
+        "Brawlback Online Latency Projections (GekkoNet Whole-Machine Rollback)";
+      document.getElementById("proj-desc").innerHTML =
+        "Brawlback runs 0f added delay offline. Online matches use GekkoNet whole-machine rollback on <code>vi_begin_field</code> and add +16.683 ms per frame of input delay selected automatically by Brawlback Dolphin or configured via Manual Latency Override.";
+      document.getElementById("proj-thead").innerHTML =
+        '<th>Scenario</th><th class="num">Delay</th><th class="num">Projected Online</th><th>Rollback Model</th><th class="num">vs CRT Ref</th><th>Notes</th>';
+      document.getElementById("proj-tbody").innerHTML = projs.map(r => {
+        const vsCrt = num(r.vs_crt_delta_ms);
+        return `<tr>
+          <td>${esc(r.scenario)}</td>
+          <td class="num">${Math.trunc(num(r.delay_frames))}f</td>
+          <td class="num"><strong>${fmt(r.projected_no_host_decode_ms, 2)} ms</strong></td>
+          <td>${esc(r.present_pacing_range_ms)}</td>
+          <td class="num">${vsCrt >= 0 ? "+" : ""}${vsCrt.toFixed(2)} ms</td>
+          <td style="color:var(--muted);">${esc(r.notes)}</td>
+        </tr>`;
+      }).join("");
+    } else {
+      document.getElementById("proj-title").textContent =
+        "Brawl Online Effective Latency Projections (Gprb::Session)";
+      document.getElementById("proj-desc").innerHTML =
+        "Brawl Online runs 0f added delay offline. Online GameCube matches enable host-decoded input (saving up to 1f vs Brawl's offline async pad queue), add GekkoNet local input delay by ping/profile, and optionally hold presentation by 0 to 8 ms when <code>RollbackPresentPacing = True</code>.";
+      document.getElementById("proj-thead").innerHTML =
+        '<th>Scenario</th><th class="num">Delay</th><th class="num">Est. w/ Host Decode</th><th class="num">Conservative (+D Raw)</th><th>Present Pacing</th><th class="num">vs CRT Ref</th><th>Notes</th>';
+      document.getElementById("proj-tbody").innerHTML = projs.map(r => {
+        const vsCrt = num(r.vs_crt_delta_ms);
+        return `<tr>
+          <td>${esc(r.scenario)}</td>
+          <td class="num">${Math.trunc(num(r.delay_frames))}f</td>
+          <td class="num"><strong>${fmt(r.projected_with_host_decode_ms, 2)} ms</strong></td>
+          <td class="num">${fmt(r.projected_no_host_decode_ms, 2)} ms</td>
+          <td>${esc(r.present_pacing_range_ms)}</td>
+          <td class="num">${vsCrt >= 0 ? "+" : ""}${vsCrt.toFixed(2)} ms</td>
+          <td style="color:var(--muted);">${esc(r.notes)}</td>
+        </tr>`;
+      }).join("");
+    }
   } else {
     projPanel.style.display = "none";
   }

@@ -245,6 +245,105 @@ class GuiServerTests(unittest.TestCase):
         self.assertTrue(any("Training Greenscreen" in n for n in detail["notes"]))
         self.assertTrue(len(detail["online_projections"]) >= 1)
 
+    def test_brawlback_api_info_audit_and_mock_run(self):
+        code, _, raw = _http_req(self.url + "api/info")
+        self.assertEqual(code, 200)
+        info = json.loads(raw.decode("utf-8"))
+        self.assertIn("brawlback", info)
+        self.assertIn("detected", info["brawlback"])
+        self.assertNotIn("token", info["brawlback"])
+
+        # Synthetic Brawlback Dolphin User dir audit via /api/audit
+        bb_root = Path(self.td.name) / "bb_test"
+        bb_user = bb_root / "Dolphin" / "User"
+        (bb_user / "Config").mkdir(parents=True)
+        (bb_user / "GameSettings").mkdir(parents=True)
+        (bb_user / "Config" / "Dolphin.ini").write_text("[DSP]\nVolume = 8\n", encoding="utf-8")
+        (bb_user / "Config" / "GFX.ini").write_text("[Hardware]\nVSync = False\n", encoding="utf-8")
+        (bb_user / "GameSettings" / "ID-Project+ Offline Launcher.ini").write_text(
+            "[Core]\nGPUDeterminismMode = fake-completion\nMMU = False\n",
+            encoding="utf-8",
+        )
+        (bb_root / "brawlback-client.json").write_text(
+            json.dumps(
+                {
+                    "token": "NEVER_EXPOSE_IN_GUI",
+                    "settings": {
+                        "videoBackend": "Vulkan",
+                        "startFullscreen": True,
+                        "internalResolution": 3,
+                        "latencyMode": "safe",
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        code_a, _, araw = _http_req(
+            self.url + "api/audit",
+            method="POST",
+            body={"kind": "brawlback", "user_dir": str(bb_user)},
+            headers=self.csrf_headers,
+        )
+        self.assertEqual(code_a, 200)
+        audit = json.loads(araw.decode("utf-8"))
+        self.assertNotIn("NEVER_EXPOSE_IN_GUI", araw.decode("utf-8"))
+        self.assertEqual(audit["install_kind"], "brawlback")
+        self.assertEqual(audit["gfx_backend"], "Vulkan")
+        self.assertEqual(audit["brawlback_internal_resolution"], 3)
+        self.assertEqual(audit["brawlback_gpu_determinism"], "fake-completion")
+
+        # Mock run targeting brawlback succeeds and emits GekkoNet Whole-Machine HTML
+        code_run, _, _ = _http_req(
+            self.url + "api/run",
+            method="POST",
+            body={
+                "mock": True,
+                "kind": "brawlback",
+                "user_dir": str(bb_user),
+                "stage_preset": "battlefield_duel_64",
+            },
+            headers=self.csrf_headers,
+        )
+        self.assertEqual(code_run, 202)
+        deadline = time.monotonic() + 5.0
+        job = {}
+        while time.monotonic() < deadline:
+            _, _, jraw = _http_req(self.url + "api/job")
+            job = json.loads(jraw.decode("utf-8"))
+            if job["status"] in ("done", "error"):
+                break
+            time.sleep(0.05)
+        self.assertEqual(job["status"], "done", job)
+        _, _, draw = _http_req(self.url + f"api/runs/{job['result_filename']}")
+        detail = json.loads(draw.decode("utf-8"))
+        self.assertIn("Brawlback Dolphin", detail["target_emulator"])
+        self.assertTrue(len(detail["online_projections"]) >= 1)
+        code_h, _, hraw = _http_req(self.url + f"api/runs/{job['result_filename']}/html")
+        self.assertEqual(code_h, 200)
+        self.assertIn("GekkoNet Whole-Machine Rollback", hraw.decode("utf-8"))
+
+        # Re-importing saved Brawlback JSON must preserve Brawlback identity + projections (not Brawl Online!)
+        code_imp, _, imp_raw = _http_req(
+            self.url + "api/import",
+            method="POST",
+            body={"filename": "my_run.json", "content": draw.decode("utf-8")},
+            headers=self.csrf_headers,
+        )
+        self.assertEqual(code_imp, 200)
+        imp_obj = json.loads(imp_raw.decode("utf-8"))
+        self.assertIn("Brawlback Dolphin", imp_obj["report"]["target_emulator"])
+        self.assertEqual(imp_obj["report"]["audit"]["install_kind"], "brawlback")
+        self.assertIn(
+            "Whole-machine",
+            imp_obj["report"]["online_projections"][1]["present_pacing_range_ms"],
+        )
+        # HTML fallback for imported Brawlback run (no sibling .html) must still render Brawlback HTML
+        code_ih, _, ih_raw = _http_req(self.url + f"api/runs/{imp_obj['filename']}/html")
+        self.assertEqual(code_ih, 200)
+        self.assertIn("GekkoNet Whole-Machine Rollback", ih_raw.decode("utf-8"))
+        self.assertNotIn("Est. Online (w/ Host Decode)", ih_raw.decode("utf-8"))
+
     def test_csrf_origin_and_path_traversal_guards(self):
         # Missing CSRF token -> 403
         code, _, _ = _http_req(self.url + "api/adapter-status", method="POST", body={"mock": True})

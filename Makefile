@@ -9,7 +9,7 @@ help:
 	@echo "  make gui              Launch the local desktop GUI app"
 	@echo "  make check-host       Run host-side unit tests (no emulator or USB required)"
 	@echo "  make verify-payload   Live D3D Dolphin verification of the P+ 3.2.1 lag-test payload"
-	@echo "  make audit            Audit local Brawl Online / Project+ Dolphin settings and displays"
+	@echo "  make audit            Audit local Brawl Online / Brawlback / EmissaryRecomp / Dolphin settings and displays"
 	@echo "  make boot-check       Boot isolated P+ Dolphin to Training CSS via harness"
 	@echo "  make run              Launch isolated P+ Dolphin interactively"
 

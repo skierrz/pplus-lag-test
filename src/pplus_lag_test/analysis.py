@@ -1,8 +1,8 @@
-"""Latency statistics, Brawl Online delay projection, and standalone HTML report generation.
+"""Latency statistics, online delay projections, and standalone HTML report generation.
 
 Computes quantiles, outlier filtering, display pixel response time, attributable vs
-unattributed system latency breakdown, and Brawl Online offline/online comparisons
-from Lossless Adapter photodiode runs.
+unattributed system latency breakdown, and Brawl Online / Brawlback offline/online
+comparisons from Lossless Adapter photodiode runs.
 """
 
 from __future__ import annotations
@@ -19,6 +19,7 @@ from .config_audit import (
     AuditReport,
     brawl_online_delay_for_ping,
     brawl_online_delay_label,
+    brawlback_latency_label,
 )
 from .usb_protocol import (
     AdapterCapture,
@@ -539,6 +540,91 @@ def build_brawl_online_projections(
     return rows
 
 
+def build_brawlback_projections(
+    offline_avg80_ms: float,
+    *,
+    latency_mode: str = "safe",
+    override_enabled: bool = False,
+    override_delay: int = 1,
+    override_rollback: int = 5,
+    crt_reference_ms: float = PPLUS_CRT_REFERENCE_ESTIMATE_MS,
+    target_emulator: str = "Brawlback Dolphin",
+    stage_label: str = "selected stage",
+) -> list[OnlineProjectionRow]:
+    """Project effective Brawlback online latency from an offline measurement.
+
+    Brawlback runs Project+ on GekkoNet whole-machine rollback at the
+    ``vi_begin_field`` boundary:
+      - Offline play runs at ``0f`` added delay (``input_delay_override = 0``).
+      - Online play adds ``+D * 16.683 ms`` for ``D`` frames of input delay
+        (chosen automatically by Brawlback Dolphin in ``Auto (Safe)`` mode, or
+        fixed via Manual Latency Override ``0f..10f`` in UI, clamped ``0..60``
+        per ``managed-launch-v1.schema.json`` / ``1f..10f`` rollback).
+      - Unlike Brawl Online's ``Gprb::Session``, Brawlback rolls back the whole
+        emulated Wii rather than bypassing Brawl's pad queue at the gameplay layer,
+        so no ``-1f`` host-decode offset is subtracted here.
+    """
+    offline_name = target_emulator.strip() or "Brawlback Dolphin"
+    d_cfg = max(0, min(60, 1 if isinstance(override_delay, bool) else int(override_delay)))
+    r_cfg = max(1, min(10, 5 if isinstance(override_rollback, bool) else int(override_rollback)))
+    mode_label = brawlback_latency_label(
+        latency_mode,
+        override_enabled=override_enabled,
+        override_delay=d_cfg,
+        override_rollback=r_cfg,
+    )
+    rows: list[OnlineProjectionRow] = [
+        OnlineProjectionRow(
+            scenario=f"Offline {offline_name} (measured directly)",
+            delay_frames=0,
+            raw_added_delay_ms=0.0,
+            projected_no_host_decode_ms=offline_avg80_ms,
+            projected_with_host_decode_ms=offline_avg80_ms,
+            present_pacing_range_ms="0.0 ms (offline)",
+            vs_crt_delta_ms=offline_avg80_ms - crt_reference_ms,
+            notes=f"Direct photodiode measurement ({stage_label}) at 0f added delay.",
+        )
+    ]
+
+    tiers: list[tuple[str, int, str]] = []
+    seen_delays: set[int] = set()
+    if override_enabled:
+        tiers.append(
+            (
+                f"Online - Configured Override ({d_cfg}f delay / {r_cfg}f rollback)",
+                d_cfg,
+                f"Active Brawlback Manual Latency Override ({mode_label}).",
+            )
+        )
+        seen_delays.add(d_cfg)
+
+    for d_ref, desc in (
+        (1, f"Reference 1f online input delay (+{FRAME_MS:.2f} ms; {mode_label})."),
+        (2, f"Reference 2f online input delay (+{2 * FRAME_MS:.2f} ms; {mode_label})."),
+        (3, f"Reference 3f online input delay (+{3 * FRAME_MS:.2f} ms; {mode_label})."),
+    ):
+        if d_ref in seen_delays:
+            continue
+        tiers.append((f"Online - {d_ref}f Added Delay", d_ref, desc))
+
+    for label, d_frames, note in tiers:
+        raw_add = d_frames * FRAME_MS
+        proj = offline_avg80_ms + raw_add
+        rows.append(
+            OnlineProjectionRow(
+                scenario=label,
+                delay_frames=d_frames,
+                raw_added_delay_ms=raw_add,
+                projected_no_host_decode_ms=proj,
+                projected_with_host_decode_ms=proj,
+                present_pacing_range_ms="Whole-machine (vi_begin_field)",
+                vs_crt_delta_ms=proj - crt_reference_ms,
+                notes=note,
+            )
+        )
+    return rows
+
+
 def load_capture_json(path: Path) -> tuple[AdapterCapture, dict[str, Any]]:
     """Load either a native ``pplus-lag-test`` JSON capture or an imported LAM2 v5 JSON file.
 
@@ -803,16 +889,38 @@ def render_html_report(report: FullLagReport) -> str:
 
     proj_html = ""
     if report.online_projections:
-        rows = "".join(
-            f"<tr><td>{esc(p.scenario)}</td><td>{p.delay_frames}f</td>"
-            f"<td>{p.projected_with_host_decode_ms:.2f} ms</td>"
-            f"<td>{p.projected_no_host_decode_ms:.2f} ms</td>"
-            f"<td>{esc(p.present_pacing_range_ms)}</td>"
-            f"<td>{p.vs_crt_delta_ms:+.2f} ms</td>"
-            f"<td class='muted'>{esc(p.notes)}</td></tr>"
-            for p in report.online_projections
+        is_brawlback_rep = (
+            (report.audit is not None and report.audit.install_kind == "brawlback")
+            or "brawlback" in (report.target_emulator or "").lower()
         )
-        proj_html = f"""
+        if is_brawlback_rep:
+            rows = "".join(
+                f"<tr><td>{esc(p.scenario)}</td><td>{p.delay_frames}f</td>"
+                f"<td>{p.projected_no_host_decode_ms:.2f} ms</td>"
+                f"<td>{esc(p.present_pacing_range_ms)}</td>"
+                f"<td>{p.vs_crt_delta_ms:+.2f} ms</td>"
+                f"<td class='muted'>{esc(p.notes)}</td></tr>"
+                for p in report.online_projections
+            )
+            proj_html = f"""
+        <h2>Brawlback Online Latency Projections (GekkoNet Whole-Machine Rollback)</h2>
+        <p class="muted">Brawlback runs 0f added delay offline. Online matches use GekkoNet whole-machine rollback on <code>vi_begin_field</code> and add +16.683 ms per frame of input delay selected automatically by Brawlback Dolphin or configured via Manual Latency Override.</p>
+        <table>
+          <thead><tr><th>Scenario</th><th>Delay</th><th>Projected Online</th><th>Rollback Model</th><th>vs CRT Ref</th><th>Notes</th></tr></thead>
+          <tbody>{rows}</tbody>
+        </table>
+        """
+        else:
+            rows = "".join(
+                f"<tr><td>{esc(p.scenario)}</td><td>{p.delay_frames}f</td>"
+                f"<td>{p.projected_with_host_decode_ms:.2f} ms</td>"
+                f"<td>{p.projected_no_host_decode_ms:.2f} ms</td>"
+                f"<td>{esc(p.present_pacing_range_ms)}</td>"
+                f"<td>{p.vs_crt_delta_ms:+.2f} ms</td>"
+                f"<td class='muted'>{esc(p.notes)}</td></tr>"
+                for p in report.online_projections
+            )
+            proj_html = f"""
         <h2>Brawl Online Effective Latency Projections</h2>
         <p class="muted">Brawl Online runs 0f added delay offline. Online GC matches enable host-decoded inputs (saving up to 1f vs Brawl's native async pad queue), add GekkoNet local delay by ping/profile, and optionally add 0 to 8 ms adaptive present pacing.</p>
         <table>

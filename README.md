@@ -1,32 +1,33 @@
 # Project+ Lossless Adapter Lag Test
 
-Display and emulator latency testing suite for **Project+ 3.2.1** (**Brawl Online Dolphin**, **EmissaryRecomp**, and **regular Project+ Dolphin**), designed to interoperate with the stock photodiode lag tester built into Input Integrity's **Lossless Adapter**.
+Display and emulator latency testing suite for **Project+ 3.2.1** (**Brawl Online Dolphin**, **EmissaryRecomp**, **Brawlback**, and **regular Project+ Dolphin**), designed to interoperate with the stock photodiode lag tester built into Input Integrity's **Lossless Adapter**.
 
 Input Integrity's Lossless Adapter Manager 2 ships with a Slippi lag test for Melee. This repository provides an open-source Project+ counterpart using the adapter's existing stock lag-test firmware mode with **no custom firmware, zero flash writes, and zero redistribution or duplication of game files**.
 
 ## How It Works
 
 1. **Zero-Copy Project+ 3.2.1 Payload (`src/pplus_lag_test/ppc/lag_test_payload.s`):**
-   - **Dolphin:** Installed via conditional `[OnFrame]` patches in an isolated temporary User directory (`RSBE01.ini`, `00000000.ini`, and `ID-<launcher_stem>.ini`), pointing read-only at your existing `sd.raw`.
+   - **Dolphin & Brawlback:** Installed via conditional `[OnFrame]` patches in an isolated temporary User directory (`RSBE01.ini`, `00000000.ini`, and `ID-<launcher_stem>.ini`), preserving per-game `[Core]` settings (such as Brawlback's `GPUDeterminismMode = fake-completion` and `MMU = False`) and pointing read-only at your existing `sd.raw` (`WiiSDCardAllowWrites = False`, keeping Brawlback's exact SD hash check intact). For Brawlback, the runner also mirrors your Brawlback Client graphics settings (`videoBackend`, `startFullscreen`, `internalResolution`, `aspectRatio`) into the isolated temp config so tests measure the exact pipeline Brawlback launches.
    - **EmissaryRecomp:** Hard-links `WiiCompiled.exe`, DLLs, and your existing `sd.raw` (zero multi-GB copy), sets `BRAWL_SD_VOLATILE_WRITES=1`, points `Config.toml` `dvd_root` read-only at your existing extracted `game/DATA` folder, and appends conditional Wii Gecko codes into the isolated temporary `UserData/Codes/RSBE01.gct`.
    - Uses a Syringe-safe hook at `0x8002D644` (compatible with both offline Project+ and Brawl Online's `PPOnline.rel`) to auto-boot straight from power-on into a live **2-player Human Versus match** (`sqVsMelee` -> `scMelee`, P1 Mario on GC Port 1 vs P2 Fox on GC Port 2, **99 stocks, infinite time, no items, pause disabled**) with zero manual menu input - matching Lossless Adapter's Melee 2-player 99-stock infinite-time ruleset with zero CPU AI interference.
    - **Selectable Stage & ASL Presets:** Writes the Project+ 3.2.1 Alt Stage Loader (ASL) button mask at `0x800B9EA2` right before `sqVsMelee::setupMelee`. Defaults to **Battlefield Duel 64** (`0x01`, ASL `0x4000`, static sky, 1,896 faces, 4x-6x lower Vulkan frame-time variance than HD stages), with **Training Greenscreen** (`0x37`, ASL `0x8000`, 1 object / 1 shader), **Dream Land 64**, **FD 64**, **Final Destination (HD)**, **Pokemon Stadium 2**, and **Dream Land HD** selectable for clean floor vs tournament-stage A/B testing.
    - Suppresses in-match pause (`0x80110310` plus `pauseSwitch = 0`) so the Lossless Adapter's blind Melee setup macro cannot open a menu or exit the match.
    - Emits a 2-second boot-ready rumble handshake (`PADControlMotor` on Ports 1 to 4) once the match starts so the adapter's stock `Slippi lag test` firmware completes setup.
-   - Reads P1 and P2 game pads (`gfPadSystem::getGamePadStatus`) right before `GXCopyDisp` and draws an edge-to-edge pure white (`#FFFFFF` on `X`) or pure black (`#000000` on `A`) GX quad over the rendered frame. Verified live on both Brawl Online Dolphin (D3D) and EmissaryRecomp v0.7.7 (Aurora Vulkan) at exact 0-frame parity with fighter JumpSquat (`0x0A`).
+   - Reads P1 and P2 game pads (`gfPadSystem::getGamePadStatus`) right before `GXCopyDisp` and draws an edge-to-edge pure white (`#FFFFFF` on `X`) or pure black (`#000000` on `A`) GX quad over the rendered frame. Verified live at exact 0-frame parity with fighter JumpSquat (`0x0A`) on Brawl Online Dolphin (D3D) and EmissaryRecomp v0.7.7 (Aurora Vulkan), and verified live for auto-boot to Battlefield Duel 64 and full-screen GX quad rendering on Brawlback Dolphin `49df249` (Vulkan + D3D).
 2. **RAM-Only Lossless Adapter USB Client (`src/pplus_lag_test/usb_protocol.py`):**
    - Speaks only volatile RAM-only control transfers for the adapter's stock `LAG_TEST_AUTO_MELEE` mode (`VID 0x057E`, `PID 0x0337`, whitelisted `bRequest` IDs `{27, 28, 29, 30, 31, 32, 42, 100, 101, 200, 201}`).
    - Structurally omits all bootloader, firmware update, and flash-write commands. Switch your adapter into Slippi Lag Test mode first using the adapter button or Lossless Adapter Manager 2.
-3. **Brawl Online, EmissaryRecomp & Project+ Setup Auditor (`src/pplus_lag_test/config_audit.py`):**
-   - Auto-detects Brawl Online Dolphin (`%APPDATA%/Brawl Online/netplay`) and EmissaryRecomp (`%APPDATA%/Brawl Online/netplay/emissary-recomp`), or audits any custom Dolphin / EmissaryRecomp directory.
-   - **Dolphin:** Checks `VSync`, `ImmediateXFBEnable`, `EarlyXFBOutput`, `RushFramePresentation`, `SmoothEarlyPresentation`, `RollbackPresentPacing`, exclusive fullscreen vs borderless/windowed, graphics and audio backends, `[Online] InputDelay` profiles, and Windows display refresh rates vs max supported refresh rate.
+3. **Brawl Online, Brawlback, EmissaryRecomp & Project+ Setup Auditor (`src/pplus_lag_test/config_audit.py`):**
+   - Auto-detects Brawl Online Dolphin (`%APPDATA%/Brawl Online/netplay`), Brawlback Client (`%LOCALAPPDATA%/Programs/Brawlback Client` + allowlisted non-auth fields from `gg.brawlback.client/Client/brawlback-client.json`), and EmissaryRecomp (`%APPDATA%/Brawl Online/netplay/emissary-recomp`), or audits any custom directory.
+   - **Brawl Online & Regular Dolphin:** Checks `VSync`, `ImmediateXFBEnable`, `EarlyXFBOutput`, `RushFramePresentation`, `SmoothEarlyPresentation`, `RollbackPresentPacing`, exclusive fullscreen vs borderless/windowed, graphics and audio backends, `[Online] InputDelay` profiles, and Windows display refresh rates vs max supported refresh rate.
+   - **Brawlback:** Overlays Brawlback Client's effective launch settings (`videoBackend`, `startFullscreen`, `internalResolution`, `latencyMode` / Manual Override) onto `Dolphin.ini` / `GFX.ini`, checks `ID-Project+ Offline Launcher.ini` (`GPUDeterminismMode = fake-completion`, `MMU = False`), flags `VSync`, `ImmediateXFBEnable`, high internal resolution (`>= 4x`), and display refresh rates. Strictly ignores auth tokens and profile fields in `brawlback-client.json`.
    - **EmissaryRecomp:** Parses `UserData/Config.toml` (`display_mode`, `vsync`, `frame_interpolation_fps`, `frame_interpolation_mode` flagging `"interpolate"` buffering vs `"predict"` / native 60 FPS, `resolution_multiplier`, `msaa`, `anisotropy`, picture post-processing passes, and `dvd_root`), paired Brawl Online `[Online] InputDelay`, and display refresh rates.
 4. **Latency Analysis, Nits Calibration & HTML Report (`src/pplus_lag_test/analysis.py`):**
    - Computes median-window outlier filtering (`<= 30 ms`), quantiles (`0.1%` through `99.9%`), 10% / 60% / 80% / 90% threshold averages, display `0% -> 80%` pixel response time, calibrated luminance waveforms in nits (supporting both rev 3.2+ rising ADC and older inverted ADC adapter boards), attributable vs unattributed system latency breakdown, physical sanity diagnostics, and inline SVG reports.
-   - Models Brawl Online's gameplay-rollback (`Gprb::Session`) delay pipeline honestly: Brawl Online runs 0 frames of added delay offline; online matches add GekkoNet local delay (`1f` below ~73 ms ping, `2f` at ~74 to 123 ms ping on Normal Auto), enable GC host-decoded inputs (saving up to 1 frame relative to Brawl's offline async pad queue), and optionally hold presentation by `0 to 8 ms` when adaptive online pacing is active.
+   - Models online latency honestly per target architecture: Brawl Online (`Gprb::Session` gameplay rollback with `-1f` GC `PadsHostDecoded`, ping-based GekkoNet delay, and optional `0 to 8 ms` adaptive present pacing) and Brawlback (GekkoNet whole-machine rollback on `vi_begin_field`, `0f` offline baseline plus `+16.683 ms` per online input delay frame under `Auto (Safe)` or Manual Latency Override).
 5. **Local Desktop GUI (`src/pplus_lag_test/gui.py`, `launch_gui.pyw`):**
    - Zero-CDN local web workbench bound strictly to `127.0.0.1` with per-session CSRF token protection, launched in a standalone Edge/Chrome `--app` window (or default browser).
-   - Never polls USB automatically on startup; provides on-demand RAM-only adapter checking, 3-way target switching (`Brawl Online` | `Emissary Recomp` | `Regular P+`) with auto-detection and live Setup Audit, Stage Preset selector, Mock Preview and live hardware runs, saved run history with side-by-side A/B comparison deltas, interactive Canvas luminance (Nits / ADC) and histogram charts, JSON / LAM2 v5 capture import, and standalone HTML export.
+   - Never polls USB automatically on startup; provides on-demand RAM-only adapter checking, 4-way target switching (`Brawl Online` | `Emissary Recomp` | `Brawlback` | `Regular P+`) with auto-detection and live Setup Audit, Stage Preset selector, Mock Preview and live hardware runs, saved run history with side-by-side A/B comparison deltas, interactive Canvas luminance (Nits / ADC) and histogram charts, JSON / LAM2 v5 capture import, and standalone HTML export.
 
 ## Quick Start
 
@@ -48,8 +49,9 @@ pplus-lag-test gui
 ### Command Line
 
 ```sh
-# 1. Audit your Brawl Online Dolphin or EmissaryRecomp config and monitor refresh rates (read-only)
+# 1. Audit your Brawl Online, Brawlback, or EmissaryRecomp config and monitor refresh rates (read-only)
 pplus-lag-test audit
+pplus-lag-test audit --kind brawlback
 pplus-lag-test audit --kind emissary_recomp
 
 # 2. Dry-run the full analysis + HTML report pipeline with synthetic data (no USB access)
@@ -61,6 +63,7 @@ pplus-lag-test analyze path/to/capture.json --html report.html
 # 4. Run a live hardware lag test (adapter already in Slippi Lag Test mode)
 pip install -e ".[usb]"
 pplus-lag-test run
+pplus-lag-test run --kind brawlback
 pplus-lag-test run --kind emissary_recomp
 pplus-lag-test run --stage training_greenscreen
 
@@ -70,7 +73,7 @@ pplus-lag-test run --no-auto-boot
 
 Without installing, you can run directly from the repo root by setting `PYTHONPATH=src` (on Windows PowerShell: `$env:PYTHONPATH="src"; python -m pplus_lag_test gui`).
 
-To target regular Project+ Dolphin instead of Brawl Online or EmissaryRecomp, select **Regular P+** in the GUI or pass `--kind project_plus` along with `--dolphin`, `--launcher-dol`, `--user-dir`, `--brawl-iso`, and `--sd-raw`.
+To target regular Project+ Dolphin instead of Brawl Online, Brawlback, or EmissaryRecomp, select **Regular P+** in the GUI or pass `--kind project_plus` along with `--dolphin`, `--launcher-dol`, `--user-dir`, `--brawl-iso`, and `--sd-raw`.
 
 ## Verification Status
 
@@ -80,11 +83,13 @@ To target regular Project+ Dolphin instead of Brawl Online or EmissaryRecomp, se
   - Pause suppression against `Start`, `Start+B`, and `L+R+A+Start` on both P1 and P2.
   - Edge-to-edge pure white (`mean_luma = 255.00`) and pure black (`mean_luma = 0.00`) output on both Port 1 and Port 2.
   - Exact 0-frame parity between both Mario (P1) and Fox (P2) entering `JumpSquat` (`0x0A`) and the `X` black-to-white quad flip.
+- **Verified in isolated Brawlback Dolphin `49df249` (Brawlback Client v1.0.0, Vulkan + D3D, virtual GC controller, read-only `sd.raw`):**
+  - Automatic power-on boot from `Project+ Offline Launcher.dol` preserving `ID-Project+ Offline Launcher.ini` `[Core] GPUDeterminismMode = fake-completion` and `MMU = False`, skipping CSS/SSS directly into `sqVsMelee` -> `scMelee` -> `STGBattlefield_MR_BF_DUEL.PAC` (Battlefield Duel 64 via ASL `0x4000`) and rendering the pure solid white `(255, 255, 255)` GX quad.
 - **Verified in isolated EmissaryRecomp v0.7.7 (Aurora Vulkan backend, zero-copy hard links + read-only `game/DATA` + `BRAWL_SD_VOLATILE_WRITES=1`, conditional GCT injection):**
   - Automatic power-on boot straight into 2-player Human 99-stock Versus on both `Battlefield_MR_BF_DUEL` (`0x01`, ASL `0x4000`, ~8.2s) and `TRAININGROOM_ML_GREENSCREEN` (`0x37`, ASL `0x8000`, with `frame_interpolation_fps = 180`, `"predict"`).
   - Pause suppression on P1 and P2, Port 1 and Port 2 pure white (`255.00`) / pure black (`0.00`) GX quad rendering, 120-frame rumble pulse completion (`rumble_frames=121`, `rumble_pulses=120`), and exact 0-frame JumpSquat parity (`jump_poll == quad_poll`).
-- **Verified on host (`make check-host`):** 46 unit tests covering devkitPPC payload re-assembly and stage/ASL patching, Dolphin INI merging, conditional Gecko `.gct` stream-aware binary patching and `gc.txt` codelist limits, TOML parsing, Brawl Online & EmissaryRecomp auto-detection and setup auditing, zero-copy hard-link runtime isolation, 48-byte USB struct codecs, RAM-only request and direction allowlist enforcement, FIFO USB capture order, ring-buffer log parsing, latency math, calibrated nits conversion, physical diagnostics, HTML/SVG generation, and headless local GUI server / security / lifecycle watchdog checks.
-- **Pending live hardware pass:** End-to-end USB photodiode run with a physical Lossless Adapter connected to Dolphin and EmissaryRecomp (RAM-only `bRequest` transfer test, SDL3 HIDAPI rumble verification on EmissaryRecomp, and real CRT baseline calibration on Wii hardware).
+- **Verified on host (`make check-host`):** Unit tests covering devkitPPC payload re-assembly and stage/ASL patching, Dolphin INI merging, conditional Gecko `.gct` stream-aware binary patching and `gc.txt` codelist limits, TOML parsing, Brawl Online / Brawlback / EmissaryRecomp auto-detection, auth-token privacy redaction, setup auditing, zero-copy runtime isolation, 48-byte USB struct codecs, RAM-only request and direction allowlist enforcement, FIFO USB capture order, ring-buffer log parsing, latency math, calibrated nits conversion, physical diagnostics, HTML/SVG generation, and headless local GUI server / security / lifecycle watchdog checks.
+- **Pending live hardware pass:** End-to-end USB photodiode run with a physical Lossless Adapter connected to Brawl Online Dolphin, Brawlback Dolphin, and EmissaryRecomp (RAM-only `bRequest` transfer test, SDL3 HIDAPI rumble verification on EmissaryRecomp, and real CRT baseline calibration on Wii hardware).
 
 ## Development & Testing
 

@@ -42,10 +42,13 @@ from .analysis import (
     render_html_report,
 )
 from .config_audit import (
+    AuditReport,
     audit_dolphin_setup,
     audit_emissary_setup,
     detect_brawl_online_install,
+    detect_brawlback_install,
     detect_emissary_recomp_install,
+    resolve_brawlback_metadata,
     resolve_emissary_metadata,
 )
 from .payload import (
@@ -318,7 +321,7 @@ class GuiAppState:
             return HTTPStatus.BAD_REQUEST, str(exc)
 
         kind = str(payload.get("kind") or "brawl_online")
-        if kind not in ("brawl_online", "emissary_recomp", "project_plus"):
+        if kind not in ("brawl_online", "brawlback", "emissary_recomp", "project_plus"):
             kind = "brawl_online"
 
         raw_stage = str(payload.get("stage_preset") or DEFAULT_STAGE_PRESET)
@@ -440,24 +443,59 @@ class GuiAppState:
             capture, meta = load_capture_json(tmp)
 
         is_lam2 = meta.get("source_format") == "lam2_v5"
+        raw_saved = meta.get("raw") if (not is_lam2 and isinstance(meta.get("raw"), dict)) else {}
+        saved_audit = AuditReport.from_dict(raw_saved.get("audit")) if raw_saved else None
+        saved_target = str(raw_saved.get("target_emulator") or "").strip() if raw_saved else ""
+
         if is_lam2 and crt_reference_ms == PPLUS_CRT_REFERENCE_ESTIMATE_MS:
             crt_reference_ms = MELEE_CRT_REFERENCE_MS
             crt_reference_label = "Melee Console + CRT + PDF"
+        elif raw_saved:
+            saved_crt = _safe_float(raw_saved.get("crt_reference_ms"), 0.0)
+            if saved_crt > 0.0:
+                crt_reference_ms = saved_crt
+            saved_crt_lbl = str(raw_saved.get("crt_reference_label") or "").strip()
+            if saved_crt_lbl:
+                crt_reference_label = saved_crt_lbl
+
+        if is_lam2:
+            target_emulator = f"Imported LAM2 Capture ({Path(source_name).name})"
+            eff_kind: str | None = None
+            include_proj = False
+        else:
+            target_emulator = saved_target or "Project+ Dolphin"
+            if saved_audit is not None and saved_audit.install_kind in (
+                "brawl_online",
+                "brawlback",
+                "emissary_recomp",
+                "project_plus",
+            ):
+                eff_kind = saved_audit.install_kind
+            elif "brawlback" in target_emulator.lower():
+                eff_kind = "brawlback"
+            elif "emissary" in target_emulator.lower():
+                eff_kind = "emissary_recomp"
+            elif "brawl online" in target_emulator.lower():
+                eff_kind = "brawl_online"
+            else:
+                eff_kind = "project_plus"
+            saved_projs = raw_saved.get("online_projections")
+            if isinstance(saved_projs, list):
+                include_proj = len(saved_projs) > 0
+            else:
+                include_proj = eff_kind in ("brawl_online", "brawlback", "emissary_recomp")
 
         clean_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(source_name).stem).strip("._-") or "capture"
         stamp = time.strftime("%Y-%m-%d-%H-%M-%S")
 
         report = build_report_from_capture(
             capture,
-            None,
-            target_emulator=(
-                f"Imported LAM2 Capture ({Path(source_name).name})"
-                if is_lam2
-                else f"Imported Project+ Capture ({Path(source_name).name})"
-            ),
+            saved_audit,
+            target_emulator=target_emulator,
+            install_kind=eff_kind,
             crt_reference_ms=crt_reference_ms,
             crt_reference_label=crt_reference_label,
-            include_online_projections=(not is_lam2),
+            include_online_projections=include_proj,
             extra_notes=[f"Imported from {Path(source_name).name}."],
         )
         self.output_dir.mkdir(parents=True, exist_ok=True)
@@ -625,6 +663,7 @@ def _make_handler(state: GuiAppState, port: int) -> type[BaseHTTPRequestHandler]
             if path == "/api/info":
                 state.record_heartbeat()
                 bo = detect_brawl_online_install()
+                bb = detect_brawlback_install()
                 em = detect_emissary_recomp_install()
                 self._send_json(
                     {
@@ -659,6 +698,15 @@ def _make_handler(state: GuiAppState, port: int) -> type[BaseHTTPRequestHandler]
                             "user_dir": str(bo.user_dir) if (bo and bo.user_dir) else "",
                             "brawl_iso": str(bo.brawl_iso) if (bo and bo.brawl_iso) else "",
                             "sd_raw": str(bo.sd_raw) if (bo and bo.sd_raw) else "",
+                        },
+                        "brawlback": {
+                            "detected": bb is not None,
+                            "version": bb.version if bb else "",
+                            "dolphin_exe": str(bb.dolphin_exe) if (bb and bb.dolphin_exe) else "",
+                            "launcher_dol": str(bb.launcher_dol) if (bb and bb.launcher_dol) else "",
+                            "user_dir": str(bb.user_dir) if (bb and bb.user_dir) else "",
+                            "brawl_iso": str(bb.brawl_iso) if (bb and bb.brawl_iso) else "",
+                            "sd_raw": str(bb.sd_raw) if (bb and bb.sd_raw) else "",
                         },
                         "emissary_recomp": {
                             "detected": em is not None,
@@ -711,10 +759,13 @@ def _make_handler(state: GuiAppState, port: int) -> type[BaseHTTPRequestHandler]
                             )
                             if crt_ms <= 0.0:
                                 crt_ms = PPLUS_CRT_REFERENCE_ESTIMATE_MS
+                            saved_audit = AuditReport.from_dict(raw.get("audit"))
+                            saved_target = str(raw.get("target_emulator") or "Project+ Dolphin")
                             rep = build_report_from_capture(
                                 cap,
-                                None,
-                                target_emulator=str(raw.get("target_emulator") or "Project+ Dolphin"),
+                                saved_audit,
+                                target_emulator=saved_target,
+                                install_kind=(saved_audit.install_kind if saved_audit else None),
                                 crt_reference_ms=crt_ms,
                                 crt_reference_label=str(raw.get("crt_reference_label") or ""),
                                 include_online_projections=bool(raw.get("online_projections")),
@@ -769,7 +820,7 @@ def _make_handler(state: GuiAppState, port: int) -> type[BaseHTTPRequestHandler]
                 if body is None:
                     return
                 kind = str(body.get("kind") or "brawl_online")
-                if kind not in ("brawl_online", "emissary_recomp", "project_plus"):
+                if kind not in ("brawl_online", "brawlback", "emissary_recomp", "project_plus"):
                     kind = "brawl_online"
                 try:
                     explicit_user = _clean_optional_path(body.get("user_dir"), "user_dir")
@@ -797,9 +848,11 @@ def _make_handler(state: GuiAppState, port: int) -> type[BaseHTTPRequestHandler]
                     )
                 else:
                     if kind == "brawl_online":
-                        user_dir, bo_version, settings_path = _resolve_brawl_online_metadata(explicit_user)
+                        user_dir, ver, settings_path = _resolve_brawl_online_metadata(explicit_user)
+                    elif kind == "brawlback":
+                        user_dir, ver, settings_path = resolve_brawlback_metadata(explicit_user)
                     else:
-                        user_dir, bo_version, settings_path = explicit_user, "", None
+                        user_dir, ver, settings_path = explicit_user, "", None
                     if user_dir is None or not user_dir.is_dir():
                         self._send_json(
                             {"error": "Dolphin User directory not found. Enter a valid User folder path."},
@@ -809,7 +862,7 @@ def _make_handler(state: GuiAppState, port: int) -> type[BaseHTTPRequestHandler]
                     rep = audit_dolphin_setup(
                         user_dir,
                         install_kind=kind,
-                        dolphin_version=bo_version,
+                        dolphin_version=ver,
                         launcher_settings_path=settings_path,
                     )
                 self._send_json(rep.to_dict())

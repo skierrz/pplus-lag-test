@@ -27,6 +27,7 @@ from .analysis import (
     FullLagReport,
     analyze_run,
     build_brawl_online_projections,
+    build_brawlback_projections,
     compute_breakdown,
     compute_diagnostics,
     convert_waveforms_to_nits,
@@ -35,15 +36,24 @@ from .analysis import (
 from .config_audit import (
     AuditReport,
     DolphinInstall,
+    _find_brawlback_exe,
+    _find_brawlback_launcher,
+    _ini_get,
     _strip_toml_comment,
     audit_dolphin_setup,
     audit_emissary_setup,
     detect_brawl_online_install,
+    detect_brawlback_install,
     detect_emissary_recomp_install,
+    normalize_brawlback_backend,
+    parse_ini,
+    read_brawlback_client_settings,
+    resolve_brawlback_metadata,
     resolve_emissary_metadata,
 )
 from .payload import (
     DEFAULT_STAGE_PRESET,
+    dolphin_dol_game_id,
     parse_gecko_codelist_limit,
     patch_gct_bytes,
     resolve_stage_preset,
@@ -182,6 +192,53 @@ def _hardlink_or_link(src: Path, dst: Path, *, allow_copy_max_bytes: int = 0) ->
             ) from sym_err
 
 
+# Explicit allowlist of per-game [Core] execution keys safe to preserve from
+# source User/GameSettings/*.ini into the isolated runtime. Excludes all SD
+# write, SI/adapter, graphics, speed, and third-party patch overrides so
+# Dolphin's LocalGame INI layer can never defeat our isolation or safety guards.
+_SAFE_GAMESETTINGS_CORE_KEYS = (
+    "GPUDeterminismMode",
+    "MMU",
+    "CPUThread",
+    "SyncOnSkipIdle",
+    "FPRF",
+    "AccurateNaNs",
+    "FastDiscSpeed",
+)
+
+
+def _carry_safe_gamesettings(
+    source_user_dir: Path | None,
+    target_user_dir: Path,
+    launcher_dol: Path,
+) -> None:
+    """Copy only allowlisted safe ``[Core]`` execution keys from matching GameSettings INIs."""
+    if source_user_dir is None:
+        return
+    src_gs = source_user_dir / "GameSettings"
+    if not src_gs.is_dir():
+        return
+    dst_gs = target_user_dir / "GameSettings"
+    dst_gs.mkdir(parents=True, exist_ok=True)
+    names = ["RSBE01.ini", "00000000.ini"]
+    dol_ini = f"{dolphin_dol_game_id(launcher_dol)}.ini"
+    if dol_ini not in names:
+        names.append(dol_ini)
+    for fname in names:
+        src_path = src_gs / fname
+        if not src_path.is_file():
+            continue
+        parsed = parse_ini(src_path)
+        core_sec = parsed.get("Core", {})
+        safe_core = {
+            k: core_sec[k]
+            for k in _SAFE_GAMESETTINGS_CORE_KEYS
+            if k in core_sec and core_sec[k].strip()
+        }
+        if safe_core:
+            _update_ini_file(dst_gs / fname, {"Core": safe_core})
+
+
 def prepare_isolated_user_dir(
     source_user_dir: Path | None,
     target_user_dir: Path,
@@ -193,13 +250,21 @@ def prepare_isolated_user_dir(
     use_real_adapter: bool = True,
     auto_boot: bool = True,
     suppress_pause: bool = True,
+    gfx_backend: str | None = None,
+    fullscreen: bool | None = None,
+    internal_resolution: int | None = None,
+    aspect_ratio: int | None = None,
 ) -> Path:
     """Populate a temporary Dolphin User directory for a clean lag-test run.
 
     Copies user Config/Shaders/Cache/Wii (excluding ``sd.raw`` to avoid copying
-    2 GB), points ``WiiSDCardPath`` read-only at ``sd_raw``, configures GC
-    adapter ports + rumble when ``use_real_adapter=True`` (or virtual pad when
-    False), and installs the lag-test ``[OnFrame]`` GameSettings INI files.
+    2 GB), preserves only allowlisted safe ``[Core]`` GameSettings keys (such as
+    Brawlback's ``GPUDeterminismMode`` and ``MMU`` without allowing LocalGame
+    overrides of SD writes, adapters, or third-party patches), points
+    ``WiiSDCardPath`` read-only at ``sd_raw``, optionally mirrors client launch
+    overrides (e.g. Brawlback graphics settings), configures GC adapter ports +
+    rumble when ``use_real_adapter=True`` (or virtual pad when False), and
+    installs the lag-test ``[OnFrame]`` GameSettings INI files.
     """
     target_user_dir.mkdir(parents=True, exist_ok=True)
     if source_user_dir is not None and source_user_dir.is_dir():
@@ -231,6 +296,10 @@ def prepare_isolated_user_dir(
             "EmulationSpeed": "1.0",
         },
     }
+    if gfx_backend:
+        dolphin_updates["Core"]["GFXBackend"] = gfx_backend
+    if fullscreen is not None:
+        dolphin_updates["Display"] = {"Fullscreen": "True" if fullscreen else "False"}
     if use_real_adapter:
         dolphin_updates["Core"].update(
             {
@@ -256,6 +325,24 @@ def prepare_isolated_user_dir(
         dolphin_updates["SDL_Hints"] = {"SDL_JOYSTICK_HIDAPI_GAMECUBE": "0"}
 
     _update_ini_file(target_user_dir / "Config" / "Dolphin.ini", dolphin_updates)
+
+    gfx_settings_updates: dict[str, str] = {}
+    if (
+        isinstance(internal_resolution, int)
+        and not isinstance(internal_resolution, bool)
+        and 1 <= internal_resolution <= 12
+    ):
+        gfx_settings_updates["InternalResolution"] = str(internal_resolution)
+    if (
+        isinstance(aspect_ratio, int)
+        and not isinstance(aspect_ratio, bool)
+        and 0 <= aspect_ratio <= 5
+    ):
+        gfx_settings_updates["AspectRatio"] = str(aspect_ratio)
+    if gfx_settings_updates:
+        _update_ini_file(target_user_dir / "Config" / "GFX.ini", {"Settings": gfx_settings_updates})
+
+    _carry_safe_gamesettings(source_user_dir, target_user_dir, launcher_dol)
     write_rsbe01_ini(
         target_user_dir,
         launcher_path=launcher_dol,
@@ -423,7 +510,7 @@ class RunOptions:
     sd_raw: Path | None = None
     emissary_game_dir: Path | None = None
     online_user_dir: Path | None = None
-    install_kind: str = "brawl_online"  # "brawl_online", "emissary_recomp", or "project_plus"
+    install_kind: str = "brawl_online"  # "brawl_online", "brawlback", "emissary_recomp", or "project_plus"
     stage_preset: str = DEFAULT_STAGE_PRESET
     output_dir: Path = Path("lag-test-results")
     crt_reference_ms: float = PPLUS_CRT_REFERENCE_ESTIMATE_MS
@@ -438,7 +525,7 @@ class RunOptions:
 
 
 def resolve_install(opts: RunOptions) -> DolphinInstall:
-    """Merge explicit CLI/GUI overrides with auto-detected Brawl Online or EmissaryRecomp install."""
+    """Merge explicit CLI/GUI overrides with auto-detected Brawl Online, Brawlback, or EmissaryRecomp install."""
     if opts.install_kind == "brawl_online":
         detected = detect_brawl_online_install()
         use_meta = (
@@ -462,6 +549,62 @@ def resolve_install(opts: RunOptions) -> DolphinInstall:
             brawl_iso=opts.brawl_iso or (detected.brawl_iso if detected else None),
             sd_raw=opts.sd_raw or (detected.sd_raw if detected else None),
             version=detected.version if use_meta else "",
+            launcher_settings_path=settings_path,
+        )
+    if opts.install_kind == "brawlback":
+        detected = detect_brawlback_install()
+        user_dir, bb_ver, settings_path = resolve_brawlback_metadata(opts.user_dir)
+        same_as_detected = (
+            detected is not None
+            and (
+                opts.user_dir is None
+                or detected.user_dir is None
+                or opts.user_dir.resolve() == detected.user_dir.resolve()
+            )
+        )
+        dolphin_exe = opts.dolphin_exe or (detected.dolphin_exe if same_as_detected else None)
+        launcher_dol = opts.launcher_dol or (detected.launcher_dol if same_as_detected else None)
+        if not same_as_detected and user_dir is not None:
+            dolphin_dir = user_dir.resolve().parent
+            if dolphin_exe is None:
+                dolphin_exe = _find_brawlback_exe(dolphin_dir)
+            if launcher_dol is None:
+                launcher_dol = _find_brawlback_launcher(dolphin_dir, user_dir)
+        bb_settings = read_brawlback_client_settings(settings_path)
+        iso_path = opts.brawl_iso
+        if iso_path is None:
+            raw_iso = bb_settings.get("brawlIsoPath", "")
+            if isinstance(raw_iso, str) and raw_iso and Path(raw_iso).is_file():
+                iso_path = Path(raw_iso)
+            elif same_as_detected and detected is not None:
+                iso_path = detected.brawl_iso
+        sd_raw = opts.sd_raw
+        if sd_raw is None:
+            raw_sd = bb_settings.get("projectPlusSdPath", "")
+            if isinstance(raw_sd, str) and raw_sd and Path(raw_sd).is_file():
+                sd_raw = Path(raw_sd)
+            elif same_as_detected and detected is not None:
+                sd_raw = detected.sd_raw
+        if user_dir is not None and (iso_path is None or sd_raw is None):
+            d_ini = parse_ini(user_dir / "Config" / "Dolphin.ini")
+            if sd_raw is None:
+                sd_str = _ini_get(d_ini, "General", "WiiSDCardPath").strip()
+                if sd_str and Path(sd_str).is_file():
+                    sd_raw = Path(sd_str)
+                elif (user_dir / "Wii" / "sd.raw").is_file():
+                    sd_raw = user_dir / "Wii" / "sd.raw"
+            if iso_path is None:
+                def_iso = _ini_get(d_ini, "Core", "DefaultISO").strip()
+                if def_iso and Path(def_iso).is_file():
+                    iso_path = Path(def_iso)
+        return DolphinInstall(
+            kind="brawlback",
+            dolphin_exe=dolphin_exe,
+            launcher_dol=launcher_dol,
+            user_dir=user_dir,
+            brawl_iso=iso_path,
+            sd_raw=sd_raw,
+            version=bb_ver,
             launcher_settings_path=settings_path,
         )
     if opts.install_kind == "emissary_recomp":
@@ -516,6 +659,7 @@ def build_report_from_capture(
     audit: AuditReport | None,
     *,
     target_emulator: str,
+    install_kind: str | None = None,
     crt_reference_ms: float = PPLUS_CRT_REFERENCE_ESTIMATE_MS,
     crt_reference_label: str = "Est. P+ Wii + CRT (58.2 + 1f)",
     include_online_projections: bool = True,
@@ -532,18 +676,35 @@ def build_report_from_capture(
 
     refresh_hz = audit.primary_refresh_hz if audit is not None else 60
     breakdown = compute_breakdown(primary, refresh_hz=refresh_hz) if primary is not None else None
-    projections = (
-        build_brawl_online_projections(
-            primary.average80_ms,
-            configured_input_delay=audit.online_input_delay if audit else 0,
-            rollback_present_pacing=audit.rollback_present_pacing if audit else True,
-            crt_reference_ms=crt_reference_ms,
-            target_emulator=target_emulator,
-            stage_label=stage_label,
-        )
-        if (primary is not None and include_online_projections)
-        else []
-    )
+    if install_kind is not None:
+        is_brawlback_target = install_kind == "brawlback"
+    elif audit is not None:
+        is_brawlback_target = audit.install_kind == "brawlback"
+    else:
+        is_brawlback_target = "brawlback" in (target_emulator or "").lower()
+    if primary is not None and include_online_projections:
+        if is_brawlback_target:
+            projections = build_brawlback_projections(
+                primary.average80_ms,
+                latency_mode=(audit.brawlback_latency_mode if audit else "") or "safe",
+                override_enabled=audit.brawlback_override_enabled if audit else False,
+                override_delay=audit.brawlback_override_delay if audit else 1,
+                override_rollback=audit.brawlback_override_rollback if audit else 5,
+                crt_reference_ms=crt_reference_ms,
+                target_emulator=target_emulator,
+                stage_label=stage_label,
+            )
+        else:
+            projections = build_brawl_online_projections(
+                primary.average80_ms,
+                configured_input_delay=audit.online_input_delay if audit else 0,
+                rollback_present_pacing=audit.rollback_present_pacing if audit else True,
+                crt_reference_ms=crt_reference_ms,
+                target_emulator=target_emulator,
+                stage_label=stage_label,
+            )
+    else:
+        projections = []
     waveforms_nits = (
         convert_waveforms_to_nits(
             capture.waveforms,
@@ -636,9 +797,14 @@ def run_lag_test(
                 if val is None or not val.is_file()
             ]
             if missing:
+                install_hint = (
+                    "install Brawlback Client"
+                    if install.kind == "brawlback"
+                    else "install Brawl Online"
+                )
                 raise FileNotFoundError(
                     f"Cannot launch Dolphin - missing required paths: {', '.join(missing)}. "
-                    "Pass them explicitly via CLI flags or install Brawl Online."
+                    f"Pass them explicitly via CLI flags or {install_hint}."
                 )
 
     audit: AuditReport | None = None
@@ -697,6 +863,27 @@ def run_lag_test(
                 launch_env.update(env_overrides)
             else:
                 assert install.dolphin_exe and install.launcher_dol and install.brawl_iso and install.sd_raw
+                bb_gfx: str | None = None
+                bb_fs: bool | None = None
+                bb_ir: int | None = None
+                bb_ar: int | None = None
+                if install.kind == "brawlback":
+                    bb_settings = read_brawlback_client_settings(install.launcher_settings_path)
+                    norm_vb = normalize_brawlback_backend(bb_settings.get("videoBackend"))
+                    if norm_vb is not None:
+                        bb_gfx = norm_vb
+                    elif install.user_dir is None or not _ini_get(
+                        parse_ini(install.user_dir / "Config" / "Dolphin.ini"),
+                        "Core",
+                        "GFXBackend",
+                    ).strip():
+                        bb_gfx = "Vulkan"
+                    if "startFullscreen" in bb_settings:
+                        bb_fs = bool(bb_settings["startFullscreen"])
+                    if "internalResolution" in bb_settings:
+                        bb_ir = int(bb_settings["internalResolution"])
+                    if "aspectRatio" in bb_settings:
+                        bb_ar = int(bb_settings["aspectRatio"])
                 log(
                     f"Step 1/4: Preparing isolated Dolphin User directory "
                     f"(stage: {preset.label}, read-only sd.raw)..."
@@ -712,6 +899,10 @@ def run_lag_test(
                     use_real_adapter=True,
                     auto_boot=opts.auto_boot,
                     suppress_pause=opts.suppress_pause,
+                    gfx_backend=bb_gfx,
+                    fullscreen=bb_fs,
+                    internal_resolution=bb_ir,
+                    aspect_ratio=bb_ar,
                 )
                 launch_cmd = [
                     str(install.dolphin_exe),
@@ -754,7 +945,12 @@ def run_lag_test(
             adapter.close()
 
         if will_launch and launch_cmd is not None:
-            emu_name = "Project+ EmissaryRecomp" if is_emissary else "Project+ Dolphin"
+            if is_emissary:
+                emu_name = "Project+ EmissaryRecomp"
+            elif install.kind == "brawlback":
+                emu_name = "Brawlback Dolphin"
+            else:
+                emu_name = "Project+ Dolphin"
             boot_hint = "~8s" if is_emissary else "~5s"
             log(
                 f"Step 3/4: Launching {emu_name}.\n"
@@ -809,6 +1005,8 @@ def run_lag_test(
     assert capture is not None
     if install.kind == "brawl_online":
         target_label = f"Brawl Online Dolphin {install.version}".strip()
+    elif install.kind == "brawlback":
+        target_label = f"Brawlback Dolphin {install.version}".strip()
     elif install.kind == "emissary_recomp":
         target_label = f"EmissaryRecomp {install.version}".strip()
     else:
@@ -823,9 +1021,10 @@ def run_lag_test(
         capture,
         audit,
         target_emulator=target_label,
+        install_kind=install.kind,
         crt_reference_ms=opts.crt_reference_ms,
         crt_reference_label=opts.crt_reference_label,
-        include_online_projections=(install.kind in ("brawl_online", "emissary_recomp")),
+        include_online_projections=(install.kind in ("brawl_online", "brawlback", "emissary_recomp")),
         stage_label=preset.label,
         extra_notes=extra_notes,
     )
