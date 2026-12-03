@@ -427,6 +427,10 @@ def parse_presentmon_csv(
     for raw_row in reader:
         row = {k.strip().lower(): (v or "") for k, v in raw_row.items() if k is not None}
         ts = _parse_float_cell(row, "timeinseconds", "cpu_start_time", "cpustarttime")
+        if ts is None:
+            ts_ms = _parse_float_cell(row, "timeinms", "cpustarttimeinms")
+            if ts_ms is not None:
+                ts = ts_ms / 1000.0
         if ts is not None:
             if t_first is None:
                 t_first = ts
@@ -442,8 +446,16 @@ def parse_presentmon_csv(
         if drop_raw in ("1", "true", "yes"):
             dropped += 1
 
-        # GPU render duration only (do NOT conflate PresentMon v2 GPULatency, which is CPU->GPU queue)
-        gpu = _parse_float_cell(row, "msuntilrendercomplete", "gputime", "gpubusy", "msgpubusy", "gpuduration")
+        # GPU render duration only (do NOT conflate PresentMon v2 MsGPULatency/GPULatency, which is CPU->GPU queue)
+        gpu = _parse_float_cell(
+            row,
+            "msuntilrendercomplete",
+            "msgputime",
+            "msgpubusy",
+            "gputime",
+            "gpubusy",
+            "gpuduration",
+        )
         if gpu is not None and gpu >= 0.0:
             gpu_render.append(gpu)
 
@@ -598,12 +610,13 @@ class PresentMonRecorder:
     def stop_and_parse(self) -> PresentTelemetrySummary | None:
         try:
             if self._proc is not None:
-                # 1. Give --terminate_on_proc_exit up to 4s to flush CSV and close ETW session cleanly
+                # 1. Give --terminate_on_proc_exit a brief window to exit automatically (elevated runs)
                 if self._proc.poll() is None:
                     try:
-                        self._proc.wait(timeout=4.0)
+                        self._proc.wait(timeout=1.5)
                     except subprocess.TimeoutExpired:
-                        # 2. Request graceful teardown of our private session only
+                        # 2. Request graceful teardown of our private session only (needed when non-elevated
+                        #    via Performance Log Users, where --terminate_on_proc_exit does not trigger)
                         if self.exe is not None and self._session_name:
                             try:
                                 subprocess.run(
@@ -622,7 +635,7 @@ class PresentMonRecorder:
                             except (OSError, subprocess.TimeoutExpired):
                                 pass
                         try:
-                            self._proc.wait(timeout=2.5)
+                            self._proc.wait(timeout=4.0)
                         except subprocess.TimeoutExpired:
                             # 3. Last resort fallback if PresentMon hung
                             self._proc.terminate()

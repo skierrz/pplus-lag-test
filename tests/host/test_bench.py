@@ -139,6 +139,29 @@ class BenchUnitTests(unittest.TestCase):
             self.assertEqual(rehydrated.display_latency_label, "DisplayLatency")
             self.assertEqual(rehydrated.primary_present_mode, "Hardware: Independent Flip")
 
+            # PresentMon 2.6.0 exact CSV headers (TimeInMs in milliseconds + MsGPUTime + MsUntilDisplayed)
+            csv_26 = Path(td) / "pm_260.csv"
+            rows26 = [
+                "Application,ProcessID,SwapChainAddress,PresentRuntime,SyncInterval,PresentFlags,AllowsTearing,PresentMode,TimeInMs,MsBetweenPresents,MsInPresentAPI,MsUntilDisplayed,CPUStartTimeInMs,MsGPULatency,MsGPUTime,MsGPUBusy",
+                # Initial 1500 ms warm-up with 90 ms load hitch -> must be skipped by skip_initial_seconds=2.0
+                "WiiCompiled.exe,100,0x1,DXGI,0,512,1,Hardware: Independent Flip,1000.0,90.0,1.0,25.0,999.0,5.0,2.0,2.0",
+                "WiiCompiled.exe,100,0x1,DXGI,0,512,1,Hardware: Independent Flip,2500.0,85.0,1.0,25.0,2499.0,5.0,2.0,2.0",
+            ]
+            t_ms = 3500.0
+            for _ in range(62):
+                rows26.append(
+                    f"WiiCompiled.exe,100,0x1,DXGI,0,512,1,Hardware: Independent Flip,{t_ms:.2f},16.68,0.22,4.10,{t_ms - 0.5:.2f},4.0,1.15,1.10"
+                )
+                t_ms += 16.68
+            csv_26.write_text("\n".join(rows26) + "\n", encoding="utf-8")
+            s26 = parse_presentmon_csv(csv_26, skip_initial_seconds=2.0)
+            self.assertIsNotNone(s26)
+            assert s26 is not None
+            self.assertEqual(s26.frames_captured, 62)
+            self.assertEqual(s26.stutters_over_25ms, 0)
+            self.assertAlmostEqual(s26.gpu_render_avg_ms or 0.0, 1.15, places=2)
+            self.assertAlmostEqual(s26.display_latency_avg_ms or 0.0, 4.10, places=2)
+
     def test_analyze_software_samples_and_full_report_present_telemetry_html(self):
         samples = [20.0, 21.0, 22.0, 23.0, 24.0, 120.0]  # 120 ms outlier must be excluded
         stats = analyze_software_samples(samples)
