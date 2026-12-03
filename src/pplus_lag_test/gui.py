@@ -63,7 +63,9 @@ from .payload import (
     resolve_stage_preset,
 )
 from .runner import (
+    VALID_ROLLBACK_MODES,
     RunOptions,
+    SettingOverrides,
     build_report_from_capture,
     run_lag_test,
     unique_output_stem,
@@ -113,6 +115,44 @@ def _clean_optional_path(raw: Any, field_name: str) -> Path | None:
     if "\x00" in s:
         raise ValueError(f"Invalid {field_name}: path contains NUL byte.")
     return Path(s)
+
+
+def _sanitize_overrides_summary(raw: Any) -> dict[str, Any]:
+    """Keep only small, finite JSON scalars from a saved overrides_applied mapping."""
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, Any] = {}
+    for k, v in raw.items():
+        if len(out) >= 20:
+            break
+        ks = str(k)[:48]
+        if isinstance(v, bool):
+            out[ks] = v
+        elif isinstance(v, int):
+            out[ks] = v
+        elif isinstance(v, float):
+            if math.isfinite(v):
+                out[ks] = v
+        elif isinstance(v, str):
+            out[ks] = v[:64]
+    return out
+
+
+def _parse_strict_int(raw: Any, field_name: str, lo: int, hi: int) -> int:
+    if isinstance(raw, bool) or isinstance(raw, float):
+        raise ValueError(f"{field_name} must be an integer between {lo} and {hi}.")
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not re.fullmatch(r"[+-]?\d+", s):
+            raise ValueError(f"{field_name} must be an integer between {lo} and {hi}.")
+        val = int(s)
+    elif isinstance(raw, int):
+        val = raw
+    else:
+        raise ValueError(f"{field_name} must be an integer between {lo} and {hi}.")
+    if not (lo <= val <= hi):
+        raise ValueError(f"{field_name} must be between {lo} and {hi}.")
+    return val
 
 
 def _safe_int(value: Any, default: int = 0) -> int:
@@ -288,8 +328,11 @@ class GuiAppState:
             if p.name.startswith("pplus-bench-"):
                 continue
             try:
-                raw = json.loads(p.read_text(encoding="utf-8", errors="replace"))
-            except (OSError, json.JSONDecodeError):
+                raw = json.loads(
+                    p.read_text(encoding="utf-8", errors="replace"),
+                    parse_constant=_reject_non_finite_json,
+                )
+            except (OSError, ValueError, json.JSONDecodeError):
                 continue
             if not isinstance(raw, dict):
                 continue
@@ -304,6 +347,9 @@ class GuiAppState:
                 primary = None
             raw_notes = raw.get("notes")
             notes = raw_notes if isinstance(raw_notes, list) else []
+            sg = raw.get("setup_grade") if isinstance(raw.get("setup_grade"), dict) else {}
+            ov = _sanitize_overrides_summary(raw.get("overrides_applied"))
+            rb = raw.get("rollback_session") if isinstance(raw.get("rollback_session"), dict) else {}
             items.append(
                 {
                     "filename": p.name,
@@ -322,6 +368,18 @@ class GuiAppState:
                     "polling_rate_hz": _safe_float(primary.get("polling_rate_hz"), 0.0)
                     if primary
                     else 0.0,
+                    "grade": str(sg.get("grade") or "")[:6],
+                    "grade_color": (
+                        str(sg.get("color"))
+                        if isinstance(sg.get("color"), str)
+                        and re.fullmatch(r"#[0-9A-Fa-f]{6}", sg.get("color", ""))
+                        else ""
+                    ),
+                    "overrides_applied": ov,
+                    "rollback_mode": str(rb.get("mode") or "offline"),
+                    "rollback_delay_frames": _safe_int(rb.get("delay_frames"), 0)
+                    if rb.get("mode") == "active_rollback"
+                    else 0,
                     "is_mock": any("Mock adapter" in str(n) for n in notes),
                 }
             )
@@ -532,6 +590,50 @@ class GuiAppState:
             crt_ms = PPLUS_CRT_REFERENCE_ESTIMATE_MS
             crt_label = "Est. P+ Wii + CRT (58.2 + 1f)"
 
+        rollback_mode = str(payload.get("rollback_mode") or "offline").strip().lower()
+        if rollback_mode not in VALID_ROLLBACK_MODES:
+            return (
+                HTTPStatus.BAD_REQUEST,
+                f"Invalid rollback_mode {rollback_mode!r}; expected offline or active_rollback.",
+            )
+        if rollback_mode == "active_rollback" and kind not in ("brawl_online", "brawlback"):
+            if kind == "emissary_recomp":
+                return (
+                    HTTPStatus.BAD_REQUEST,
+                    "Active Rollback peer-delay mode is supported on Brawl Online Dolphin and Brawlback Dolphin. "
+                    "Use Offline Baseline (0f) with Per-Run Overrides on EmissaryRecomp.",
+                )
+            return (
+                HTTPStatus.BAD_REQUEST,
+                "Active Rollback mode requires Brawl Online Dolphin or Brawlback Dolphin.",
+            )
+        auto_boot_flag = bool(payload.get("auto_boot", True))
+        if rollback_mode == "active_rollback" and kind == "brawl_online" and not auto_boot_flag:
+            return (
+                HTTPStatus.BAD_REQUEST,
+                "Brawl Online Active Rollback requires auto-boot enabled so the headless localhost P2 peer "
+                "enters the same match automatically.",
+            )
+        try:
+            rb_delay = _parse_strict_int(
+                payload.get("rollback_delay_frames", 2), "rollback_delay_frames", 0, 10
+            )
+            rb_window = _parse_strict_int(
+                payload.get("rollback_window", 5), "rollback_window", 1, 10
+            )
+        except ValueError as exc:
+            return HTTPStatus.BAD_REQUEST, str(exc)
+
+        raw_overrides = payload.get("overrides")
+        try:
+            overrides = (
+                SettingOverrides.from_dict(raw_overrides, install_kind=kind)
+                if raw_overrides is not None
+                else None
+            )
+        except ValueError as exc:
+            return HTTPStatus.BAD_REQUEST, str(exc)
+
         opts = RunOptions(
             dolphin_exe=dolphin_exe,
             launcher_dol=launcher_dol,
@@ -551,6 +653,11 @@ class GuiAppState:
             suppress_pause=bool(payload.get("suppress_pause", True)),
             mock_adapter=is_mock,
             skip_dolphin_launch=is_mock,
+            overrides=overrides,
+            rollback_mode=rollback_mode,
+            rollback_delay_frames=rb_delay,
+            rollback_window=rb_window,
+            rollback_stress=bool(payload.get("rollback_stress", False)),
         )
 
         # Acquire _usb_lock -> self.lock in the same order as check_adapter_status()
@@ -674,6 +781,8 @@ class GuiAppState:
         stamp = time.strftime("%Y-%m-%d-%H-%M-%S")
 
         saved_pt = PresentTelemetrySummary.from_dict(raw_saved.get("present_telemetry")) if raw_saved else None
+        saved_ov = raw_saved.get("overrides_applied") if isinstance(raw_saved.get("overrides_applied"), dict) else None
+        saved_rb = raw_saved.get("rollback_session") if isinstance(raw_saved.get("rollback_session"), dict) else None
         report = build_report_from_capture(
             capture,
             saved_audit,
@@ -683,6 +792,8 @@ class GuiAppState:
             crt_reference_label=crt_reference_label,
             include_online_projections=include_proj,
             present_telemetry=saved_pt,
+            overrides_applied=saved_ov,
+            rollback_session=saved_rb,
             extra_notes=[f"Imported from {Path(source_name).name}."],
         )
         self.output_dir.mkdir(parents=True, exist_ok=True)
@@ -1007,7 +1118,10 @@ def _make_handler(state: GuiAppState, port: int) -> type[BaseHTTPRequestHandler]
                     else:
                         try:
                             cap, _ = load_capture_json(run_path)
-                            raw = json.loads(run_path.read_text(encoding="utf-8", errors="replace"))
+                            raw = json.loads(
+                                run_path.read_text(encoding="utf-8", errors="replace"),
+                                parse_constant=_reject_non_finite_json,
+                            )
                             if not isinstance(raw, dict):
                                 raise ValueError("Run JSON must be an object")
                             crt_ms = _safe_float(
@@ -1017,16 +1131,35 @@ def _make_handler(state: GuiAppState, port: int) -> type[BaseHTTPRequestHandler]
                                 crt_ms = PPLUS_CRT_REFERENCE_ESTIMATE_MS
                             saved_audit = AuditReport.from_dict(raw.get("audit"))
                             saved_pt = PresentTelemetrySummary.from_dict(raw.get("present_telemetry"))
+                            saved_ov = _sanitize_overrides_summary(raw.get("overrides_applied"))
+                            saved_rb = raw.get("rollback_session") if isinstance(raw.get("rollback_session"), dict) else None
                             saved_target = str(raw.get("target_emulator") or "Project+ Dolphin")
+                            if saved_audit is not None and saved_audit.install_kind in (
+                                "brawl_online",
+                                "brawlback",
+                                "emissary_recomp",
+                                "project_plus",
+                            ):
+                                eff_kind_html: str | None = saved_audit.install_kind
+                            elif "brawlback" in saved_target.lower():
+                                eff_kind_html = "brawlback"
+                            elif "emissary" in saved_target.lower():
+                                eff_kind_html = "emissary_recomp"
+                            elif "brawl online" in saved_target.lower():
+                                eff_kind_html = "brawl_online"
+                            else:
+                                eff_kind_html = "project_plus"
                             rep = build_report_from_capture(
                                 cap,
                                 saved_audit,
                                 target_emulator=saved_target,
-                                install_kind=(saved_audit.install_kind if saved_audit else None),
+                                install_kind=eff_kind_html,
                                 crt_reference_ms=crt_ms,
                                 crt_reference_label=str(raw.get("crt_reference_label") or ""),
                                 include_online_projections=bool(raw.get("online_projections")),
                                 present_telemetry=saved_pt,
+                                overrides_applied=saved_ov,
+                                rollback_session=saved_rb,
                             )
                             html_bytes = render_html_report(rep).encode("utf-8")
                         except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:

@@ -298,7 +298,74 @@
       margin-bottom: 3px;
     }
     .flow-step.active .flow-step-num { color: var(--accent); }
-    .flow-step.done .flow-step-num { color: var(--good); }
+    .flow-step.done .flow-step-num { color: var(--ok); }
+    .override-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(150px, 1fr));
+      gap: 10px 12px;
+      margin-top: 10px;
+    }
+    @media (max-width: 900px) {
+      .override-grid { grid-template-columns: repeat(2, 1fr); }
+    }
+    .rb-box {
+      background: rgba(34, 211, 238, 0.06);
+      border: 1px solid rgba(34, 211, 238, 0.28);
+      border-radius: 8px;
+      padding: 10px 13px;
+      margin-bottom: 12px;
+    }
+    .grade-card {
+      display: flex;
+      gap: 18px;
+      align-items: flex-start;
+      background: var(--panel);
+      border: 1px solid var(--border-hi);
+      border-radius: 10px;
+      padding: 15px 18px;
+      margin-bottom: 14px;
+    }
+    .grade-box {
+      min-width: 84px;
+      text-align: center;
+      padding: 10px 12px;
+      border-radius: 9px;
+      background: var(--bg);
+      border: 2px solid var(--accent);
+      flex: none;
+    }
+    .grade-box-lbl {
+      font-size: 10.5px;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+      font-weight: 700;
+    }
+    .grade-box-val {
+      font-family: var(--mono);
+      font-size: 30px;
+      font-weight: 800;
+      line-height: 1.1;
+      margin-top: 2px;
+    }
+    .grade-pill {
+      display: inline-block;
+      padding: 1px 5px;
+      border-radius: 4px;
+      font-family: var(--mono);
+      font-size: 10.5px;
+      font-weight: 800;
+      margin-right: 5px;
+      border: 1px solid currentColor;
+      background: rgba(255, 255, 255, 0.04);
+      vertical-align: middle;
+    }
+    .meta-pills {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+      margin-bottom: 12px;
+    }
     .flow-step-title {
       font-size: 13px;
       font-weight: 700;
@@ -341,6 +408,10 @@
     .seg button.active {
       background: var(--panel-2);
       color: var(--accent);
+    }
+    .seg button:disabled {
+      opacity: 0.42;
+      cursor: not-allowed;
     }
     .field {
       display: flex;
@@ -640,14 +711,65 @@
           </div>
         </div>
 
-        <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:14px;">
+        <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:10px;">
           <div id="bo-auto-note" style="font-size:13px;color:var(--text);"></div>
           <div class="row" style="gap:8px;">
             <label for="sel-stage" style="font-size:12px;color:var(--muted);font-weight:600;">Stage:</label>
             <select id="sel-stage" onchange="onStageSelectChange()"></select>
           </div>
         </div>
-        <div id="stage-desc" style="font-size:11.8px;color:var(--muted);margin:-8px 0 14px;"></div>
+        <div id="stage-desc" style="font-size:11.8px;color:var(--muted);margin:-6px 0 12px;"></div>
+
+        <!-- Test Mode Selector (Offline 0f Baseline vs Real Active Rollback Hooks) -->
+        <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:10px;">
+          <div class="row" style="gap:10px;">
+            <span style="font-size:12px;color:var(--muted);font-weight:600;">Test Mode:</span>
+            <div class="seg">
+              <button id="seg-mode-offline" class="active" onclick="setRollbackMode('offline')">Offline Baseline (0f)</button>
+              <button id="seg-mode-rb" onclick="setRollbackMode('active_rollback')">Active Rollback Hooks</button>
+            </div>
+          </div>
+          <span id="rb-mode-hint" style="font-size:11.8px;color:var(--muted);">Measures pure 0f hardware/emulator floor + computes online delay projections.</span>
+        </div>
+
+        <div id="rb-options-box" class="rb-box" style="display:none">
+          <div class="row" style="gap:14px;align-items:center;flex-wrap:wrap;">
+            <div class="row" style="gap:6px;">
+              <label for="sel-rb-delay" style="font-size:12px;color:var(--text);font-weight:600;">Online Delay:</label>
+              <select id="sel-rb-delay">
+                <option value="0">0f (+0.0 ms)</option>
+                <option value="1">1f (+16.7 ms)</option>
+                <option value="2" selected>2f (+33.4 ms)</option>
+                <option value="3">3f (+50.0 ms)</option>
+                <option value="4">4f (+66.7 ms)</option>
+              </select>
+            </div>
+            <div id="rb-bo-extra" class="row" style="gap:6px;">
+              <label for="sel-rb-pacing" style="font-size:12px;color:var(--text);font-weight:600;">RollbackPresentPacing:</label>
+              <select id="sel-rb-pacing" onchange="syncRollbackPacing(this.value)">
+                <option value="">Use saved</option>
+                <option value="true">On (0 to +8 ms)</option>
+                <option value="false">Off (0 ms)</option>
+              </select>
+            </div>
+            <div id="rb-bb-extra" class="row" style="gap:12px;display:none;">
+              <div class="row" style="gap:6px;">
+                <label for="sel-rb-window" style="font-size:12px;color:var(--text);font-weight:600;">Rollback Window:</label>
+                <select id="sel-rb-window">
+                  <option value="3">3f</option>
+                  <option value="5" selected>5f (default)</option>
+                  <option value="7">7f</option>
+                  <option value="8">8f</option>
+                </select>
+              </div>
+              <label class="check-row" style="font-size:12px;">
+                <input id="chk-rb-stress" type="checkbox" />
+                <span>Stress rollbacks</span>
+              </label>
+            </div>
+          </div>
+          <div id="rb-tech-note" style="font-size:11.6px;color:var(--muted);margin-top:6px;"></div>
+        </div>
 
         <div class="row" style="gap:10px;margin-bottom:12px;">
           <button id="btn-run-hw" class="btn btn-primary btn-hero" onclick="startRun(false)">Start Project+ Lag Test</button>
@@ -657,6 +779,176 @@
         <div class="warn-banner" style="margin-bottom:0;">
           <strong>How to measure:</strong> Click <em>Start Project+ Lag Test</em> -> wait ~6s after the solid white screen appears for rumble init -> hold the photodiode hole flat against vertical center -> press the adapter button <strong>once</strong> to flash (~25s, look away if photosensitive) -> press <strong>again</strong> to stop -> close the emulator (<code>Alt+F4</code>).
         </div>
+
+        <!-- Per-Run Tuning Overrides Drawer (strictly isolated, never touches real saved config) -->
+        <details id="overrides-drawer" class="drawer">
+          <summary>
+            <span>Per-Run Tuning Overrides <span id="overrides-drawer-hint" style="font-weight:400;color:var(--dim);">(using your saved config - never modifies real files)</span></span>
+          </summary>
+          <div style="margin-top:8px;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+            <span style="font-size:12px;color:var(--muted);">Tweak settings for this test run only to A/B dial in CRT parity. Leave at <code>Use saved</code> to inherit your real config.</span>
+            <button type="button" class="btn btn-ghost" onclick="resetOverrides()">Reset All Overrides</button>
+          </div>
+          <div id="ov-dolphin" class="override-grid">
+            <div class="field" style="margin:0">
+              <label for="ov-gfx">Graphics Backend</label>
+              <select id="ov-gfx" style="width:100%" onchange="updateOverridesHint()">
+                <option value="">Use saved</option>
+                <option value="Vulkan">Vulkan</option>
+                <option value="D3D">D3D11</option>
+                <option value="D3D12">D3D12</option>
+                <option value="OGL">OpenGL</option>
+              </select>
+            </div>
+            <div class="field" style="margin:0">
+              <label for="ov-disp">Display Mode</label>
+              <select id="ov-disp" style="width:100%" onchange="updateOverridesHint()">
+                <option value="">Use saved</option>
+                <option value="exclusive">Exclusive Fullscreen</option>
+                <option value="borderless">Borderless Fullscreen</option>
+                <option value="windowed">Windowed</option>
+              </select>
+            </div>
+            <div class="field" style="margin:0">
+              <label for="ov-vsync">VSync</label>
+              <select id="ov-vsync" style="width:100%" onchange="updateOverridesHint()">
+                <option value="">Use saved</option>
+                <option value="false">Off (Lowest lag)</option>
+                <option value="true">On (Tighter spread / CRT match)</option>
+              </select>
+            </div>
+            <div class="field" style="margin:0">
+              <label for="ov-ir">Internal Resolution</label>
+              <select id="ov-ir" style="width:100%" onchange="updateOverridesHint()">
+                <option value="">Use saved</option>
+                <option value="1">1x Native (640x528)</option>
+                <option value="2">2x (720p)</option>
+                <option value="3">3x (1080p)</option>
+                <option value="4">4x (1440p)</option>
+                <option value="6">6x (4K)</option>
+              </select>
+            </div>
+            <div class="field" style="margin:0">
+              <label for="ov-audio">Audio Backend</label>
+              <select id="ov-audio" style="width:100%" onchange="updateOverridesHint()">
+                <option value="">Use saved</option>
+                <option value="WASAPI">WASAPI (Lowest audio lag)</option>
+                <option value="Cubeb">Cubeb</option>
+              </select>
+            </div>
+            <div class="field" style="margin:0">
+              <label for="ov-immxfb">Immediately Present XFB</label>
+              <select id="ov-immxfb" style="width:100%" onchange="updateOverridesHint()">
+                <option value="">Use saved</option>
+                <option value="true">On (Recommended)</option>
+                <option value="false">Off (+1f)</option>
+              </select>
+            </div>
+            <div class="field" style="margin:0">
+              <label for="ov-earlyxfb">Early XFB Output</label>
+              <select id="ov-earlyxfb" style="width:100%" onchange="updateOverridesHint()">
+                <option value="">Use saved</option>
+                <option value="true">On</option>
+                <option value="false">Off</option>
+              </select>
+            </div>
+            <div id="ov-bo-rush-wrap" class="field" style="margin:0">
+              <label for="ov-rush">Rush Frame Presentation</label>
+              <select id="ov-rush" style="width:100%" onchange="updateOverridesHint()">
+                <option value="">Use saved</option>
+                <option value="true">On</option>
+                <option value="false">Off</option>
+              </select>
+            </div>
+            <div id="ov-bo-smooth-wrap" class="field" style="margin:0">
+              <label for="ov-smooth">Smooth Early Presentation</label>
+              <select id="ov-smooth" style="width:100%" onchange="updateOverridesHint()">
+                <option value="">Use saved</option>
+                <option value="false">Off (Recommended)</option>
+                <option value="true">On (Holds frames)</option>
+              </select>
+            </div>
+            <div id="ov-bo-pacing-wrap" class="field" style="margin:0">
+              <label for="ov-pacing">Rollback Present Pacing</label>
+              <select id="ov-pacing" style="width:100%" onchange="syncRollbackPacing(this.value)">
+                <option value="">Use saved</option>
+                <option value="true">On (0 to +8 ms)</option>
+                <option value="false">Off (0 ms)</option>
+              </select>
+            </div>
+          </div>
+
+          <div id="ov-emissary" class="override-grid" style="display:none">
+            <div class="field" style="margin:0">
+              <label for="ov-em-gfx">Graphics API</label>
+              <select id="ov-em-gfx" style="width:100%" onchange="updateOverridesHint()">
+                <option value="">Use saved</option>
+                <option value="vulkan">Vulkan</option>
+                <option value="d3d12">Direct3D 12</option>
+                <option value="auto">Auto</option>
+              </select>
+            </div>
+            <div class="field" style="margin:0">
+              <label for="ov-em-disp">Display Mode</label>
+              <select id="ov-em-disp" style="width:100%" onchange="updateOverridesHint()">
+                <option value="">Use saved</option>
+                <option value="exclusive">Exclusive Fullscreen</option>
+                <option value="borderless">Borderless Fullscreen</option>
+                <option value="windowed">Windowed</option>
+              </select>
+            </div>
+            <div class="field" style="margin:0">
+              <label for="ov-em-vsync">V-Sync</label>
+              <select id="ov-em-vsync" style="width:100%" onchange="updateOverridesHint()">
+                <option value="">Use saved</option>
+                <option value="off">Off (false)</option>
+                <option value="auto">Auto</option>
+                <option value="mailbox">Mailbox</option>
+                <option value="on">On (true)</option>
+              </select>
+            </div>
+            <div class="field" style="margin:0">
+              <label for="ov-em-fps">Frame Interpolation FPS</label>
+              <select id="ov-em-fps" style="width:100%" onchange="updateOverridesHint()">
+                <option value="">Use saved</option>
+                <option value="0">Off (Native 60 FPS)</option>
+                <option value="120">120 FPS</option>
+                <option value="144">144 FPS</option>
+                <option value="180">180 FPS</option>
+                <option value="240">240 FPS</option>
+              </select>
+            </div>
+            <div class="field" style="margin:0">
+              <label for="ov-em-imode">Interpolation Mode</label>
+              <select id="ov-em-imode" style="width:100%" onchange="updateOverridesHint()">
+                <option value="">Use saved</option>
+                <option value="predict">Predict (Low lag)</option>
+                <option value="interpolate">Interpolate (+1f buffer)</option>
+              </select>
+            </div>
+            <div class="field" style="margin:0">
+              <label for="ov-em-res">Resolution Multiplier</label>
+              <select id="ov-em-res" style="width:100%" onchange="updateOverridesHint()">
+                <option value="">Use saved</option>
+                <option value="1">1.0x</option>
+                <option value="1.5">1.5x</option>
+                <option value="2">2.0x</option>
+                <option value="2.25">2.25x</option>
+                <option value="3">3.0x</option>
+              </select>
+            </div>
+            <div class="field" style="margin:0">
+              <label for="ov-em-msaa">MSAA</label>
+              <select id="ov-em-msaa" style="width:100%" onchange="updateOverridesHint()">
+                <option value="">Use saved</option>
+                <option value="1">1x (Off)</option>
+                <option value="2">2x MSAA</option>
+                <option value="4">4x MSAA</option>
+                <option value="8">8x MSAA</option>
+              </select>
+            </div>
+          </div>
+        </details>
 
         <details id="paths-drawer" class="drawer">
           <summary>
@@ -913,10 +1205,26 @@
       </div>
 
       <div id="res-body" style="display:none">
+        <!-- Active Rollback / Per-Run Overrides Badges -->
+        <div id="res-meta-pills" class="meta-pills" style="display:none"></div>
+
+        <!-- Setup Grade & CRT-Parity Tuning Card (X / SSS through F) -->
+        <div id="grade-hero" class="grade-card" style="display:none">
+          <div id="grade-box" class="grade-box">
+            <div class="grade-box-lbl">Grade</div>
+            <div id="grade-val" class="grade-box-val">--</div>
+          </div>
+          <div style="flex:1;">
+            <div id="grade-summary" style="font-size:15px;font-weight:700;color:#f8fafc;"></div>
+            <div id="grade-sub" style="font-size:12.5px;color:var(--muted);margin-top:3px;font-family:var(--mono);"></div>
+            <ul id="grade-tips" style="margin:8px 0 0;padding-left:18px;font-size:12.5px;color:#cbd5e1;line-height:1.5;"></ul>
+          </div>
+        </div>
+
         <!-- 4 Hero KPI Cards -->
         <div class="grid-4">
           <div class="kpi">
-            <div class="kpi-label">Offline P+ Avg (80%)</div>
+            <div class="kpi-label" id="kpi-avg80-label">Offline P+ Avg (80%)</div>
             <div class="kpi-val" id="kpi-avg80">--</div>
             <div class="kpi-sub" id="kpi-avg80-sub">--</div>
           </div>
@@ -1076,6 +1384,7 @@ const TRACE_COLORS = ["#22d3ee", "#a78bfa", "#34d399", "#fbbf24"];
 
 let appInfo = null;
 let installKind = "brawl_online";
+let rollbackMode = "offline";
 let savedRuns = [];
 let currentRunName = "";
 let currentReport = null;
@@ -1100,6 +1409,11 @@ const pathDrafts = {
   project_plus: { dolphin: "", launcher: "", userdir: "", iso: "", sd: "" },
   emissary_recomp: { exe: "", userdir: "", game: "", sd: "", online_user_dir: "" },
 };
+
+function safeHexColor(c, fallback = "#22d3ee") {
+  const s = String(c || "").trim();
+  return /^#[0-9a-fA-F]{6}$/.test(s) ? s : fallback;
+}
 
 function esc(s) {
   return String(s ?? "").replace(/[&<>"']/g, c => ({
@@ -1195,6 +1509,129 @@ function saveCurrentKindDraft() {
   }
 }
 
+function setRollbackMode(mode) {
+  const rbSupported = (installKind === "brawl_online" || installKind === "brawlback");
+  if (mode === "active_rollback" && !rbSupported) {
+    mode = "offline";
+  }
+  rollbackMode = mode;
+  const btnOff = document.getElementById("seg-mode-offline");
+  const btnRb = document.getElementById("seg-mode-rb");
+  if (btnOff) btnOff.classList.toggle("active", mode === "offline");
+  if (btnRb) {
+    btnRb.classList.toggle("active", mode === "active_rollback");
+    btnRb.disabled = !rbSupported;
+    btnRb.title = rbSupported
+      ? "Run live local rollback hooks with real online delay"
+      : "Supported on Brawl Online Dolphin and Brawlback Dolphin";
+  }
+  const box = document.getElementById("rb-options-box");
+  const hint = document.getElementById("rb-mode-hint");
+  const boEx = document.getElementById("rb-bo-extra");
+  const bbEx = document.getElementById("rb-bb-extra");
+  const techNote = document.getElementById("rb-tech-note");
+  if (mode === "active_rollback") {
+    if (box) box.style.display = "block";
+    if (boEx) boEx.style.display = installKind === "brawl_online" ? "flex" : "none";
+    if (bbEx) bbEx.style.display = installKind === "brawlback" ? "flex" : "none";
+    if (hint) {
+      hint.textContent = "Runs genuine rollback hooks + local input delay during your photodiode run.";
+    }
+    if (techNote) {
+      techNote.textContent = installKind === "brawl_online"
+        ? "Launches P1 + a minimized headless localhost P2 peer over Gprb::Session so real online delay, PadsHostDecoded (-1f), and RollbackPresentPacing run live."
+        : "Launches Brawlback's netplay test_solo GekkoNet session over localhost UDP on vi_begin_field with your chosen input delay and rollback window.";
+    }
+  } else {
+    if (box) box.style.display = "none";
+    if (hint) {
+      hint.textContent = rbSupported
+        ? "Measures pure 0f hardware/emulator floor + computes online delay projections."
+        : (installKind === "emissary_recomp"
+            ? "EmissaryRecomp runs 0f baseline + online projections (no localhost peer-delay hook)."
+            : "Standalone Project+ runs 0f offline baseline.");
+    }
+  }
+}
+
+function syncRollbackPacing(val) {
+  const s1 = document.getElementById("sel-rb-pacing");
+  const s2 = document.getElementById("ov-pacing");
+  if (s1 && s1.value !== val) s1.value = val;
+  if (s2 && s2.value !== val) s2.value = val;
+  updateOverridesHint();
+}
+
+function collectOverrides() {
+  const ov = {};
+  if (installKind === "emissary_recomp") {
+    const gfx = document.getElementById("ov-em-gfx").value;
+    const disp = document.getElementById("ov-em-disp").value;
+    const vs = document.getElementById("ov-em-vsync").value;
+    const fps = document.getElementById("ov-em-fps").value;
+    const im = document.getElementById("ov-em-imode").value;
+    const res = document.getElementById("ov-em-res").value;
+    const msaa = document.getElementById("ov-em-msaa").value;
+    if (gfx) ov.gfx_backend = gfx;
+    if (disp) ov.display_mode = disp;
+    if (vs) ov.vsync_mode = vs;
+    if (fps !== "") ov.frame_interpolation_fps = parseInt(fps, 10);
+    if (im) ov.frame_interpolation_mode = im;
+    if (res !== "") ov.resolution_multiplier = parseFloat(res);
+    if (msaa !== "") ov.msaa = parseInt(msaa, 10);
+  } else {
+    const gfx = document.getElementById("ov-gfx").value;
+    const disp = document.getElementById("ov-disp").value;
+    const vs = document.getElementById("ov-vsync").value;
+    const ir = document.getElementById("ov-ir").value;
+    const aud = document.getElementById("ov-audio").value;
+    const imm = document.getElementById("ov-immxfb").value;
+    const early = document.getElementById("ov-earlyxfb").value;
+    if (gfx) ov.gfx_backend = gfx;
+    if (disp) ov.display_mode = disp;
+    if (vs !== "") ov.vsync = (vs === "true");
+    if (ir !== "") ov.internal_resolution = parseInt(ir, 10);
+    if (aud) ov.audio_backend = aud;
+    if (imm !== "") ov.immediate_xfb = (imm === "true");
+    if (early !== "") ov.early_xfb = (early === "true");
+    if (installKind === "brawl_online") {
+      const rush = document.getElementById("ov-rush").value;
+      const sm = document.getElementById("ov-smooth").value;
+      const pac = document.getElementById("ov-pacing").value;
+      if (rush !== "") ov.rush_frame_presentation = (rush === "true");
+      if (sm !== "") ov.smooth_early_presentation = (sm === "true");
+      if (pac !== "") ov.rollback_present_pacing = (pac === "true");
+    }
+  }
+  return ov;
+}
+
+function updateOverridesHint() {
+  const hint = document.getElementById("overrides-drawer-hint");
+  if (!hint) return;
+  const ov = collectOverrides();
+  const keys = Object.keys(ov);
+  if (!keys.length) {
+    hint.textContent = "(using your saved config - never modifies real files)";
+    hint.style.color = "var(--dim)";
+  } else {
+    hint.textContent = `(${keys.length} active per-run override${keys.length === 1 ? "" : "s"} - isolated)`;
+    hint.style.color = "var(--accent)";
+  }
+}
+
+function resetOverrides() {
+  for (const id of [
+    "ov-gfx", "ov-disp", "ov-vsync", "ov-ir", "ov-audio", "ov-immxfb", "ov-earlyxfb",
+    "ov-rush", "ov-smooth", "ov-pacing", "sel-rb-pacing",
+    "ov-em-gfx", "ov-em-disp", "ov-em-vsync", "ov-em-fps", "ov-em-imode", "ov-em-res", "ov-em-msaa"
+  ]) {
+    const el = document.getElementById(id);
+    if (el) el.value = "";
+  }
+  updateOverridesHint();
+}
+
 function setInstallKind(kind) {
   saveCurrentKindDraft();
   installKind = kind;
@@ -1205,8 +1642,19 @@ function setInstallKind(kind) {
   document.getElementById("seg-pp").classList.toggle("active", kind === "project_plus");
 
   const isEm = kind === "emissary_recomp";
+  const isBo = kind === "brawl_online";
   document.getElementById("fields-dolphin").style.display = isEm ? "none" : "block";
   document.getElementById("fields-emissary").style.display = isEm ? "block" : "none";
+  const ovDol = document.getElementById("ov-dolphin");
+  const ovEm = document.getElementById("ov-emissary");
+  if (ovDol) ovDol.style.display = isEm ? "none" : "grid";
+  if (ovEm) ovEm.style.display = isEm ? "grid" : "none";
+  for (const boId of ["ov-bo-rush-wrap", "ov-bo-smooth-wrap", "ov-bo-pacing-wrap"]) {
+    const el = document.getElementById(boId);
+    if (el) el.style.display = isBo ? "flex" : "none";
+  }
+  setRollbackMode(rollbackMode);
+  updateOverridesHint();
   document.getElementById("btn-run-hw").textContent = isEm
     ? "Start EmissaryRecomp Lag Test"
     : (kind === "brawlback" ? "Start Brawlback Lag Test" : "Start Project+ Lag Test");
@@ -1672,6 +2120,7 @@ async function startRun(isMock) {
   const crtPreset = document.getElementById("sel-crt").value;
   const parsedCrt = parseFloat(document.getElementById("in-crt-ms").value);
   const isEm = installKind === "emissary_recomp";
+  const ov = collectOverrides();
   const payload = {
     kind: installKind,
     stage_preset: document.getElementById("sel-stage").value,
@@ -1687,13 +2136,18 @@ async function startRun(isMock) {
     auto_boot: document.getElementById("chk-autoboot").checked,
     use_variance_reduction: document.getElementById("chk-varred").checked,
     await_button_press: document.getElementById("chk-await").checked,
+    rollback_mode: rollbackMode,
+    rollback_delay_frames: parseInt(document.getElementById("sel-rb-delay").value, 10) || 0,
+    rollback_window: parseInt(document.getElementById("sel-rb-window").value, 10) || 5,
+    rollback_stress: document.getElementById("chk-rb-stress").checked,
+    overrides: Object.keys(ov).length ? ov : null,
     mock: Boolean(isMock),
   };
 
   document.getElementById("job-panel").style.display = "block";
   document.getElementById("btn-open-job-result").style.display = "none";
   const logDrawer = document.getElementById("job-log-drawer");
-  if (logDrawer) logDrawer.open = false;
+  if (logDrawer) logDrawer.open = (rollbackMode === "active_rollback");
   updateFlowStepper("running", "");
   setRunControlsDisabled(true);
   pollErrors = 0;
@@ -1797,8 +2251,20 @@ async function refreshRuns() {
     list.innerHTML = savedRuns.map(r => {
       const sel = r.filename === currentRunName ? " selected" : "";
       const tag = r.is_mock ? " [MOCK]" : "";
+      const rbTag = r.rollback_mode === "active_rollback" ? ` [RB ${Math.trunc(num(r.rollback_delay_frames))}f]` : "";
+      const gColor = safeHexColor(r.grade_color);
+      const gradePill = r.grade
+        ? `<span class="grade-pill" style="color:${gColor}">${esc(r.grade)}</span>`
+        : "";
+      const ovKeys = (r.overrides_applied && typeof r.overrides_applied === "object" && !Array.isArray(r.overrides_applied))
+        ? Object.keys(r.overrides_applied)
+        : [];
+      const ovLine = ovKeys.length
+        ? `<div class="hist-meta" style="color:var(--accent);">${esc(ovKeys.map(k => `${k}=${r.overrides_applied[k]}`).join(" "))}</div>`
+        : "";
       return `<button class="hist-item${sel}" data-filename="${esc(r.filename)}">
-        <div class="hist-ms">${fmt(r.average80_ms, 2)} ms${tag}</div>
+        <div class="hist-ms">${gradePill}${fmt(r.average80_ms, 2)} ms${rbTag}${tag}</div>
+        ${ovLine}
         <div class="hist-meta">${esc(r.filename)}</div>
         <div class="hist-meta">n=${Math.trunc(num(r.nb_measures))} | ${fmt(r.polling_rate_hz, 0)} Hz</div>
       </button>`;
@@ -1899,7 +2365,61 @@ function renderResults() {
   document.getElementById("res-subtitle").textContent =
     `${currentRunName} | n=${Math.trunc(num(p.nb_measures))} (${Math.trunc(num(p.outliers_excluded))} outliers filtered) | Polling ${fmt(p.polling_rate_hz, 1)} Hz`;
 
+  // Active Rollback / Per-Run Override Badges
+  const metaPillsEl = document.getElementById("res-meta-pills");
+  const rbSess = currentReport.rollback_session;
+  const isActiveRb = Boolean(rbSess && typeof rbSess === "object" && rbSess.mode === "active_rollback");
+  const ovApplied = (currentReport.overrides_applied && typeof currentReport.overrides_applied === "object" && !Array.isArray(currentReport.overrides_applied))
+    ? currentReport.overrides_applied
+    : {};
+  const pillItems = [];
+  if (isActiveRb) {
+    const eng = rbSess.engine_label || rbSess.engine || "Active Rollback";
+    const verTag = rbSess.verified_running ? " | VERIFIED LIVE" : (rbSess.mock_preview ? " | MOCK PREVIEW" : "");
+    pillItems.push(`<span class="badge b-info">ACTIVE ROLLBACK: ${esc(eng)} | ${Math.trunc(num(rbSess.delay_frames))}f delay${esc(verTag)}</span>`);
+  }
+  const ovEntries = Object.entries(ovApplied);
+  if (ovEntries.length) {
+    pillItems.push(`<span class="badge b-pass">OVERRIDES: ${esc(ovEntries.map(([k, v]) => `${k}=${v}`).join(", "))}</span>`);
+  }
+  if (pillItems.length) {
+    metaPillsEl.style.display = "flex";
+    metaPillsEl.innerHTML = pillItems.join("");
+  } else {
+    metaPillsEl.style.display = "none";
+    metaPillsEl.innerHTML = "";
+  }
+
+  // Setup Grade & CRT-Parity Tuning Hero Card
+  const sg = currentReport.setup_grade;
+  const gradeHero = document.getElementById("grade-hero");
+  if (sg && typeof sg === "object" && sg.grade) {
+    const gc = safeHexColor(sg.color);
+    gradeHero.style.display = "flex";
+    gradeHero.style.borderColor = gc;
+    const gBox = document.getElementById("grade-box");
+    gBox.style.borderColor = gc;
+    const gVal = document.getElementById("grade-val");
+    gVal.style.color = gc;
+    gVal.textContent = sg.grade;
+    document.getElementById("grade-summary").textContent = sg.summary || "";
+    const recDelta = num(sg.delta_at_recommended_delay_ms);
+    const recSign = recDelta >= 0 ? "+" : "";
+    document.getElementById("grade-sub").textContent =
+      `0f Baseline: ${fmt(sg.base_0f_ms, 2)} ms | Recommended CRT-Matching Delay: ${Math.trunc(num(sg.recommended_crt_delay_frames))}f ` +
+      `(${fmt(sg.projected_at_recommended_delay_ms, 1)} ms, ${recSign}${recDelta.toFixed(1)} ms vs ${fmt(sg.crt_reference_ms, 1)} ms CRT)`;
+    const tips = Array.isArray(sg.tuning_tips) ? sg.tuning_tips : [];
+    const tipsEl = document.getElementById("grade-tips");
+    tipsEl.innerHTML = tips.map(t => `<li>${esc(t)}</li>`).join("");
+    tipsEl.style.display = tips.length ? "block" : "none";
+  } else {
+    gradeHero.style.display = "none";
+  }
+
   // KPI 1: Avg80
+  document.getElementById("kpi-avg80-label").textContent = isActiveRb
+    ? `Active-Rollback Avg (${Math.trunc(num(rbSess.delay_frames))}f, 80%)`
+    : "Offline P+ Avg (80%)";
   const avg80 = num(p.average80_ms);
   document.getElementById("kpi-avg80").innerHTML =
     `${avg80.toFixed(2)} ms${pB ? deltaHtml(avg80, pB.average80_ms) : ""}`;
@@ -1985,8 +2505,16 @@ function renderResults() {
       { label: "Pixel Response", ms: num(bd.pixel_response_ms), color: "#34d399", desc: "Estimated 0% to 80% luminance transition" },
       { label: `USB Poll (${pollHz} Hz)`, ms: num(bd.usb_polling_ms), color: "#f59e0b", desc: `500 / ${pollHz} Hz` },
       { label: "GCC Wire", ms: num(bd.gcc_controller_ms), color: "#94a3b8", desc: "GameCube controller wire overhead" },
-      { label: "Unattributed System", ms: Math.max(0, unattr), rawMs: unattr, color: "#f87171", desc: "Emulator, OS/GPU queue, and monitor scaler/processing" },
     ];
+    if (num(bd.added_delay_ms) > 0.05) {
+      parts.push({
+        label: `Active Delay (${(num(bd.added_delay_ms) / FRAME_MS).toFixed(0)}f)`,
+        ms: num(bd.added_delay_ms),
+        color: "#c084fc",
+        desc: "Active rollback / configured local input delay",
+      });
+    }
+    parts.push({ label: "Unattributed System", ms: Math.max(0, unattr), rawMs: unattr, color: "#f87171", desc: "Emulator, OS/GPU queue, and monitor scaler/processing" });
     const total = parts.reduce((acc, x) => acc + Math.max(0, x.ms), 0) || 1;
     document.getElementById("stack-bar").innerHTML = parts
       .map(x => `<div class="stack-seg" style="width:${(Math.max(0, x.ms) / total * 100).toFixed(2)}%;background:${x.color}" title="${esc(x.label)}: ${(x.rawMs ?? x.ms).toFixed(2)} ms"></div>`)

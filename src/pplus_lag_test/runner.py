@@ -14,22 +14,28 @@ import math
 import os
 import re
 import shutil
+import socket
 import subprocess
 import tempfile
+import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 from . import __version__
 from .analysis import (
+    FRAME_MS,
     PPLUS_CRT_REFERENCE_ESTIMATE_MS,
     FullLagReport,
+    _safe_bounded_int,
     analyze_run,
     build_brawl_online_projections,
     build_brawlback_projections,
     compute_breakdown,
     compute_diagnostics,
+    compute_setup_grade,
     convert_waveforms_to_nits,
     render_html_report,
 )
@@ -118,15 +124,530 @@ def _update_ini_file(path: Path, updates: dict[str, dict[str, str]]) -> None:
     path.write_text("\n".join(out) + "\n", encoding="utf-8", newline="\n")
 
 
-def _copy_if_exists(src: Path, dst: Path, *, ignore_names: tuple[str, ...] = ()) -> None:
+def _copy_if_exists(
+    src: Path,
+    dst: Path,
+    *,
+    ignore_names: tuple[str, ...] = (),
+    ignore_errors: bool = False,
+) -> None:
     if not src.exists():
         return
     if src.is_file():
         dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src, dst)
+        try:
+            shutil.copy2(src, dst)
+        except OSError:
+            if not ignore_errors:
+                raise
     elif src.is_dir():
         ignore = shutil.ignore_patterns(*ignore_names) if ignore_names else None
-        shutil.copytree(src, dst, dirs_exist_ok=True, ignore=ignore)
+        if not ignore_errors:
+            shutil.copytree(src, dst, dirs_exist_ok=True, ignore=ignore)
+            return
+        # Best-effort recursive copy for warm shader/pipeline caches that may hold
+        # exclusive OS locks when another Dolphin instance is currently open.
+        for root, dirs, files in os.walk(src):
+            root_p = Path(root)
+            rel = root_p.relative_to(src)
+            if ignore is not None:
+                ignored_set = ignore(str(root_p), list(dirs) + list(files))
+                dirs[:] = [d for d in dirs if d not in ignored_set]
+                files = [f for f in files if f not in ignored_set]
+            dst_dir = dst / rel
+            try:
+                dst_dir.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                continue
+            for fname in files:
+                dst_file = dst_dir / fname
+                try:
+                    shutil.copy2(root_p / fname, dst_file)
+                except OSError:
+                    try:
+                        dst_file.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    continue
+
+
+VALID_DOLPHIN_BACKENDS = ("Vulkan", "D3D", "D3D12", "OGL")
+VALID_EMISSARY_BACKENDS = ("vulkan", "d3d12", "auto")
+VALID_DISPLAY_MODES = ("exclusive", "borderless", "windowed")
+VALID_AUDIO_BACKENDS = ("WASAPI", "Cubeb", "No Audio Output")
+VALID_EMISSARY_VSYNC = ("auto", "on", "off", "mailbox")
+VALID_INTERP_MODES = ("predict", "interpolate")
+VALID_ROLLBACK_MODES = ("offline", "active_rollback")
+
+_COMMON_OVERRIDE_KEYS = frozenset({"gfx_backend", "display_mode", "vsync"})
+_DOLPHIN_OVERRIDE_KEYS = frozenset(
+    {"internal_resolution", "immediate_xfb", "early_xfb", "audio_backend"}
+)
+_BRAWL_ONLINE_ONLY_OVERRIDE_KEYS = frozenset(
+    {"rush_frame_presentation", "smooth_early_presentation", "rollback_present_pacing"}
+)
+_EMISSARY_OVERRIDE_KEYS = frozenset(
+    {
+        "vsync_mode",
+        "frame_interpolation_fps",
+        "frame_interpolation_mode",
+        "resolution_multiplier",
+        "msaa",
+    }
+)
+_ALL_OVERRIDE_KEYS = (
+    _COMMON_OVERRIDE_KEYS
+    | _DOLPHIN_OVERRIDE_KEYS
+    | _BRAWL_ONLINE_ONLY_OVERRIDE_KEYS
+    | _EMISSARY_OVERRIDE_KEYS
+)
+
+
+def _parse_opt_bool(raw: Any, field_name: str) -> bool | None:
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, bool):
+        return raw
+    s = str(raw).strip().lower()
+    if s in ("true", "1", "on", "yes"):
+        return True
+    if s in ("false", "0", "off", "no"):
+        return False
+    raise ValueError(f"Invalid boolean override for {field_name}: {raw!r}")
+
+
+def _parse_opt_int(raw: Any, field_name: str, lo: int, hi: int) -> int | None:
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, bool) or isinstance(raw, float):
+        raise ValueError(f"Invalid integer override for {field_name}: {raw!r}")
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not re.fullmatch(r"[+-]?\d+", s):
+            raise ValueError(f"Invalid integer override for {field_name}: {raw!r}")
+        val = int(s)
+    elif isinstance(raw, int):
+        val = raw
+    else:
+        raise ValueError(f"Invalid integer override for {field_name}: {raw!r}")
+    if not (lo <= val <= hi):
+        raise ValueError(f"Override {field_name} must be between {lo} and {hi}, got {val}")
+    return val
+
+
+def _parse_opt_float(raw: Any, field_name: str, lo: float, hi: float) -> float | None:
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, bool):
+        raise ValueError(f"Invalid numeric override for {field_name}: {raw!r}")
+    try:
+        val = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid numeric override for {field_name}: {raw!r}") from exc
+    if not math.isfinite(val) or not (lo <= val <= hi):
+        raise ValueError(f"Override {field_name} must be between {lo} and {hi}, got {val}")
+    return val
+
+
+@dataclass
+class SettingOverrides:
+    """Optional per-run isolated config overrides (never modifies real user configs)."""
+
+    gfx_backend: str | None = None
+    display_mode: str | None = None  # "exclusive" | "borderless" | "windowed"
+    vsync: bool | None = None
+    vsync_mode: str | None = None  # Emissary: "auto" | "on" | "off" | "mailbox"
+    internal_resolution: int | None = None  # Dolphin: 0 (Auto) or 1..12
+    immediate_xfb: bool | None = None
+    early_xfb: bool | None = None
+    rush_frame_presentation: bool | None = None
+    smooth_early_presentation: bool | None = None
+    rollback_present_pacing: bool | None = None
+    audio_backend: str | None = None  # Dolphin: "WASAPI" | "Cubeb" | "No Audio Output"
+    frame_interpolation_fps: int | None = None  # Emissary: 0, 60, 120, 144, 180, 240, 360
+    frame_interpolation_mode: str | None = None  # Emissary: "predict" | "interpolate"
+    resolution_multiplier: float | None = None  # Emissary: 0.5..4.0
+    msaa: int | None = None  # Emissary: 1, 2, 4, 8
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any] | None, *, install_kind: str = "") -> "SettingOverrides":
+        if not raw:
+            return cls()
+        if not isinstance(raw, dict):
+            raise ValueError("overrides must be a JSON object.")
+
+        unknown = sorted(set(raw.keys()) - _ALL_OVERRIDE_KEYS)
+        if unknown:
+            raise ValueError(f"Unknown setting override key(s): {', '.join(unknown)}")
+
+        # Reject cross-target override keys when values are actually provided.
+        provided = {k for k, v in raw.items() if v is not None and v != ""}
+        if install_kind == "emissary_recomp":
+            bad = sorted(provided & (_DOLPHIN_OVERRIDE_KEYS | _BRAWL_ONLINE_ONLY_OVERRIDE_KEYS))
+            if bad:
+                raise ValueError(
+                    f"Dolphin-only override(s) not supported on EmissaryRecomp: {', '.join(bad)}"
+                )
+        elif install_kind in ("brawl_online", "brawlback", "project_plus"):
+            bad = sorted(provided & _EMISSARY_OVERRIDE_KEYS)
+            if bad:
+                raise ValueError(
+                    f"EmissaryRecomp-only override(s) not supported on {install_kind}: {', '.join(bad)}"
+                )
+            if install_kind != "brawl_online":
+                bad_bo = sorted(provided & _BRAWL_ONLINE_ONLY_OVERRIDE_KEYS)
+                if bad_bo:
+                    raise ValueError(
+                        f"Brawl Online-only override(s) not supported on {install_kind}: {', '.join(bad_bo)}"
+                    )
+
+        gfx: str | None = None
+        raw_gfx = str(raw.get("gfx_backend") or "").strip()
+        if raw_gfx:
+            if install_kind == "emissary_recomp":
+                g_low = raw_gfx.lower()
+                if g_low in ("d3d", "d3d11", "direct3d12", "dx12"):
+                    g_low = "d3d12"
+                if g_low not in VALID_EMISSARY_BACKENDS:
+                    raise ValueError(
+                        f"Invalid EmissaryRecomp gfx_backend {raw_gfx!r}; choose from {', '.join(VALID_EMISSARY_BACKENDS)}."
+                    )
+                gfx = g_low
+            else:
+                norm_map = {
+                    "vulkan": "Vulkan",
+                    "d3d": "D3D",
+                    "d3d11": "D3D",
+                    "d3d12": "D3D12",
+                    "dx12": "D3D12",
+                    "ogl": "OGL",
+                    "opengl": "OGL",
+                }
+                gfx = norm_map.get(raw_gfx.lower())
+                if gfx is None:
+                    raise ValueError(
+                        f"Invalid Dolphin gfx_backend {raw_gfx!r}; choose from Vulkan, D3D, D3D12, OGL."
+                    )
+
+        disp: str | None = None
+        raw_disp = str(raw.get("display_mode") or "").strip().lower()
+        if raw_disp:
+            if raw_disp not in VALID_DISPLAY_MODES:
+                raise ValueError(
+                    f"Invalid display_mode {raw_disp!r}; choose from {', '.join(VALID_DISPLAY_MODES)}."
+                )
+            disp = raw_disp
+
+        vsync_mode: str | None = None
+        raw_vm = str(raw.get("vsync_mode") or "").strip().lower()
+        if raw_vm:
+            if raw_vm not in VALID_EMISSARY_VSYNC:
+                raise ValueError(
+                    f"Invalid vsync_mode {raw_vm!r}; choose from {', '.join(VALID_EMISSARY_VSYNC)}."
+                )
+            vsync_mode = raw_vm
+
+        audio: str | None = None
+        raw_audio = str(raw.get("audio_backend") or "").strip()
+        if raw_audio:
+            aud_map = {
+                "wasapi": "WASAPI",
+                "cubeb": "Cubeb",
+                "none": "No Audio Output",
+                "no audio output": "No Audio Output",
+            }
+            audio = aud_map.get(raw_audio.lower())
+            if audio is None:
+                raise ValueError(
+                    f"Invalid audio_backend {raw_audio!r}; choose from WASAPI, Cubeb, No Audio Output."
+                )
+
+        interp_mode: str | None = None
+        raw_im = str(raw.get("frame_interpolation_mode") or "").strip().lower()
+        if raw_im:
+            if raw_im not in VALID_INTERP_MODES:
+                raise ValueError(
+                    f"Invalid frame_interpolation_mode {raw_im!r}; choose from {', '.join(VALID_INTERP_MODES)}."
+                )
+            interp_mode = raw_im
+
+        msaa = _parse_opt_int(raw.get("msaa"), "msaa", 1, 8)
+        if msaa is not None and msaa not in (1, 2, 4, 8):
+            raise ValueError(f"Override msaa must be 1, 2, 4, or 8, got {msaa}")
+
+        return cls(
+            gfx_backend=gfx,
+            display_mode=disp,
+            vsync=_parse_opt_bool(raw.get("vsync"), "vsync"),
+            vsync_mode=vsync_mode,
+            internal_resolution=_parse_opt_int(raw.get("internal_resolution"), "internal_resolution", 0, 12),
+            immediate_xfb=_parse_opt_bool(raw.get("immediate_xfb"), "immediate_xfb"),
+            early_xfb=_parse_opt_bool(raw.get("early_xfb"), "early_xfb"),
+            rush_frame_presentation=_parse_opt_bool(
+                raw.get("rush_frame_presentation"), "rush_frame_presentation"
+            ),
+            smooth_early_presentation=_parse_opt_bool(
+                raw.get("smooth_early_presentation"), "smooth_early_presentation"
+            ),
+            rollback_present_pacing=_parse_opt_bool(
+                raw.get("rollback_present_pacing"), "rollback_present_pacing"
+            ),
+            audio_backend=audio,
+            frame_interpolation_fps=_parse_opt_int(
+                raw.get("frame_interpolation_fps"), "frame_interpolation_fps", 0, 360
+            ),
+            frame_interpolation_mode=interp_mode,
+            resolution_multiplier=_parse_opt_float(
+                raw.get("resolution_multiplier"), "resolution_multiplier", 0.5, 4.0
+            ),
+            msaa=msaa,
+        )
+
+    def to_summary_dict(self, install_kind: str = "") -> dict[str, Any]:
+        """Return only non-None overrides relevant to the target emulator."""
+        out: dict[str, Any] = {}
+        if self.gfx_backend is not None:
+            out["gfx_backend"] = self.gfx_backend
+        if self.display_mode is not None:
+            out["display_mode"] = self.display_mode
+        if install_kind == "emissary_recomp":
+            if self.vsync_mode is not None:
+                out["vsync"] = self.vsync_mode
+            elif self.vsync is not None:
+                out["vsync"] = "on" if self.vsync else "off"
+            if self.frame_interpolation_fps is not None:
+                out["frame_interpolation_fps"] = self.frame_interpolation_fps
+            if self.frame_interpolation_mode is not None:
+                out["frame_interpolation_mode"] = self.frame_interpolation_mode
+            if self.resolution_multiplier is not None:
+                out["resolution_multiplier"] = self.resolution_multiplier
+            if self.msaa is not None:
+                out["msaa"] = self.msaa
+        else:
+            if self.vsync is not None:
+                out["vsync"] = self.vsync
+            if self.internal_resolution is not None:
+                out["internal_resolution"] = self.internal_resolution
+            if self.immediate_xfb is not None:
+                out["immediate_xfb"] = self.immediate_xfb
+            if self.early_xfb is not None:
+                out["early_xfb"] = self.early_xfb
+            if install_kind == "brawl_online":
+                if self.rush_frame_presentation is not None:
+                    out["rush_frame_presentation"] = self.rush_frame_presentation
+                if self.smooth_early_presentation is not None:
+                    out["smooth_early_presentation"] = self.smooth_early_presentation
+                if self.rollback_present_pacing is not None:
+                    out["rollback_present_pacing"] = self.rollback_present_pacing
+            if self.audio_backend is not None:
+                out["audio_backend"] = self.audio_backend
+        return out
+
+
+class _LocalBrawlbackRendezvous:
+    """Minimal loopback-only UDP rendezvous responder for Brawlback ``test_solo`` sessions."""
+
+    def __init__(self) -> None:
+        self._sock: socket.socket | None = None
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self.port: int = 0
+        self.registered_count: int = 0
+
+    def start(self) -> int:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.bind(("127.0.0.1", 0))
+            sock.settimeout(0.25)
+            port = int(sock.getsockname()[1])
+            self._stop.clear()
+            th = threading.Thread(
+                target=self._loop,
+                args=(sock,),
+                name="pplus-bb-rendezvous",
+                daemon=True,
+            )
+            th.start()
+        except BaseException:
+            try:
+                sock.close()
+            except OSError:
+                pass
+            raise
+        self._sock = sock
+        self.port = port
+        self._thread = th
+        return self.port
+
+    def _loop(self, sock: socket.socket) -> None:
+        while not self._stop.is_set():
+            try:
+                data, addr = sock.recvfrom(4096)
+            except socket.timeout:
+                continue
+            except ConnectionResetError:
+                # Windows UDP sockets raise WSAECONNRESET (10054) if a prior peer
+                # closed its port; keep serving while the session is still active.
+                if self._stop.is_set():
+                    break
+                continue
+            except OSError:
+                break
+            try:
+                msg = json.loads(data.decode("utf-8", errors="replace"))
+            except (ValueError, UnicodeDecodeError):
+                continue
+            if isinstance(msg, dict) and msg.get("type") == "register":
+                self.registered_count += 1
+                reply = {
+                    "type": "manifest",
+                    "match_id": str(msg.get("match_id") or ""),
+                    "players": [
+                        {
+                            "player_id": str(msg.get("player_id") or "player-one"),
+                            "seat": 1,
+                            "endpoint": f"127.0.0.1:{addr[1]}",
+                        }
+                    ],
+                }
+                try:
+                    sock.sendto(json.dumps(reply).encode("utf-8"), addr)
+                except ConnectionResetError:
+                    continue
+                except OSError:
+                    break
+
+    def stop(self) -> None:
+        self._stop.set()
+        sock = self._sock
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+        th = self._thread
+        if th is not None and th.is_alive():
+            th.join(timeout=1.5)
+        self._sock = None
+        self._thread = None
+
+
+def build_brawlback_active_rollback_ticket(
+    *,
+    rendezvous_port: int,
+    brawl_iso: Path,
+    sd_raw: Path,
+    status_path: Path,
+    delay_frames: int = 2,
+    rollback_window: int = 5,
+    stress_test: bool = False,
+    video_backend: str = "Vulkan",
+    internal_resolution: int = 2,
+    aspect_ratio: int = 5,
+    start_fullscreen: bool = True,
+) -> dict[str, Any]:
+    """Build a Brawlback ``managed-launch-v1`` ticket that activates real GekkoNet rollback hooks."""
+    delay_clamped = _safe_bounded_int(delay_frames, 2, 0, 10)
+    rb_clamped = _safe_bounded_int(rollback_window, 5, 1, 10)
+    raw_ir = _safe_bounded_int(internal_resolution, 2, 0, 12)
+    # Brawlback's managed-launch-v1 schema requires internal_resolution in 1..12 (0 is Auto in GFX.ini only).
+    ir_clamped = raw_ir if raw_ir >= 1 else 2
+    ar_clamped = _safe_bounded_int(aspect_ratio, 5, 0, 5)
+    norm_vb = normalize_brawlback_backend(video_backend) or "Vulkan"
+    expires_at = (datetime.now(timezone.utc) + timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    ticket: dict[str, Any] = {
+        "schema_version": 1,
+        "mode": "netplay",
+        "match_id": f"pplus-lag-test-solo-{int(time.time())}",
+        "player_id": "player-one",
+        "seat": 1,
+        "players": [
+            {
+                "player_id": "player-one",
+                "display_name": "P1",
+                "seat": 1,
+                "controller_type": "gamecube",
+                "controller_tag": "",
+                "controller_profile": "",
+            }
+        ],
+        "rendezvous_addr": f"127.0.0.1:{int(rendezvous_port)}",
+        "rendezvous_token": "local-pplus-lag-test",
+        "expires_at": expires_at,
+        "test_solo": True,
+        "game": "project-plus",
+        "input_delay_mode": "safe",
+        "input_delay_override": delay_clamped,
+        "rollback_window_override": rb_clamped,
+        "enable_deep_logging": False,
+        "enable_netplay_replays": False,
+        "enable_random_inputs": False,
+        "remote_ram_match": False,
+        "aspect_ratio": ar_clamped,
+        "video_backend": norm_vb,
+        "internal_resolution": ir_clamped,
+        "frame_boundary": 1,  # vi_begin_field (matches Brawlback online sessions)
+        "gecko_codes_path": "",
+        "wii_save_data_bin_path": "",
+        "disable_project_plus_music": True,
+        "brawl_iso_path": str(brawl_iso.resolve()),
+        "project_plus_sd_path": str(sd_raw.resolve()),
+        "sd_card_path": "",
+        "game_path": "",
+        "game_id": "RSBE01",
+        "game_revision": 0,
+        "game_platform": 2,
+        "status_path": str(status_path.resolve()),
+        "replay_output_path": "",
+        "save_replays": False,
+        "start_fullscreen": bool(start_fullscreen),
+        "gamecube_memory_card_path": "",
+        "wii_nand_path": "",
+        "session_fingerprint": "0" * 64,
+    }
+    if stress_test:
+        ticket["stress_test"] = True
+        ticket["native_stress"] = True
+        ticket["stress_interval"] = 1
+    return ticket
+
+
+def _alloc_distinct_loopback_ports(sock_type: int, count: int) -> list[int]:
+    """Allocate ``count`` guaranteed-distinct loopback ephemeral ports."""
+    sockets: list[socket.socket] = []
+    try:
+        ports: list[int] = []
+        for _ in range(count):
+            s = socket.socket(socket.AF_INET, sock_type)
+            sockets.append(s)
+            s.bind(("127.0.0.1", 0))
+            ports.append(int(s.getsockname()[1]))
+        return ports
+    finally:
+        for s in sockets:
+            try:
+                s.close()
+            except OSError:
+                pass
+
+
+def _brawl_online_harness_rpc(port: int, obj: dict[str, Any], timeout: float = 3.0) -> dict[str, Any]:
+    with socket.create_connection(("127.0.0.1", int(port)), timeout=timeout) as sock:
+        sock.settimeout(timeout)
+        sock.sendall((json.dumps(obj) + "\n").encode("utf-8"))
+        buf = b""
+        while b"\n" not in buf:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+        if not buf:
+            raise OSError("Empty reply from Dolphin harness socket")
+        line = buf.decode("utf-8", errors="replace").splitlines()[0]
+        parsed = json.loads(line)
+        if not isinstance(parsed, dict):
+            raise ValueError("Expected JSON object reply from Dolphin harness")
+        return parsed
 
 
 def _set_toml_values(text: str, updates: dict[str, dict[str, str]]) -> str:
@@ -259,29 +780,58 @@ def prepare_isolated_user_dir(
     fullscreen: bool | None = None,
     internal_resolution: int | None = None,
     aspect_ratio: int | None = None,
+    overrides: SettingOverrides | None = None,
+    copy_launcher_dir: bool = False,
+    copy_caches: bool = True,
+    allow_brawl_online_keys: bool = True,
 ) -> Path:
     """Populate a temporary Dolphin User directory for a clean lag-test run.
 
     Copies user Config/Shaders/Cache/Wii (excluding ``sd.raw`` to avoid copying
-    2 GB), preserves only allowlisted safe ``[Core]`` GameSettings keys (such as
+    2 GB; tolerating locked cache files if another Dolphin instance is open),
+    preserves only allowlisted safe ``[Core]`` GameSettings keys (such as
     Brawlback's ``GPUDeterminismMode`` and ``MMU`` without allowing LocalGame
     overrides of SD writes, adapters, or third-party patches), points
-    ``WiiSDCardPath`` read-only at ``sd_raw``, optionally mirrors client launch
-    overrides (e.g. Brawlback graphics settings), configures GC adapter ports +
-    rumble when ``use_real_adapter=True`` (or virtual pad when False), and
-    installs the lag-test ``[OnFrame]`` GameSettings INI files.
+    ``WiiSDCardPath`` read-only at ``sd_raw``, optionally applies isolated
+    per-run ``SettingOverrides``, configures GC adapter ports + rumble when
+    ``use_real_adapter=True`` (or virtual pad when False), and installs the
+    lag-test ``[OnFrame]`` GameSettings INI files.
     """
     target_user_dir.mkdir(parents=True, exist_ok=True)
     if source_user_dir is not None and source_user_dir.is_dir():
         _copy_if_exists(source_user_dir / "Config", target_user_dir / "Config")
-        _copy_if_exists(source_user_dir / "Cache", target_user_dir / "Cache")
-        _copy_if_exists(source_user_dir / "Shaders", target_user_dir / "Shaders")
+        if copy_caches:
+            _copy_if_exists(source_user_dir / "Cache", target_user_dir / "Cache", ignore_errors=True)
+            _copy_if_exists(source_user_dir / "Shaders", target_user_dir / "Shaders", ignore_errors=True)
         # Copy Wii NAND metadata/SYSCONF but NEVER copy the 2 GB sd.raw image!
         _copy_if_exists(
             source_user_dir / "Wii",
             target_user_dir / "Wii",
             ignore_names=("sd.raw", "*.raw"),
         )
+        if copy_launcher_dir and (source_user_dir / "Launcher").is_dir():
+            _copy_if_exists(source_user_dir / "Launcher", target_user_dir / "Launcher")
+    if copy_launcher_dir and launcher_dol.is_file():
+        dst_launcher = target_user_dir / "Launcher" / launcher_dol.name
+        if not dst_launcher.is_file():
+            dst_launcher.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(launcher_dol, dst_launcher)
+
+    eff_gfx = (overrides.gfx_backend if (overrides and overrides.gfx_backend) else gfx_backend)
+    eff_fs = fullscreen
+    eff_borderless: bool | None = None
+    clear_render_to_main = False
+    if overrides and overrides.display_mode:
+        clear_render_to_main = True
+        if overrides.display_mode == "exclusive":
+            eff_fs = True
+            eff_borderless = False
+        elif overrides.display_mode == "borderless":
+            eff_fs = True
+            eff_borderless = True
+        elif overrides.display_mode == "windowed":
+            eff_fs = False
+            eff_borderless = False
 
     dolphin_updates: dict[str, dict[str, str]] = {
         "Analytics": {"Enabled": "False", "PermissionAsked": "True"},
@@ -301,10 +851,31 @@ def prepare_isolated_user_dir(
             "EmulationSpeed": "1.0",
         },
     }
-    if gfx_backend:
-        dolphin_updates["Core"]["GFXBackend"] = gfx_backend
-    if fullscreen is not None:
-        dolphin_updates["Display"] = {"Fullscreen": "True" if fullscreen else "False"}
+    if eff_gfx:
+        dolphin_updates["Core"]["GFXBackend"] = eff_gfx
+    if eff_fs is not None or clear_render_to_main:
+        disp_sec: dict[str, str] = {}
+        if eff_fs is not None:
+            disp_sec["Fullscreen"] = "True" if eff_fs else "False"
+        if clear_render_to_main:
+            disp_sec["RenderToMain"] = "False"
+        dolphin_updates["Display"] = disp_sec
+    if overrides is not None:
+        if allow_brawl_online_keys:
+            if overrides.rush_frame_presentation is not None:
+                dolphin_updates["Core"]["RushFramePresentation"] = (
+                    "True" if overrides.rush_frame_presentation else "False"
+                )
+            if overrides.smooth_early_presentation is not None:
+                dolphin_updates["Core"]["SmoothEarlyPresentation"] = (
+                    "True" if overrides.smooth_early_presentation else "False"
+                )
+            if overrides.rollback_present_pacing is not None:
+                dolphin_updates["Core"]["RollbackPresentPacing"] = (
+                    "True" if overrides.rollback_present_pacing else "False"
+                )
+        if overrides.audio_backend is not None:
+            dolphin_updates["DSP"] = {"Backend": overrides.audio_backend}
     if use_real_adapter:
         dolphin_updates["Core"].update(
             {
@@ -331,21 +902,43 @@ def prepare_isolated_user_dir(
 
     _update_ini_file(target_user_dir / "Config" / "Dolphin.ini", dolphin_updates)
 
+    eff_ir = (
+        overrides.internal_resolution
+        if (overrides is not None and overrides.internal_resolution is not None)
+        else internal_resolution
+    )
+    gfx_updates: dict[str, dict[str, str]] = {}
     gfx_settings_updates: dict[str, str] = {}
     if (
-        isinstance(internal_resolution, int)
-        and not isinstance(internal_resolution, bool)
-        and 1 <= internal_resolution <= 12
+        isinstance(eff_ir, int)
+        and not isinstance(eff_ir, bool)
+        and 0 <= eff_ir <= 12
     ):
-        gfx_settings_updates["InternalResolution"] = str(internal_resolution)
+        gfx_settings_updates["InternalResolution"] = str(eff_ir)
     if (
         isinstance(aspect_ratio, int)
         and not isinstance(aspect_ratio, bool)
         and 0 <= aspect_ratio <= 5
     ):
         gfx_settings_updates["AspectRatio"] = str(aspect_ratio)
+    if eff_borderless is not None:
+        gfx_settings_updates["BorderlessFullscreen"] = "True" if eff_borderless else "False"
     if gfx_settings_updates:
-        _update_ini_file(target_user_dir / "Config" / "GFX.ini", {"Settings": gfx_settings_updates})
+        gfx_updates["Settings"] = gfx_settings_updates
+
+    if overrides is not None:
+        if overrides.vsync is not None:
+            gfx_updates["Hardware"] = {"VSync": "True" if overrides.vsync else "False"}
+        hacks_updates: dict[str, str] = {}
+        if overrides.immediate_xfb is not None:
+            hacks_updates["ImmediateXFBEnable"] = "True" if overrides.immediate_xfb else "False"
+        if overrides.early_xfb is not None:
+            hacks_updates["EarlyXFBOutput"] = "True" if overrides.early_xfb else "False"
+        if hacks_updates:
+            gfx_updates["Hacks"] = hacks_updates
+
+    if gfx_updates:
+        _update_ini_file(target_user_dir / "Config" / "GFX.ini", gfx_updates)
 
     _carry_safe_gamesettings(source_user_dir, target_user_dir, launcher_dol)
     write_rsbe01_ini(
@@ -369,6 +962,7 @@ def prepare_isolated_emissary_dir(
     use_real_adapter: bool = True,
     auto_boot: bool = True,
     suppress_pause: bool = True,
+    overrides: SettingOverrides | None = None,
 ) -> tuple[Path, Path, dict[str, str]]:
     """Populate a zero-copy isolated EmissaryRecomp runtime folder for a lag test.
 
@@ -421,28 +1015,57 @@ def prepare_isolated_emissary_dir(
             ignore=shutil.ignore_patterns("sd.raw", "*.raw"),
         )
 
-    # Copy warm shader/pipeline caches (~1-2 MB) and auto graphics API preference
+    # Copy warm shader/pipeline caches (~1-2 MB) and auto graphics API preference (tolerate locks)
     src_cache = source_user_dir / "Cache"
     if src_cache.is_dir():
         (ud / "Cache").mkdir(parents=True, exist_ok=True)
         for cache_name in ("pipeline_cache.bin", "shader_cache_d3d12.bin"):
             cf = src_cache / cache_name
             if cf.is_file():
-                shutil.copy2(cf, ud / "Cache" / cache_name)
+                try:
+                    shutil.copy2(cf, ud / "Cache" / cache_name)
+                except OSError:
+                    pass
     auto_api_file = source_user_dir / "automatic-graphics-api.txt"
     if auto_api_file.is_file():
-        shutil.copy2(auto_api_file, ud / "automatic-graphics-api.txt")
+        try:
+            shutil.copy2(auto_api_file, ud / "automatic-graphics-api.txt")
+        except OSError:
+            pass
 
     # Preserve the user's real Config.toml video/audio settings while pinning dvd_root read-only
     src_cfg = source_user_dir / "Config.toml"
     existing_cfg = src_cfg.read_text(encoding="utf-8-sig", errors="replace") if src_cfg.is_file() else ""
     dvd_posix = str(emissary_game_dir.resolve()).replace("\\", "/")
-    updated_cfg = _set_toml_values(
-        existing_cfg,
-        {
-            "paths": {"dvd_root": json.dumps(dvd_posix)},
-        },
-    )
+    toml_updates: dict[str, dict[str, str]] = {
+        "paths": {"dvd_root": json.dumps(dvd_posix)},
+    }
+    if overrides is not None:
+        vid_up: dict[str, str] = {}
+        if overrides.gfx_backend is not None:
+            vid_up["graphics_api"] = json.dumps(overrides.gfx_backend)
+        if overrides.display_mode is not None:
+            vid_up["display_mode"] = json.dumps(overrides.display_mode)
+        if overrides.vsync_mode is not None:
+            if overrides.vsync_mode == "on":
+                vid_up["vsync"] = "true"
+            elif overrides.vsync_mode == "off":
+                vid_up["vsync"] = "false"
+            else:
+                vid_up["vsync"] = json.dumps(overrides.vsync_mode)
+        elif overrides.vsync is not None:
+            vid_up["vsync"] = "true" if overrides.vsync else "false"
+        if overrides.frame_interpolation_fps is not None:
+            vid_up["frame_interpolation_fps"] = str(int(overrides.frame_interpolation_fps))
+        if overrides.frame_interpolation_mode is not None:
+            vid_up["frame_interpolation_mode"] = json.dumps(overrides.frame_interpolation_mode)
+        if overrides.resolution_multiplier is not None:
+            vid_up["resolution_multiplier"] = str(float(overrides.resolution_multiplier))
+        if overrides.msaa is not None:
+            vid_up["msaa"] = str(int(overrides.msaa))
+        if vid_up:
+            toml_updates["video"] = vid_up
+    updated_cfg = _set_toml_values(existing_cfg, toml_updates)
     (ud / "Config.toml").write_text(updated_cfg, encoding="utf-8", newline="\n")
 
     # Patch the isolated copy of UserData/Codes/RSBE01.gct with our lag-test Gecko codes
@@ -529,6 +1152,11 @@ class RunOptions:
     reclaim_timeout_s: float = 10.0
     enable_presentmon: bool = True
     presentmon_exe: Path | None = None
+    overrides: SettingOverrides | None = None
+    rollback_mode: str = "offline"  # "offline" | "active_rollback"
+    rollback_delay_frames: int = 2
+    rollback_window: int = 5
+    rollback_stress: bool = False
 
 
 def resolve_install(opts: RunOptions) -> DolphinInstall:
@@ -672,6 +1300,8 @@ def build_report_from_capture(
     include_online_projections: bool = True,
     stage_label: str = "selected stage",
     present_telemetry: PresentTelemetrySummary | None = None,
+    overrides_applied: dict[str, Any] | None = None,
+    rollback_session: dict[str, Any] | None = None,
     extra_notes: list[str] | None = None,
 ) -> FullLagReport:
     """Analyze all runs in an AdapterCapture and assemble a FullLagReport."""
@@ -682,18 +1312,88 @@ def build_report_from_capture(
     primary_idx = max(range(len(analyses)), key=lambda i: analyses[i].nb_measures, default=0)
     primary = analyses[primary_idx] if analyses else None
 
+    eff_kind = install_kind or (audit.install_kind if audit is not None else "")
+    is_brawlback_target = (
+        eff_kind == "brawlback"
+        if eff_kind
+        else ("brawlback" in (target_emulator or "").lower())
+    )
+
+    is_active_rb = bool(
+        isinstance(rollback_session, dict) and rollback_session.get("mode") == "active_rollback"
+    )
+    rb_effective = bool(
+        is_active_rb
+        and isinstance(rollback_session, dict)
+        and (rollback_session.get("verified_running") is True or rollback_session.get("mock_preview") is True)
+    )
+    measured_rb_delay = (
+        _safe_bounded_int(rollback_session.get("delay_frames"), 0, 0, 10)
+        if (rb_effective and isinstance(rollback_session, dict))
+        else 0
+    )
+    host_decode_active = bool(
+        rb_effective and isinstance(rollback_session, dict) and rollback_session.get("host_decode_active")
+    )
+
     refresh_hz = audit.primary_refresh_hz if audit is not None else 60
-    breakdown = compute_breakdown(primary, refresh_hz=refresh_hz) if primary is not None else None
-    if install_kind is not None:
-        is_brawlback_target = install_kind == "brawlback"
-    elif audit is not None:
-        is_brawlback_target = audit.install_kind == "brawlback"
-    else:
-        is_brawlback_target = "brawlback" in (target_emulator or "").lower()
+    breakdown = (
+        compute_breakdown(
+            primary,
+            refresh_hz=refresh_hz,
+            measured_active_delay_frames=measured_rb_delay,
+        )
+        if primary is not None
+        else None
+    )
+
+    ov_dict = dict(overrides_applied or {})
+    eff_vsync: bool | None = audit.vsync if audit is not None else None
+    if "vsync" in ov_dict:
+        v_raw = ov_dict["vsync"]
+        if isinstance(v_raw, bool):
+            eff_vsync = v_raw
+        elif isinstance(v_raw, str):
+            eff_vsync = v_raw.lower() in ("on", "true", "1", "fifo")
+    eff_gfx = str(ov_dict.get("gfx_backend") or (audit.gfx_backend if audit else ""))
+    eff_audio = str(ov_dict.get("audio_backend") or (audit.audio_backend if audit else ""))
+    eff_borderless_or_win = (
+        (not audit.fullscreen or audit.borderless_fullscreen) if audit is not None else False
+    )
+    if "display_mode" in ov_dict:
+        eff_borderless_or_win = str(ov_dict["display_mode"]).lower() != "exclusive"
+    eff_pacing = (
+        bool(ov_dict["rollback_present_pacing"])
+        if "rollback_present_pacing" in ov_dict
+        else (audit.rollback_present_pacing if audit else True)
+    )
+
+    setup_grade = (
+        compute_setup_grade(
+            primary,
+            crt_reference_ms=crt_reference_ms,
+            measured_delay_frames=measured_rb_delay,
+            host_decode_active=host_decode_active,
+            refresh_hz=refresh_hz,
+            vsync_enabled=eff_vsync,
+            gfx_backend=eff_gfx,
+            audio_backend=eff_audio,
+            borderless_or_windowed=eff_borderless_or_win,
+            install_kind=eff_kind,
+        )
+        if primary is not None
+        else None
+    )
+
     if primary is not None and include_online_projections:
+        # Normalize projection base back to equivalent offline 0f latency if this run
+        # already had verified active rollback delay (and host-decode -1f on Brawl Online).
+        proj_base_ms = primary.average80_ms - (measured_rb_delay * FRAME_MS)
+        if host_decode_active:
+            proj_base_ms += FRAME_MS
         if is_brawlback_target:
             projections = build_brawlback_projections(
-                primary.average80_ms,
+                proj_base_ms,
                 latency_mode=(audit.brawlback_latency_mode if audit else "") or "safe",
                 override_enabled=audit.brawlback_override_enabled if audit else False,
                 override_delay=audit.brawlback_override_delay if audit else 1,
@@ -704,9 +1404,9 @@ def build_report_from_capture(
             )
         else:
             projections = build_brawl_online_projections(
-                primary.average80_ms,
+                proj_base_ms,
                 configured_input_delay=audit.online_input_delay if audit else 0,
-                rollback_present_pacing=audit.rollback_present_pacing if audit else True,
+                rollback_present_pacing=eff_pacing,
                 crt_reference_ms=crt_reference_ms,
                 target_emulator=target_emulator,
                 stage_label=stage_label,
@@ -723,10 +1423,31 @@ def build_report_from_capture(
         else []
     )
     diagnostics = (
-        compute_diagnostics(primary, breakdown, crt_reference_ms=crt_reference_ms)
+        compute_diagnostics(
+            primary,
+            breakdown,
+            crt_reference_ms=crt_reference_ms,
+            is_active_rollback=rb_effective,
+        )
         if primary is not None
         else []
     )
+    if is_active_rb and not rb_effective:
+        detail_msg = (
+            str(rollback_session.get("status_detail") or "")
+            if isinstance(rollback_session, dict)
+            else ""
+        )
+        diagnostics.insert(
+            0,
+            {
+                "severity": "warn",
+                "title": "Active rollback session was not verified running",
+                "detail": (
+                    f"{detail_msg} Delay normalization was skipped so this capture is graded as an unshifted baseline."
+                ).strip(),
+            },
+        )
     if present_telemetry is not None:
         diagnostics.extend(present_telemetry_diagnostics(present_telemetry))
     notes = list(extra_notes or [])
@@ -749,6 +1470,9 @@ def build_report_from_capture(
         waveforms_nits=waveforms_nits,
         diagnostics=diagnostics,
         present_telemetry=present_telemetry.to_dict() if present_telemetry else None,
+        setup_grade=setup_grade,
+        overrides_applied=ov_dict,
+        rollback_session=dict(rollback_session) if isinstance(rollback_session, dict) else None,
         notes=notes,
     )
 
@@ -772,10 +1496,38 @@ def run_lag_test(
     """Execute a complete Project+ lag test and write JSON + HTML reports."""
     if not math.isfinite(opts.crt_reference_ms) or opts.crt_reference_ms <= 0.0:
         raise ValueError(f"crt_reference_ms must be a positive finite number, got {opts.crt_reference_ms!r}")
+    rb_mode = str(opts.rollback_mode or "offline").strip().lower()
+    if rb_mode not in VALID_ROLLBACK_MODES:
+        raise ValueError(f"Invalid rollback_mode {rb_mode!r}; choose from {', '.join(VALID_ROLLBACK_MODES)}.")
+    if isinstance(opts.rollback_delay_frames, bool) or not (0 <= int(opts.rollback_delay_frames) <= 10):
+        raise ValueError(f"rollback_delay_frames must be between 0 and 10, got {opts.rollback_delay_frames!r}")
+    if isinstance(opts.rollback_window, bool) or not (1 <= int(opts.rollback_window) <= 10):
+        raise ValueError(f"rollback_window must be between 1 and 10, got {opts.rollback_window!r}")
+    rb_delay = int(opts.rollback_delay_frames)
+    rb_window = int(opts.rollback_window)
+
     preset = resolve_stage_preset(opts.stage_preset)
     install = resolve_install(opts)
     is_emissary = install.kind == "emissary_recomp"
+    is_active_rb = rb_mode == "active_rollback"
     will_launch = not opts.skip_dolphin_launch and not opts.mock_adapter
+
+    if is_active_rb and install.kind not in ("brawl_online", "brawlback"):
+        if install.kind == "emissary_recomp":
+            raise ValueError(
+                "Active Rollback peer-delay test mode is supported on Brawl Online Dolphin and Brawlback Dolphin. "
+                "EmissaryRecomp exposes local synctest only (no localhost gprb_connect peer-delay hook); "
+                "use Offline Baseline (0f) with Per-Run Tuning Overrides and Online Projections on EmissaryRecomp."
+            )
+        raise ValueError(
+            "Active Rollback test mode requires Brawl Online Dolphin or Brawlback Dolphin; "
+            "use Offline Baseline (0f) for standalone Project+ Dolphin."
+        )
+    if is_active_rb and install.kind == "brawl_online" and not opts.auto_boot:
+        raise ValueError(
+            "Brawl Online Active Rollback requires auto-boot enabled so the headless localhost P2 peer "
+            "enters the same match automatically."
+        )
 
     # Validate required emulator/game paths BEFORE preparing temp dirs or arming USB!
     if will_launch:
@@ -836,12 +1588,62 @@ def run_lag_test(
                 launcher_settings_path=install.launcher_settings_path,
             )
 
+    overrides_summary = opts.overrides.to_summary_dict(install.kind) if opts.overrides else {}
+    eff_bo_pacing = (
+        opts.overrides.rollback_present_pacing
+        if (opts.overrides and opts.overrides.rollback_present_pacing is not None)
+        else (audit.rollback_present_pacing if audit is not None else True)
+    )
+
+    rb_lock = threading.Lock()
+    rollback_session: dict[str, Any] | None = None
+    if is_active_rb:
+        if install.kind == "brawl_online":
+            rollback_session = {
+                "mode": "active_rollback",
+                "engine": "brawl_online_gprb",
+                "engine_label": "Brawl Online Gprb::Session",
+                "delay_frames": rb_delay,
+                "present_pacing": bool(eff_bo_pacing),
+                "host_decode_active": True,
+                "verified_running": False,
+                "mock_preview": bool(opts.mock_adapter),
+                "status_detail": (
+                    "Mock active-rollback preview (Brawl Online Gprb::Session)."
+                    if opts.mock_adapter
+                    else "Connecting localhost P1 + P2 Gprb::Session..."
+                ),
+            }
+        else:
+            rollback_session = {
+                "mode": "active_rollback",
+                "engine": "brawlback_gekkonet",
+                "engine_label": "Brawlback GekkoNet (vi_begin_field)",
+                "delay_frames": rb_delay,
+                "rollback_window": rb_window,
+                "stress_test": bool(opts.rollback_stress),
+                "host_decode_active": False,
+                "verified_running": False,
+                "mock_preview": bool(opts.mock_adapter),
+                "status_detail": (
+                    "Mock active-rollback preview (Brawlback GekkoNet)."
+                    if opts.mock_adapter
+                    else "Launching Brawlback test_solo GekkoNet session..."
+                ),
+            }
+
     # Prepare isolated temp runtime BEFORE arming the physical USB adapter so any
     # GCT/hard-link/permission failure aborts cleanly without touching USB.
     tmp_ctx: tempfile.TemporaryDirectory[str] | None = None
     launch_cmd: list[str] | None = None
     launch_cwd: str | None = None
     launch_env: dict[str, str] | None = None
+    peer_cmd: list[str] | None = None
+    peer_env: dict[str, str] | None = None
+    bo_ports: tuple[int, int, int, int] | None = None  # (h1, h2, u1_udp, u2_udp)
+    bb_rendezvous: _LocalBrawlbackRendezvous | None = None
+    bb_log_path: Path | None = None
+
     if will_launch:
         tmp_prefix = "pplus-lag-test-emissary-" if is_emissary else "pplus-lag-test-"
         tmp_ctx = tempfile.TemporaryDirectory(prefix=tmp_prefix, ignore_cleanup_errors=True)
@@ -853,9 +1655,10 @@ def run_lag_test(
                     and install.emissary_game_dir
                     and install.sd_raw
                 )
+                ov_msg = f", overrides: {overrides_summary}" if overrides_summary else ""
                 log(
                     f"Step 1/4: Preparing zero-copy EmissaryRecomp runtime "
-                    f"(stage: {preset.label}, volatile read-only sd.raw)..."
+                    f"(stage: {preset.label}, volatile read-only sd.raw{ov_msg})..."
                 )
                 exe_path, recomp_dir, env_overrides = prepare_isolated_emissary_dir(
                     install.dolphin_exe,
@@ -867,6 +1670,7 @@ def run_lag_test(
                     use_real_adapter=True,
                     auto_boot=opts.auto_boot,
                     suppress_pause=opts.suppress_pause,
+                    overrides=opts.overrides,
                 )
                 launch_cmd = [str(exe_path)]
                 launch_cwd = str(recomp_dir)
@@ -895,35 +1699,194 @@ def run_lag_test(
                         bb_ir = int(bb_settings["internalResolution"])
                     if "aspectRatio" in bb_settings:
                         bb_ar = int(bb_settings["aspectRatio"])
-                log(
-                    f"Step 1/4: Preparing isolated Dolphin User directory "
-                    f"(stage: {preset.label}, read-only sd.raw)..."
-                )
-                tmp_user = Path(tmp_ctx.name) / "User"
-                prepare_isolated_user_dir(
-                    install.user_dir,
-                    tmp_user,
-                    launcher_dol=install.launcher_dol,
-                    brawl_iso=install.brawl_iso,
-                    sd_raw=install.sd_raw,
-                    stage_preset=preset.key,
-                    use_real_adapter=True,
-                    auto_boot=opts.auto_boot,
-                    suppress_pause=opts.suppress_pause,
-                    gfx_backend=bb_gfx,
-                    fullscreen=bb_fs,
-                    internal_resolution=bb_ir,
-                    aspect_ratio=bb_ar,
-                )
-                launch_cmd = [
-                    str(install.dolphin_exe),
-                    "-u",
-                    str(tmp_user),
-                    "-b",
-                    "-e",
-                    str(install.launcher_dol),
-                ]
+
+                ov_msg = f", overrides: {overrides_summary}" if overrides_summary else ""
+                if is_active_rb and install.kind == "brawlback":
+                    netplay_dol = install.launcher_dol
+                    for cand in (
+                        install.launcher_dol.parent / "Project+ Netplay Launcher.dol",
+                        (install.user_dir / "Launcher" / "Project+ Netplay Launcher.dol")
+                        if install.user_dir
+                        else None,
+                    ):
+                        if cand is not None and cand.is_file():
+                            netplay_dol = cand
+                            break
+                    log(
+                        f"Step 1/4: Preparing Brawlback Active Rollback session "
+                        f"(delay={rb_delay}f, rollback={rb_window}f, stage: {preset.label}{ov_msg})..."
+                    )
+                    tmp_user = Path(tmp_ctx.name) / "User"
+                    prepare_isolated_user_dir(
+                        install.user_dir,
+                        tmp_user,
+                        launcher_dol=netplay_dol,
+                        brawl_iso=install.brawl_iso,
+                        sd_raw=install.sd_raw,
+                        stage_preset=preset.key,
+                        use_real_adapter=True,
+                        auto_boot=opts.auto_boot,
+                        suppress_pause=opts.suppress_pause,
+                        gfx_backend=bb_gfx,
+                        fullscreen=bb_fs,
+                        internal_resolution=bb_ir,
+                        aspect_ratio=bb_ar,
+                        overrides=opts.overrides,
+                        copy_launcher_dir=True,
+                        allow_brawl_online_keys=False,
+                    )
+                    _update_ini_file(
+                        tmp_user / "Config" / "Logger.ini",
+                        {
+                            "Options": {
+                                "Verbosity": "3",
+                                "WriteToFile": "True",
+                                "WriteToConsole": "False",
+                                "WriteToWindow": "False",
+                            },
+                            "Logs": {"NETPLAY": "True"},
+                        },
+                    )
+                    bb_log_path = tmp_user / "Logs" / "dolphin.log"
+                    bb_rendezvous = _LocalBrawlbackRendezvous()
+                    rv_port = bb_rendezvous.start()
+                    eff_bb_gfx = (
+                        opts.overrides.gfx_backend
+                        if (opts.overrides and opts.overrides.gfx_backend)
+                        else (bb_gfx or "Vulkan")
+                    )
+                    eff_bb_ir = (
+                        opts.overrides.internal_resolution
+                        if (opts.overrides and opts.overrides.internal_resolution is not None)
+                        else (bb_ir if bb_ir is not None else 2)
+                    )
+                    if opts.overrides and opts.overrides.display_mode:
+                        eff_bb_fs = opts.overrides.display_mode != "windowed"
+                    else:
+                        eff_bb_fs = True if bb_fs is None else bool(bb_fs)
+                    ticket = build_brawlback_active_rollback_ticket(
+                        rendezvous_port=rv_port,
+                        brawl_iso=install.brawl_iso,
+                        sd_raw=install.sd_raw,
+                        status_path=Path(tmp_ctx.name) / "brawlback-status.json",
+                        delay_frames=rb_delay,
+                        rollback_window=rb_window,
+                        stress_test=opts.rollback_stress,
+                        video_backend=eff_bb_gfx,
+                        internal_resolution=eff_bb_ir,
+                        aspect_ratio=bb_ar if bb_ar is not None else 5,
+                        start_fullscreen=eff_bb_fs,
+                    )
+                    ticket_path = Path(tmp_ctx.name) / "brawlback-ticket.json"
+                    ticket_path.write_text(
+                        json.dumps(ticket, indent=2, allow_nan=False), encoding="utf-8"
+                    )
+                    launch_cmd = [
+                        str(install.dolphin_exe),
+                        "-u",
+                        str(tmp_user),
+                        f"--brawlback-ticket={ticket_path}",
+                    ]
+                elif is_active_rb and install.kind == "brawl_online":
+                    h1, h2 = _alloc_distinct_loopback_ports(socket.SOCK_STREAM, 2)
+                    u1_udp, u2_udp = _alloc_distinct_loopback_ports(socket.SOCK_DGRAM, 2)
+                    bo_ports = (h1, h2, u1_udp, u2_udp)
+                    log(
+                        f"Step 1/4: Preparing Brawl Online Active Rollback session "
+                        f"(P1 + headless localhost P2, delay={rb_delay}f, "
+                        f"RollbackPresentPacing={'On' if eff_bo_pacing else 'Off'}, stage: {preset.label}{ov_msg})..."
+                    )
+                    tmp_u1 = Path(tmp_ctx.name) / "UserP1"
+                    tmp_u2 = Path(tmp_ctx.name) / "UserP2"
+                    prepare_isolated_user_dir(
+                        install.user_dir,
+                        tmp_u1,
+                        launcher_dol=install.launcher_dol,
+                        brawl_iso=install.brawl_iso,
+                        sd_raw=install.sd_raw,
+                        stage_preset=preset.key,
+                        use_real_adapter=True,
+                        auto_boot=opts.auto_boot,
+                        suppress_pause=opts.suppress_pause,
+                        overrides=opts.overrides,
+                        allow_brawl_online_keys=True,
+                    )
+                    p2_overrides = SettingOverrides(
+                        gfx_backend="Null",
+                        display_mode="windowed",
+                        audio_backend="No Audio Output",
+                    )
+                    prepare_isolated_user_dir(
+                        install.user_dir,
+                        tmp_u2,
+                        launcher_dol=install.launcher_dol,
+                        brawl_iso=install.brawl_iso,
+                        sd_raw=install.sd_raw,
+                        stage_preset=preset.key,
+                        use_real_adapter=False,
+                        auto_boot=opts.auto_boot,
+                        suppress_pause=opts.suppress_pause,
+                        overrides=p2_overrides,
+                        copy_caches=False,
+                        allow_brawl_online_keys=True,
+                    )
+                    launch_cmd = [
+                        str(install.dolphin_exe),
+                        "-u",
+                        str(tmp_u1),
+                        "-b",
+                        "--harness-port",
+                        str(h1),
+                        "-e",
+                        str(install.launcher_dol),
+                    ]
+                    peer_cmd = [
+                        str(install.dolphin_exe),
+                        "-u",
+                        str(tmp_u2),
+                        "-b",
+                        "--harness-port",
+                        str(h2),
+                        "-e",
+                        str(install.launcher_dol),
+                    ]
+                    peer_env = dict(os.environ)
+                    peer_env["SDL_JOYSTICK_HIDAPI_GAMECUBE"] = "0"
+                    peer_env["SDL_JOYSTICK_HIDAPI"] = "0"
+                else:
+                    log(
+                        f"Step 1/4: Preparing isolated Dolphin User directory "
+                        f"(stage: {preset.label}, read-only sd.raw{ov_msg})..."
+                    )
+                    tmp_user = Path(tmp_ctx.name) / "User"
+                    prepare_isolated_user_dir(
+                        install.user_dir,
+                        tmp_user,
+                        launcher_dol=install.launcher_dol,
+                        brawl_iso=install.brawl_iso,
+                        sd_raw=install.sd_raw,
+                        stage_preset=preset.key,
+                        use_real_adapter=True,
+                        auto_boot=opts.auto_boot,
+                        suppress_pause=opts.suppress_pause,
+                        gfx_backend=bb_gfx,
+                        fullscreen=bb_fs,
+                        internal_resolution=bb_ir,
+                        aspect_ratio=bb_ar,
+                        overrides=opts.overrides,
+                        allow_brawl_online_keys=(install.kind == "brawl_online"),
+                    )
+                    launch_cmd = [
+                        str(install.dolphin_exe),
+                        "-u",
+                        str(tmp_user),
+                        "-b",
+                        "-e",
+                        str(install.launcher_dol),
+                    ]
         except BaseException:
+            if bb_rendezvous is not None:
+                bb_rendezvous.stop()
             tmp_ctx.cleanup()
             raise
 
@@ -963,9 +1926,14 @@ def run_lag_test(
                 emu_name = "Brawlback Dolphin"
             else:
                 emu_name = "Project+ Dolphin"
-            boot_hint = "~8s" if is_emissary else "~5s"
+            boot_hint = "~8s" if (is_emissary or is_active_rb) else "~5s"
+            rb_note = (
+                f"\n  Active Rollback mode: wait for 'Active Rollback LIVE' (~8-10s) before pressing the adapter button."
+                if is_active_rb
+                else ""
+            )
             log(
-                f"Step 3/4: Launching {emu_name}.\n"
+                f"Step 3/4: Launching {emu_name}.{rb_note}\n"
                 f"  1. Wait {boot_hint} for the solid white screen, then ~6s for the boot-rumble handshake\n"
                 "     and adapter init sequence to finish (screen may toggle black/white during init).\n"
                 "  2. Hold the back of the adapter (photodiode hole) against the vertical center of\n"
@@ -976,10 +1944,155 @@ def run_lag_test(
                 f"  5. Close {emu_name} to collect results and generate your JSON + HTML report."
             )
             proc = subprocess.Popen(launch_cmd, cwd=launch_cwd, env=launch_env)
+            proc_peer: subprocess.Popen[bytes] | None = None
+            rb_stop = threading.Event()
+            rb_thread: threading.Thread | None = None
             pm_rec: PresentMonRecorder | None = None
             try:
+                if peer_cmd is not None and bo_ports is not None:
+                    peer_kwargs: dict[str, Any] = {
+                        "env": peer_env,
+                        "stdout": subprocess.DEVNULL,
+                        "stderr": subprocess.DEVNULL,
+                    }
+                    if os.name == "nt" and hasattr(subprocess, "STARTUPINFO"):
+                        si = subprocess.STARTUPINFO()
+                        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+                        si.wShowWindow = 7  # SW_SHOWMINNOACTIVE
+                        peer_kwargs["startupinfo"] = si
+                    proc_peer = subprocess.Popen(peer_cmd, **peer_kwargs)
+                    h1, h2, u1_udp, u2_udp = bo_ports
+
+                    def _coord_bo_gprb() -> None:
+                        try:
+                            for hp in (h1, h2):
+                                dead = time.monotonic() + 14.0
+                                ready_h = False
+                                while not rb_stop.is_set() and time.monotonic() < dead:
+                                    if proc.poll() is not None or (
+                                        proc_peer is not None and proc_peer.poll() is not None
+                                    ):
+                                        return
+                                    try:
+                                        reply = _brawl_online_harness_rpc(hp, {"cmd": "status"}, timeout=1.0)
+                                        if reply.get("ok") is True:
+                                            ready_h = True
+                                            break
+                                    except (OSError, ValueError):
+                                        time.sleep(0.2)
+                                if not ready_h:
+                                    log("  Warning: Brawl Online harness port did not respond; rollback not armed.")
+                                    with rb_lock:
+                                        if rollback_session is not None:
+                                            rollback_session["status_detail"] = "Harness port timeout."
+                                    return
+                            r1 = _brawl_online_harness_rpc(
+                                h1,
+                                {
+                                    "cmd": "gprb_connect",
+                                    "role": "host",
+                                    "port": u1_udp,
+                                    "host": "127.0.0.1",
+                                    "remote_port": u2_udp,
+                                    "delay": rb_delay,
+                                },
+                                timeout=3.0,
+                            )
+                            r2 = _brawl_online_harness_rpc(
+                                h2,
+                                {
+                                    "cmd": "gprb_connect",
+                                    "role": "join",
+                                    "port": u2_udp,
+                                    "host": "127.0.0.1",
+                                    "remote_port": u1_udp,
+                                    "delay": rb_delay,
+                                },
+                                timeout=3.0,
+                            )
+                            if r1.get("ok") is not True or r2.get("ok") is not True:
+                                err_msg = str(r1.get("error") or r2.get("error") or "unknown error")
+                                log(f"  Warning: Brawl Online gprb_connect failed ({err_msg}); rollback not armed.")
+                                with rb_lock:
+                                    if rollback_session is not None:
+                                        rollback_session["status_detail"] = f"gprb_connect rejected: {err_msg}"
+                                return
+                            log(f"  Brawl Online localhost peer connected (delay={rb_delay}f); waiting for match start barrier...")
+                            dead = time.monotonic() + 25.0
+                            while not rb_stop.is_set() and time.monotonic() < dead:
+                                if proc.poll() is not None or (
+                                    proc_peer is not None and proc_peer.poll() is not None
+                                ):
+                                    return
+                                try:
+                                    resp = _brawl_online_harness_rpc(h1, {"cmd": "gprb_status"}, timeout=2.0)
+                                    res = resp.get("result", {}) if resp.get("ok") is True else {}
+                                except (OSError, ValueError):
+                                    time.sleep(0.4)
+                                    continue
+                                if isinstance(res, dict) and res.get("phase") == "running":
+                                    with rb_lock:
+                                        if rollback_session is not None:
+                                            rollback_session["verified_running"] = True
+                                            rollback_session["region_ranges"] = _safe_bounded_int(
+                                                res.get("region_ranges"), 0, 0, 100000
+                                            )
+                                            rollback_session["status_detail"] = (
+                                                f"Verified live Gprb::Session running (delay={rb_delay}f, "
+                                                f"PadsHostDecoded active, RollbackPresentPacing={'On' if eff_bo_pacing else 'Off'})."
+                                            )
+                                    log(
+                                        f"  Active Rollback LIVE: Brawl Online Gprb::Session running "
+                                        f"(delay={rb_delay}f, PadsHostDecoded active, "
+                                        f"RollbackPresentPacing={'On' if eff_bo_pacing else 'Off'})."
+                                    )
+                                    return
+                                time.sleep(0.4)
+                            with rb_lock:
+                                if rollback_session is not None and not rollback_session.get("verified_running"):
+                                    rollback_session["status_detail"] = (
+                                        "Gprb::Session connected; did not reach 'running' within 25s."
+                                    )
+                        except Exception as exc:
+                            log(f"  Warning: Brawl Online rollback coordinator error: {exc}")
+
+                    rb_thread = threading.Thread(target=_coord_bo_gprb, name="pplus-bo-gprb", daemon=True)
+                    rb_thread.start()
+                elif bb_log_path is not None and is_active_rb:
+
+                    def _watch_bb_gekkonet() -> None:
+                        dead = time.monotonic() + 20.0
+                        while not rb_stop.is_set() and time.monotonic() < dead:
+                            if proc.poll() is not None:
+                                return
+                            if bb_log_path is not None and bb_log_path.is_file():
+                                try:
+                                    txt = bb_log_path.read_text(encoding="utf-8", errors="replace")
+                                except OSError:
+                                    txt = ""
+                                if "GekkoNet: Started project-plus" in txt:
+                                    with rb_lock:
+                                        if rollback_session is not None:
+                                            rollback_session["verified_running"] = True
+                                            rollback_session["status_detail"] = (
+                                                f"Verified live Brawlback GekkoNet UDP session "
+                                                f"(delay={rb_delay}f, rollback_window={rb_window}f, vi_begin_field)."
+                                            )
+                                    log(
+                                        f"  Active Rollback LIVE: Brawlback GekkoNet session running "
+                                        f"(delay={rb_delay}f, rollback_window={rb_window}f, vi_begin_field)."
+                                    )
+                                    return
+                            time.sleep(0.4)
+
+                    rb_thread = threading.Thread(target=_watch_bb_gekkonet, name="pplus-bb-watch", daemon=True)
+                    rb_thread.start()
+
                 if opts.enable_presentmon:
-                    pm_rec = PresentMonRecorder(presentmon_exe=opts.presentmon_exe, skip_initial_seconds=5.0)
+                    pm_rec = PresentMonRecorder(
+                        presentmon_exe=opts.presentmon_exe,
+                        skip_initial_seconds=8.0 if is_active_rb else 5.0,
+                    )
                     started = pm_rec.start(proc.pid)
                     if started or opts.presentmon_exe is not None or pm_rec.exe is not None:
                         log(f"  Telemetry: {pm_rec.status_message}")
@@ -996,17 +2109,42 @@ def run_lag_test(
                         proc.wait(timeout=10)
                 raise
             finally:
+                rb_stop.set()
+                if proc_peer is not None:
+                    try:
+                        if proc_peer.poll() is None:
+                            proc_peer.terminate()
+                            try:
+                                proc_peer.wait(timeout=5)
+                            except subprocess.TimeoutExpired:
+                                proc_peer.kill()
+                                try:
+                                    proc_peer.wait(timeout=5)
+                                except subprocess.TimeoutExpired:
+                                    pass
+                    except OSError:
+                        pass
+                if rb_thread is not None and rb_thread.is_alive():
+                    try:
+                        rb_thread.join(timeout=3.5)
+                    except RuntimeError:
+                        pass
                 if pm_rec is not None:
-                    present_telemetry = pm_rec.stop_and_parse()
-                    if present_telemetry is not None:
-                        log(
-                            f"  PresentMon: {present_telemetry.primary_present_mode or 'n/a'} | "
-                            f"{present_telemetry.avg_fps:.1f} FPS (1% low {present_telemetry.fps_1pct_low:.1f}) | "
-                            f"p99 {present_telemetry.frame_time_p99_ms:.2f} ms"
-                        )
+                    try:
+                        present_telemetry = pm_rec.stop_and_parse()
+                        if present_telemetry is not None:
+                            log(
+                                f"  PresentMon: {present_telemetry.primary_present_mode or 'n/a'} | "
+                                f"{present_telemetry.avg_fps:.1f} FPS (1% low {present_telemetry.fps_1pct_low:.1f}) | "
+                                f"p99 {present_telemetry.frame_time_p99_ms:.2f} ms"
+                            )
+                    except Exception as exc:
+                        log(f"  Warning: PresentMon teardown error ({exc}).")
         else:
             log("Step 3/4: Skipping emulator launch (mock/dry-run mode).")
     finally:
+        if bb_rendezvous is not None:
+            bb_rendezvous.stop()
         if tmp_ctx is not None:
             try:
                 tmp_ctx.cleanup()
@@ -1030,6 +2168,19 @@ def run_lag_test(
             time.sleep(0.4)
 
     assert capture is not None
+    if opts.mock_adapter and is_active_rb:
+        # Shift synthetic offline ticks directly in the capture so saved JSON roundtrips
+        # cleanly through analyze, GUI import, and HTML regeneration (including delay=0 on
+        # Brawl Online where PadsHostDecoded removes 1f relative to offline P+).
+        net_frames = rb_delay - (1 if install.kind == "brawl_online" else 0)
+        if net_frames != 0:
+            shifted_runs: list[list[int]] = []
+            for run_info, measures in zip(capture.runs, capture.measures_by_run):
+                tick_ms = max(run_info.microseconds_between_adc_reads, 1) / 1000.0
+                tick_delta = int(round((net_frames * FRAME_MS) / tick_ms))
+                shifted_runs.append([max(1, int(m) + tick_delta) for m in measures])
+            capture.measures_by_run = shifted_runs
+
     if install.kind == "brawl_online":
         target_label = f"Brawl Online Dolphin {install.version}".strip()
     elif install.kind == "brawlback":
@@ -1039,11 +2190,23 @@ def run_lag_test(
     else:
         target_label = "Project+ Dolphin"
 
+    with rb_lock:
+        rb_snapshot = dict(rollback_session) if isinstance(rollback_session, dict) else None
+
     extra_notes: list[str] = [
         f"Stage preset: {preset.label} (stage {preset.stage_id:#04x}, ASL {preset.asl_mask:#06x})."
     ]
+    if overrides_summary:
+        ov_text = ", ".join(f"{k}={v}" for k, v in overrides_summary.items())
+        extra_notes.append(f"Isolated per-run setting overrides applied (saved config untouched): {ov_text}.")
+    if rb_snapshot is not None:
+        extra_notes.append(
+            f"Active Rollback mode ({rb_snapshot['engine_label']}): "
+            f"delay={rb_delay}f | {rb_snapshot.get('status_detail', '')}"
+        )
     if opts.mock_adapter:
         extra_notes.append("Mock adapter capture (offline dry-run).")
+
     report = build_report_from_capture(
         capture,
         audit,
@@ -1054,6 +2217,8 @@ def run_lag_test(
         include_online_projections=(install.kind in ("brawl_online", "brawlback", "emissary_recomp")),
         stage_label=preset.label,
         present_telemetry=present_telemetry,
+        overrides_applied=overrides_summary,
+        rollback_session=rb_snapshot,
         extra_notes=extra_notes,
     )
 

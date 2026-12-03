@@ -40,6 +40,213 @@ MELEE_CRT_REFERENCE_MS = 58.2
 # pad-thread queue relative to Melee on console; configurable via --crt-reference-ms).
 PPLUS_CRT_REFERENCE_ESTIMATE_MS = round(MELEE_CRT_REFERENCE_MS + FRAME_MS, 1)
 
+# CRT-parity setup grade bands anchored to a 0f baseline on Melee CRT (58.2 ms).
+# For Project+ (74.9 ms) or custom Wii+CRT references, thresholds shift by
+# (crt_reference_ms - MELEE_CRT_REFERENCE_MS) unless host-decoded online mode
+# already bypassed Brawl's +1f offline async pad queue.
+_GRADE_BANDS: tuple[tuple[float, str, str, str], ...] = (
+    (11.0, "X", "#c084fc", "Below physical floor - check sensor placement and refresh calibration."),
+    (15.5, "SSS", "#22d3ee", "Approaches theoretical perfection."),
+    (18.0, "SS", "#38bdf8", "Elite low-latency setup."),
+    (21.0, "S+", "#34d399", "Tournament-grade; comfortably ahead of Console + CRT even at 2f delay."),
+    (24.0, "S", "#4ade80", "Faster than Console + CRT even with 2f online delay."),
+    (26.5, "A+", "#86efac", "Matches Console + CRT timing at 2f online delay."),
+    (29.0, "A", "#a3e635", "Very close to Console + CRT parity."),
+    (32.0, "B+", "#fde047", "Slightly slower than CRT parity at 2f delay; small tuning gains available."),
+    (35.0, "B", "#facc15", "Solid setup with ~3-8 ms of reclaimable latency."),
+    (38.0, "B-", "#fbbf24", "Moderate extra latency; review graphics and fullscreen settings."),
+    (43.0, "C+", "#fb923c", "Noticeable extra latency; check Setup Audit warnings."),
+    (49.0, "C", "#f97316", "High latency; check VSync, exclusive fullscreen, backend, and monitor mode."),
+    (55.0, "C-", "#f87171", "Very high latency; major display or OS compositor bottleneck."),
+    (float("inf"), "F", "#ef4444", "Severe input lag; fix display and emulator setup before competitive play."),
+)
+
+
+@dataclass
+class SetupGrade:
+    """CRT-parity letter grade (X / SSS through F) and actionable tuning advice."""
+
+    grade: str
+    color: str
+    summary: str
+    measured_avg80_ms: float
+    base_0f_ms: float
+    grade_score_ms: float
+    crt_reference_ms: float
+    measured_delay_frames: int
+    host_decode_active: bool
+    recommended_crt_delay_frames: int
+    projected_at_recommended_delay_ms: float
+    delta_at_recommended_delay_ms: float
+    delta_at_2f_ms: float
+    tuning_direction: str  # "deoptimize_to_crt" | "at_crt_parity" | "optimize_lower" | "check_calibration"
+    tuning_tips: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def _reject_non_finite_json(val: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant not allowed: {val}")
+
+
+def _safe_bounded_int(raw: Any, default: int = 0, lo: int = 0, hi: int = 60) -> int:
+    if isinstance(raw, bool) or raw is None:
+        return default
+    if isinstance(raw, float) and (not math.isfinite(raw) or not raw.is_integer()):
+        return default
+    try:
+        v = int(raw)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return max(lo, min(hi, v))
+
+
+def compute_setup_grade(
+    analysis: RunAnalysis,
+    *,
+    crt_reference_ms: float = PPLUS_CRT_REFERENCE_ESTIMATE_MS,
+    measured_delay_frames: int = 0,
+    host_decode_active: bool = False,
+    refresh_hz: int = 60,
+    vsync_enabled: bool | None = None,
+    gfx_backend: str = "",
+    audio_backend: str = "",
+    borderless_or_windowed: bool = False,
+    install_kind: str = "",
+) -> SetupGrade | None:
+    """Grade a photodiode run on the X / SSS..F scale and suggest CRT-parity tuning."""
+    if (
+        analysis.nb_measures <= 0
+        or not math.isfinite(analysis.average80_ms)
+        or analysis.average80_ms <= 0.0
+        or not math.isfinite(crt_reference_ms)
+        or crt_reference_ms <= 0.0
+    ):
+        return None
+
+    eff_delay = max(0, min(60, int(measured_delay_frames)))
+    # Normalize back to an equivalent 0f baseline for grading.
+    base_0f_ms = analysis.average80_ms - (eff_delay * FRAME_MS)
+
+    # Decouple the physical-floor "X" sanity check from arbitrary custom CRT baselines:
+    # offline Project+ includes Brawl's +1f async pad queue (+16.68 ms) unless Brawl Online
+    # host-decoded mode bypassed it during measurement.
+    is_pplus_offline = (
+        not host_decode_active
+        and install_kind in ("brawl_online", "brawlback", "emissary_recomp", "project_plus")
+    )
+    physical_floor_ms = 11.0 + (FRAME_MS if is_pplus_offline else 0.0)
+
+    # Shift SSS..F grade bands relative to the user's chosen CRT baseline.
+    # For host-decoded Brawl Online runs, anchor shift to P+ CRT (74.9 ms) since host-decode
+    # already removes the +1f pad queue while still respecting custom CRT references.
+    crt_shift = (
+        (crt_reference_ms - PPLUS_CRT_REFERENCE_ESTIMATE_MS)
+        if host_decode_active
+        else (crt_reference_ms - MELEE_CRT_REFERENCE_MS)
+    )
+    grade_score_ms = base_0f_ms - crt_shift
+
+    if base_0f_ms < physical_floor_ms:
+        _, grade, color, summary = _GRADE_BANDS[0]
+    else:
+        grade = "F"
+        color = "#ef4444"
+        summary = _GRADE_BANDS[-1][3]
+        for upper, g_label, g_color, g_desc in _GRADE_BANDS[1:]:
+            if grade_score_ms < upper:
+                grade, color, summary = g_label, g_color, g_desc
+                break
+
+    # Compute the integer frame delay that brings this setup closest to Console + CRT.
+    raw_headroom_frames = (crt_reference_ms - base_0f_ms) / FRAME_MS
+    recommended_delay = max(0, int(round(raw_headroom_frames)))
+    proj_rec_ms = base_0f_ms + recommended_delay * FRAME_MS
+    delta_rec_ms = proj_rec_ms - crt_reference_ms
+    delta_2f_ms = (base_0f_ms + 2.0 * FRAME_MS) - crt_reference_ms
+
+    spread_10_90 = max(0.0, analysis.quantile90_ms - analysis.quantile10_ms)
+    tips: list[str] = []
+    if grade == "X":
+        direction = "check_calibration"
+        tips.append(
+            "Measured latency is faster than the physical floor for a center-screen photodiode test. "
+            "Verify the sensor was held at vertical screen center (not the top edge) and confirm your monitor refresh rate."
+        )
+    elif delta_2f_ms < -2.5:
+        direction = "deoptimize_to_crt"
+        tips.append(
+            f"At 2f delay ({base_0f_ms + 2.0 * FRAME_MS:.1f} ms), this setup is {-delta_2f_ms:.1f} ms faster than "
+            f"Console + CRT ({crt_reference_ms:.1f} ms). Use {recommended_delay}f delay ({proj_rec_ms:.1f} ms, "
+            f"{delta_rec_ms:+.1f} ms vs CRT) to match console timing."
+        )
+        if vsync_enabled is False or spread_10_90 > 19.0:
+            tips.append(
+                "To tighten frame-to-frame consistency while moving closer to CRT timing, try turning VSync ON "
+                "(adds ~half a refresh cycle and tightens 10%-90% spread toward ~16.7 ms)."
+            )
+        if install_kind in ("brawl_online", "emissary_recomp") and not host_decode_active:
+            tips.append(
+                "Note: Brawl Online's GC PadsHostDecoded saves up to 1 additional frame online, so online matches "
+                "can absorb +1 extra frame of delay (or RollbackPresentPacing ON) while still beating CRT."
+            )
+    elif abs(delta_2f_ms) <= 2.5:
+        direction = "at_crt_parity"
+        tips.append(
+            f"At 2f delay ({base_0f_ms + 2.0 * FRAME_MS:.1f} ms), this setup sits right at Console + CRT parity "
+            f"({delta_2f_ms:+.1f} ms vs {crt_reference_ms:.1f} ms)."
+        )
+        if vsync_enabled is False and spread_10_90 > 20.0:
+            tips.append(
+                "If you prefer tighter timing consistency over raw minimum latency, compare VSync ON vs OFF "
+                "in the Per-Run Tuning Overrides panel."
+            )
+    else:
+        direction = "optimize_lower"
+        tips.append(
+            f"At 2f delay ({base_0f_ms + 2.0 * FRAME_MS:.1f} ms), this setup is +{delta_2f_ms:.1f} ms slower than "
+            f"Console + CRT ({crt_reference_ms:.1f} ms). Target {recommended_delay}f delay or reclaim system latency below."
+        )
+        if vsync_enabled is True:
+            tips.append("Disable VSync in the emulator (reclaims ~half a display refresh cycle).")
+        if borderless_or_windowed:
+            tips.append(
+                "Switch to Exclusive Fullscreen and disable Windows Fullscreen Optimizations on the emulator .exe "
+                "(often saves 3-4 ms on Windows)."
+            )
+        if gfx_backend and "vulkan" not in gfx_backend.lower():
+            tips.append(
+                f"Currently using {gfx_backend}; test Vulkan in Per-Run Overrides (generally lowest latency on modern GPUs)."
+            )
+        if audio_backend and audio_backend.lower() != "wasapi" and install_kind != "emissary_recomp":
+            tips.append("Switch Audio Backend to WASAPI Exclusive (saves 2-3 frames of audio latency vs Cubeb).")
+        if refresh_hz < 120:
+            tips.append(
+                f"Display is running at {refresh_hz} Hz; verify Windows Display Settings is at your monitor's maximum refresh rate."
+            )
+        tips.append(
+            "Check monitor OSD: enable Instant Mode / Low-Latency / Game Mode and set AMA/Overdrive to High."
+        )
+
+    return SetupGrade(
+        grade=grade,
+        color=color,
+        summary=summary,
+        measured_avg80_ms=round(analysis.average80_ms, 2),
+        base_0f_ms=round(base_0f_ms, 2),
+        grade_score_ms=round(grade_score_ms, 2),
+        crt_reference_ms=round(crt_reference_ms, 2),
+        measured_delay_frames=eff_delay,
+        host_decode_active=bool(host_decode_active),
+        recommended_crt_delay_frames=recommended_delay,
+        projected_at_recommended_delay_ms=round(proj_rec_ms, 2),
+        delta_at_recommended_delay_ms=round(delta_rec_ms, 2),
+        delta_at_2f_ms=round(delta_2f_ms, 2),
+        tuning_direction=direction,
+        tuning_tips=tips,
+    )
+
 
 def adc_to_nits(adc_reading: float, photo_config_id: int, board_revision_bcd: int) -> float:
     """Convert a 12-bit photodiode ADC sample to approximate luminance in nits.
@@ -97,6 +304,7 @@ def compute_diagnostics(
     breakdown: LagBreakdown | None,
     *,
     crt_reference_ms: float = PPLUS_CRT_REFERENCE_ESTIMATE_MS,
+    is_active_rollback: bool = False,
 ) -> list[dict[str, str]]:
     """Produce physical sanity diagnostics matching Lossless Adapter test heuristics."""
     diags: list[dict[str, str]] = []
@@ -110,6 +318,7 @@ def compute_diagnostics(
         )
         return diags
 
+    avg_noun = "Measured active-rollback average" if is_active_rollback else "Offline average"
     if crt_reference_ms > 0.0:
         headroom_frames = (crt_reference_ms - analysis.average80_ms) / FRAME_MS
         if headroom_frames >= 1.5:
@@ -118,7 +327,7 @@ def compute_diagnostics(
                     "severity": "pass",
                     "title": f"CRT headroom: {headroom_frames:+.2f} frames",
                     "detail": (
-                        f"Offline average ({analysis.average80_ms:.2f} ms) is "
+                        f"{avg_noun} ({analysis.average80_ms:.2f} ms) is "
                         f"{crt_reference_ms - analysis.average80_ms:.2f} ms faster than the "
                         f"{crt_reference_ms:.1f} ms CRT baseline."
                     ),
@@ -130,7 +339,7 @@ def compute_diagnostics(
                     "severity": "info",
                     "title": f"CRT headroom: {headroom_frames:+.2f} frames",
                     "detail": (
-                        f"Offline average ({analysis.average80_ms:.2f} ms) is close to the "
+                        f"{avg_noun} ({analysis.average80_ms:.2f} ms) is close to the "
                         f"{crt_reference_ms:.1f} ms CRT baseline; check Setup Audit items to reclaim latency."
                     ),
                 }
@@ -141,7 +350,7 @@ def compute_diagnostics(
                     "severity": "warn",
                     "title": f"Slower than CRT baseline ({headroom_frames:+.2f} frames)",
                     "detail": (
-                        f"Offline average ({analysis.average80_ms:.2f} ms) exceeds the "
+                        f"{avg_noun} ({analysis.average80_ms:.2f} ms) exceeds the "
                         f"{crt_reference_ms:.1f} ms CRT baseline by {analysis.average80_ms - crt_reference_ms:.2f} ms."
                     ),
                 }
@@ -156,14 +365,76 @@ def compute_diagnostics(
             }
         )
 
-    if 0.0 < analysis.polling_rate_hz < 900.0:
+    if analysis.polling_rate_hz >= 960.0:
+        diags.append(
+            {
+                "severity": "pass",
+                "title": f"USB polling rate healthy ({analysis.polling_rate_hz:.1f} Hz)",
+                "detail": "Adapter is polling at full native 1000 Hz speed (~0.5 ms average USB latency).",
+            }
+        )
+    elif analysis.polling_rate_hz >= 900.0:
+        diags.append(
+            {
+                "severity": "info",
+                "title": f"USB polling rate slightly under 1000 Hz ({analysis.polling_rate_hz:.1f} Hz)",
+                "detail": "Normal on some USB hubs or extension cables. Plug directly into a rear motherboard port for peak stability.",
+            }
+        )
+    elif 450.0 <= analysis.polling_rate_hz <= 550.0:
+        diags.append(
+            {
+                "severity": "warn",
+                "title": f"USB polling rate capped near ~500 Hz ({analysis.polling_rate_hz:.1f} Hz)",
+                "detail": (
+                    "Common quirk on certain AMD Ryzen motherboard USB controllers. "
+                    "Try a different rear motherboard USB port (CPU-direct vs chipset) and re-test."
+                ),
+            }
+        )
+    elif 200.0 <= analysis.polling_rate_hz <= 300.0:
+        diags.append(
+            {
+                "severity": "warn",
+                "title": f"USB polling rate capped near ~250 Hz ({analysis.polling_rate_hz:.1f} Hz)",
+                "detail": (
+                    "Matches HIDUSBF bInterval=4 or default Windows HID polling. "
+                    "Verify the Zadig WinUSB driver is bound or set HIDUSBF to 1000 Hz (bInterval=1)."
+                ),
+            }
+        )
+    elif analysis.polling_rate_hz > 0.0:
         diags.append(
             {
                 "severity": "warn",
                 "title": f"USB polling rate below 1000 Hz ({analysis.polling_rate_hz:.1f} Hz)",
-                "detail": "Check USB port, Zadig/WinUSB driver, and USB hub latency.",
+                "detail": "Check rear motherboard USB port, Zadig/WinUSB driver, and remove unpowered USB hubs.",
             }
         )
+
+    spread_10_90 = max(0.0, analysis.quantile90_ms - analysis.quantile10_ms)
+    if analysis.nb_measures >= 20:
+        expected_vsync_off = FRAME_MS + (breakdown.display_scanout_ms if breakdown is not None else 8.33)
+        if spread_10_90 > max(26.0, expected_vsync_off + 6.0):
+            diags.append(
+                {
+                    "severity": "warn",
+                    "title": f"Wide 10%-90% latency spread ({spread_10_90:.2f} ms)",
+                    "detail": (
+                        f"Timing variance is larger than expected (~{FRAME_MS:.1f} ms with VSync On, "
+                        f"~{expected_vsync_off:.1f} ms with VSync Off). Check for background frame drops, "
+                        "DWM composition, or inconsistent GPU load."
+                    ),
+                }
+            )
+        elif spread_10_90 <= 18.0:
+            diags.append(
+                {
+                    "severity": "pass",
+                    "title": f"Tight 10%-90% latency spread ({spread_10_90:.2f} ms)",
+                    "detail": "Consistent frame delivery near the theoretical 1-frame (16.7 ms) quantization window.",
+                }
+            )
 
     if breakdown is not None:
         if breakdown.unattributed_system_ms < -1.0:
@@ -208,7 +479,12 @@ def compute_diagnostics(
                     {
                         "severity": "info",
                         "title": "Slow upper-tail luminance rise (60% to 80%)",
-                        "detail": "Panel brightness climbs quickly to 60% then settles more slowly (common on some LCD overdrive/VA panels).",
+                        "detail": (
+                            "Panel brightness climbs quickly to 60% then settles more slowly - common with "
+                            "backlight strobing (such as Zowie DyAc / BFI, which produces stepped waveforms "
+                            "without invalidating the 80% average) or aggressive LCD/VA overdrive. Turn DyAc "
+                            "Off for smooth rise curves, and keep Instant Mode On + AMA High/Premium."
+                        ),
                     }
                 )
             if analysis.response_0_80_ms > 4.0 * half_refresh:
@@ -330,6 +606,9 @@ class FullLagReport:
     waveforms_nits: list[list[float]] = field(default_factory=list)
     diagnostics: list[dict[str, str]] = field(default_factory=list)
     present_telemetry: dict[str, Any] | None = None
+    setup_grade: SetupGrade | None = None
+    overrides_applied: dict[str, Any] = field(default_factory=dict)
+    rollback_session: dict[str, Any] | None = None
     notes: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
@@ -347,6 +626,9 @@ class FullLagReport:
             "waveforms_nits": self.waveforms_nits,
             "diagnostics": self.diagnostics,
             "present_telemetry": self.present_telemetry,
+            "setup_grade": self.setup_grade.to_dict() if self.setup_grade else None,
+            "overrides_applied": self.overrides_applied,
+            "rollback_session": self.rollback_session,
             "notes": self.notes,
         }
 
@@ -434,13 +716,15 @@ def compute_breakdown(
     analysis: RunAnalysis,
     *,
     refresh_hz: int = 60,
+    measured_active_delay_frames: int = 0,
 ) -> LagBreakdown:
     """Break measured average latency into known physical/emulation components."""
     eff_refresh = max(refresh_hz, 1)
     eff_poll = analysis.polling_rate_hz if analysis.polling_rate_hz > 1.0 else 1000.0
     scanout_ms = 500.0 / eff_refresh
     usb_poll_ms = 500.0 / eff_poll
-    delay_ms = analysis.added_delay_frames * FRAME_MS
+    total_delay_frames = max(0, int(analysis.added_delay_frames)) + max(0, int(measured_active_delay_frames))
+    delay_ms = total_delay_frames * FRAME_MS
     attributable = (
         GAME_QUANTIZATION_AVG_MS
         + scanout_ms
@@ -632,7 +916,12 @@ def load_capture_json(path: Path) -> tuple[AdapterCapture, dict[str, Any]]:
 
     Returns ``(AdapterCapture, metadata_dict)``.
     """
-    raw = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    raw = json.loads(
+        path.read_text(encoding="utf-8", errors="replace"),
+        parse_constant=_reject_non_finite_json,
+    )
+    if not isinstance(raw, dict):
+        raise ValueError(f"Expected JSON object in {path}")
 
     # Native pplus-lag-test JSON format
     if "capture" in raw and isinstance(raw["capture"], dict):
@@ -813,6 +1102,59 @@ def render_html_report(report: FullLagReport) -> str:
         else None
     )
 
+    rb = report.rollback_session if isinstance(report.rollback_session, dict) else None
+    is_active_rb = bool(rb and rb.get("mode") == "active_rollback")
+    rb_delay_int = _safe_bounded_int(rb.get("delay_frames") if rb else 0, 0, 0, 60)
+    avg_card_label = (
+        f"Measured Active-Rollback Avg ({rb_delay_int}f, 80%)"
+        if is_active_rb
+        else "Measured Offline P+ Avg (80%)"
+    )
+
+    grade_html = ""
+    if report.setup_grade is not None:
+        g = report.setup_grade
+        g_col = g.color if (isinstance(g.color, str) and len(g.color) == 7 and g.color.startswith("#") and all(c in "0123456789abcdefABCDEF" for c in g.color[1:])) else "#22d3ee"
+        tips_li = "".join(f"<li>{esc(t)}</li>" for t in g.tuning_tips)
+        tips_block = f"<ul style='margin:8px 0 0;padding-left:18px;color:#cbd5e1;'>{tips_li}</ul>" if tips_li else ""
+        rec_sign = "+" if g.delta_at_recommended_delay_ms >= 0 else ""
+        grade_html = f"""
+        <div class="card" style="display:flex;gap:18px;align-items:flex-start;margin:18px 0;border-color:{g_col};">
+          <div style="min-width:86px;text-align:center;padding:10px 14px;border-radius:10px;background:#020617;border:2px solid {g_col};">
+            <div style="font-size:0.72rem;text-transform:uppercase;color:#94a3b8;letter-spacing:0.06em;">Grade</div>
+            <div style="font-size:2.2rem;font-weight:800;line-height:1.1;color:{g_col};">{esc(g.grade)}</div>
+          </div>
+          <div style="flex:1;">
+            <div style="font-weight:700;font-size:1.02rem;color:#f8fafc;">{esc(g.summary)}</div>
+            <div class="muted" style="margin-top:3px;">
+              0f Baseline: <code>{g.base_0f_ms:.2f} ms</code> |
+              Recommended CRT-Matching Delay: <code>{g.recommended_crt_delay_frames}f</code>
+              ({g.projected_at_recommended_delay_ms:.1f} ms, {rec_sign}{g.delta_at_recommended_delay_ms:.1f} ms vs {g.crt_reference_ms:.1f} ms CRT)
+            </div>
+            {tips_block}
+          </div>
+        </div>
+        """
+
+    meta_pills_html = ""
+    pills: list[str] = []
+    if is_active_rb and rb is not None:
+        eng_lbl = str(rb.get("engine_label") or rb.get("engine") or "Active Rollback")
+        status_suffix = (
+            " | Verified Live"
+            if rb.get("verified_running")
+            else (" | Mock Preview" if rb.get("mock_preview") else " | Unverified")
+        )
+        pills.append(
+            f"<span class='badge info'>ACTIVE ROLLBACK: {esc(eng_lbl)} | {rb_delay_int}f delay"
+            f"{esc(status_suffix)}</span>"
+        )
+    if report.overrides_applied:
+        ov_items = ", ".join(f"{k}={v}" for k, v in report.overrides_applied.items())
+        pills.append(f"<span class='badge ok'>PER-RUN OVERRIDES: {esc(ov_items)}</span>")
+    if pills:
+        meta_pills_html = f"<div style='display:flex;gap:8px;flex-wrap:wrap;margin:10px 0 4px;'>{''.join(pills)}</div>"
+
     summary_cards = ""
     if primary is not None:
         delta_crt = primary.average80_ms - report.crt_reference_ms
@@ -831,7 +1173,7 @@ def render_html_report(report: FullLagReport) -> str:
         summary_cards = f"""
         <div class="grid">
           <div class="card">
-            <div class="label">Measured Offline P+ Avg (80%)</div>
+            <div class="label">{esc(avg_card_label)}</div>
             <div class="big">{primary.average80_ms:.2f} ms</div>
             <div class="sub">Median {primary.median_ms:.2f} ms | n={primary.nb_measures} ({primary.outliers_excluded} outliers)</div>
           </div>
@@ -874,6 +1216,12 @@ def render_html_report(report: FullLagReport) -> str:
     breakdown_html = ""
     if report.breakdown is not None:
         b = report.breakdown
+        delay_row_html = (
+            f"<tr><td>Active Rollback / Added Input Delay</td><td>{b.added_delay_ms:.2f} ms</td>"
+            f"<td>{b.added_delay_ms / FRAME_MS:.1f}f configured delay</td></tr>"
+            if b.added_delay_ms > 0.0
+            else ""
+        )
         breakdown_html = f"""
         <h2>Latency Breakdown</h2>
         <table>
@@ -884,6 +1232,7 @@ def render_html_report(report: FullLagReport) -> str:
             <tr><td>Display Pixel Response (0% to 80%)</td><td>{b.pixel_response_ms:.2f} ms</td><td>Estimated from 10% / 60% / 80% thresholds</td></tr>
             <tr><td>Adapter USB Polling ({b.polling_rate_hz:.0f} Hz)</td><td>{b.usb_polling_ms:.2f} ms</td><td>500 / {b.polling_rate_hz:.0f} Hz</td></tr>
             <tr><td>GameCube Controller Overhead</td><td>{b.gcc_controller_ms:.2f} ms</td><td>Standard GCC wire baseline</td></tr>
+            {delay_row_html}
             <tr><td><strong>Unattributed System / Emulator / Display Processing</strong></td><td><strong>{b.unattributed_system_ms:+.2f} ms</strong></td><td>Measured total minus attributable budget</td></tr>
           </tbody>
         </table>
@@ -1075,6 +1424,8 @@ def render_html_report(report: FullLagReport) -> str:
   <div class="wrap">
     <h1>Project+ Lossless Adapter Lag Test Report</h1>
     <div class="muted">Target: {esc(report.target_emulator)} | Tool v{esc(report.tool_version)}</div>
+    {meta_pills_html}
+    {grade_html}
     {summary_cards}
     {diag_html}
     {quantile_rows}

@@ -49,7 +49,13 @@ from .payload import (
     resolve_stage_preset,
     write_rsbe01_ini,
 )
-from .runner import RunOptions, build_report_from_capture, run_lag_test
+from .runner import (
+    VALID_ROLLBACK_MODES,
+    RunOptions,
+    SettingOverrides,
+    build_report_from_capture,
+    run_lag_test,
+)
 
 
 def _print_audit(report: AuditReport) -> None:
@@ -281,6 +287,8 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
         target_label = "Project+ Dolphin"
 
     saved_pt = PresentTelemetrySummary.from_dict(raw_saved.get("present_telemetry")) if raw_saved else None
+    saved_overrides = raw_saved.get("overrides_applied") if isinstance(raw_saved.get("overrides_applied"), dict) else None
+    saved_rb = raw_saved.get("rollback_session") if isinstance(raw_saved.get("rollback_session"), dict) else None
 
     report = build_report_from_capture(
         capture,
@@ -293,6 +301,8 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
             eff_kind in ("brawl_online", "brawlback", "emissary_recomp") and not is_lam2
         ),
         present_telemetry=saved_pt,
+        overrides_applied=saved_overrides,
+        rollback_session=saved_rb,
     )
 
     if report.run_analyses:
@@ -303,6 +313,12 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
             f"median={p.median_ms:.2f} ms, resp(0->80%)={p.response_0_80_ms:.2f} ms, "
             f"n={p.nb_measures} (outliers={p.outliers_excluded}), poll={p.polling_rate_hz:.1f} Hz"
         )
+        if report.setup_grade is not None:
+            g = report.setup_grade
+            print(
+                f"  Grade: {g.grade} ({g.summary}) | Recommended CRT delay: {g.recommended_crt_delay_frames}f "
+                f"({g.projected_at_recommended_delay_ms:.1f} ms, {g.delta_at_recommended_delay_ms:+.1f} ms vs CRT)"
+            )
         print(
             f"  Quantiles: 1%={p.quantile1_ms:.2f} | 10%={p.quantile10_ms:.2f} | "
             f"50%={p.median_ms:.2f} | 90%={p.quantile90_ms:.2f} | 99%={p.quantile99_ms:.2f} ms"
@@ -326,6 +342,50 @@ def _cmd_run(args: argparse.Namespace) -> int:
     if not math.isfinite(crt_ms) or crt_ms <= 0.0:
         print(f"error: --crt-reference-ms must be a positive finite number, got {crt_ms!r}", file=sys.stderr)
         return 2
+    raw_ov: dict[str, object] = {}
+    if args.gfx_backend:
+        raw_ov["gfx_backend"] = args.gfx_backend
+    if args.display_mode:
+        raw_ov["display_mode"] = args.display_mode
+    if args.vsync:
+        if args.kind == "emissary_recomp":
+            raw_ov["vsync_mode"] = args.vsync
+        elif args.vsync in ("on", "off"):
+            raw_ov["vsync"] = args.vsync == "on"
+        else:
+            print(
+                f"error: --vsync {args.vsync!r} is only valid for emissary_recomp; use on or off for Dolphin.",
+                file=sys.stderr,
+            )
+            return 2
+    if args.internal_resolution is not None:
+        raw_ov["internal_resolution"] = args.internal_resolution
+    if args.immediate_xfb:
+        raw_ov["immediate_xfb"] = args.immediate_xfb == "on"
+    if args.early_xfb:
+        raw_ov["early_xfb"] = args.early_xfb == "on"
+    if args.rush_present:
+        raw_ov["rush_frame_presentation"] = args.rush_present == "on"
+    if args.smooth_early:
+        raw_ov["smooth_early_presentation"] = args.smooth_early == "on"
+    if args.rollback_pacing:
+        raw_ov["rollback_present_pacing"] = args.rollback_pacing == "on"
+    if args.audio_backend:
+        raw_ov["audio_backend"] = args.audio_backend
+    if args.interp_fps is not None:
+        raw_ov["frame_interpolation_fps"] = args.interp_fps
+    if args.interp_mode:
+        raw_ov["frame_interpolation_mode"] = args.interp_mode
+    if args.res_mult is not None:
+        raw_ov["resolution_multiplier"] = args.res_mult
+    if args.msaa is not None:
+        raw_ov["msaa"] = args.msaa
+    try:
+        overrides = SettingOverrides.from_dict(raw_ov, install_kind=args.kind) if raw_ov else None
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
     opts = RunOptions(
         dolphin_exe=Path(args.dolphin) if args.dolphin else None,
         launcher_dol=Path(args.launcher_dol) if args.launcher_dol else None,
@@ -346,14 +406,30 @@ def _cmd_run(args: argparse.Namespace) -> int:
         skip_dolphin_launch=args.mock,
         enable_presentmon=not args.no_presentmon,
         presentmon_exe=Path(args.presentmon) if args.presentmon else None,
+        overrides=overrides,
+        rollback_mode=args.rollback_mode,
+        rollback_delay_frames=args.rollback_delay,
+        rollback_window=args.rollback_window,
+        rollback_stress=args.rollback_stress,
     )
-    report, _, _ = run_lag_test(opts)
+    try:
+        report, _, _ = run_lag_test(opts)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     if report.run_analyses:
         p = report.run_analyses[report.primary_run_index]
+        grade_str = f" | Grade {report.setup_grade.grade}" if report.setup_grade else ""
         print(
-            f"\nResult: avg80 = {p.average80_ms:.2f} ms | median = {p.median_ms:.2f} ms | "
+            f"\nResult: avg80 = {p.average80_ms:.2f} ms{grade_str} | median = {p.median_ms:.2f} ms | "
             f"0->80% resp = {p.response_0_80_ms:.2f} ms | n = {p.nb_measures}"
         )
+        if report.setup_grade is not None:
+            g = report.setup_grade
+            print(
+                f"CRT Parity: Recommended delay {g.recommended_crt_delay_frames}f "
+                f"({g.projected_at_recommended_delay_ms:.1f} ms, {g.delta_at_recommended_delay_ms:+.1f} ms vs CRT)"
+            )
     return 0
 
 
@@ -542,6 +618,43 @@ def build_parser() -> argparse.ArgumentParser:
     )
     s_run.add_argument("--presentmon", default="", help="Optional path to Intel PresentMon CLI for ETW telemetry")
     s_run.add_argument("--no-presentmon", action="store_true", help="Disable optional PresentMon ETW sidecar")
+    s_run.add_argument(
+        "--rollback-mode",
+        choices=VALID_ROLLBACK_MODES,
+        default="offline",
+        help="Test mode: offline (0f baseline) or active_rollback (real Brawl Online / Brawlback rollback hooks)",
+    )
+    s_run.add_argument(
+        "--rollback-delay",
+        type=int,
+        default=2,
+        help="Local input delay frames (0..10) when --rollback-mode active_rollback (default: 2)",
+    )
+    s_run.add_argument(
+        "--rollback-window",
+        type=int,
+        default=5,
+        help="Brawlback rollback window frames (1..10) when --rollback-mode active_rollback (default: 5)",
+    )
+    s_run.add_argument(
+        "--rollback-stress",
+        action="store_true",
+        help="Enable Brawlback native stress rollbacks during active_rollback testing",
+    )
+    s_run.add_argument("--gfx-backend", default="", help="Isolated per-run graphics backend override (Vulkan, D3D, D3D12, OGL / vulkan, d3d12, auto)")
+    s_run.add_argument("--display-mode", choices=("exclusive", "borderless", "windowed"), default="", help="Isolated per-run display mode override")
+    s_run.add_argument("--vsync", choices=("on", "off", "auto", "mailbox"), default="", help="Isolated per-run VSync override")
+    s_run.add_argument("--internal-resolution", type=int, default=None, help="Isolated per-run Dolphin internal resolution override (0=Auto, 1..12)")
+    s_run.add_argument("--immediate-xfb", choices=("on", "off"), default="", help="Isolated per-run ImmediateXFBEnable override (Dolphin)")
+    s_run.add_argument("--early-xfb", choices=("on", "off"), default="", help="Isolated per-run EarlyXFBOutput override (Dolphin)")
+    s_run.add_argument("--rush-present", choices=("on", "off"), default="", help="Isolated per-run RushFramePresentation override (Brawl Online)")
+    s_run.add_argument("--smooth-early", choices=("on", "off"), default="", help="Isolated per-run SmoothEarlyPresentation override (Brawl Online)")
+    s_run.add_argument("--rollback-pacing", choices=("on", "off"), default="", help="Isolated per-run RollbackPresentPacing override (Brawl Online)")
+    s_run.add_argument("--audio-backend", default="", help="Isolated per-run Dolphin audio backend override (WASAPI, Cubeb)")
+    s_run.add_argument("--interp-fps", type=int, default=None, help="Isolated per-run EmissaryRecomp frame_interpolation_fps override (0, 60, 120, 144, 180, 240)")
+    s_run.add_argument("--interp-mode", choices=("predict", "interpolate"), default="", help="Isolated per-run EmissaryRecomp frame_interpolation_mode override")
+    s_run.add_argument("--res-mult", type=float, default=None, help="Isolated per-run EmissaryRecomp resolution_multiplier override (0.5..4.0)")
+    s_run.add_argument("--msaa", type=int, default=None, help="Isolated per-run EmissaryRecomp MSAA override (1, 2, 4, 8)")
     s_run.add_argument("--mock", action="store_true", help="Offline dry-run with synthetic adapter data (never opens USB)")
 
     s_bench = sub.add_parser(
