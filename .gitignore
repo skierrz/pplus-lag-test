@@ -7,6 +7,7 @@ dist/
 *.map
 *.exe
 *.dll
+*.spec
 
 # Game data and disc images are never committed
 *.iso

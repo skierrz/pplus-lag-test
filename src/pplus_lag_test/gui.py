@@ -76,7 +76,17 @@ from .usb_protocol import (
     MockAdapterClient,
 )
 
-STATIC_DIR = Path(__file__).resolve().parent / "static"
+def _resolve_static_dir() -> Path:
+    """Resolve the bundled ``static/`` web assets for both source and frozen PyInstaller builds."""
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        cand = Path(meipass) / "pplus_lag_test" / "static"
+        if cand.is_dir():
+            return cand
+    return Path(__file__).resolve().parent / "static"
+
+
+STATIC_DIR = _resolve_static_dir()
 MAX_POST_BYTES = 20 * 1024 * 1024  # 20 MiB cap for imported JSON captures
 SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9._-]+\.json$")
 CLIENT_CLOSE_GRACE_SECONDS = 5.0
@@ -115,10 +125,13 @@ def _safe_int(value: Any, default: int = 0) -> int:
 
 
 def resolve_default_output_dir(output_dir: Path | None = None) -> Path:
-    """Resolve output directory, falling back to Documents if CWD is read-only."""
+    """Resolve output directory, falling back to Documents if default location is read-only."""
     if output_dir is not None:
         return output_dir.resolve()
-    cand = Path("lag-test-results").resolve()
+    if getattr(sys, "frozen", False):
+        cand = (Path(sys.executable).resolve().parent / "lag-test-results").resolve()
+    else:
+        cand = Path("lag-test-results").resolve()
     try:
         cand.mkdir(parents=True, exist_ok=True)
         probe = cand / ".write_probe"

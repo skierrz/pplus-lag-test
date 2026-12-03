@@ -233,6 +233,83 @@
       color: #f8fafc;
     }
     .btn-primary:hover:not(:disabled) { background: #06b6d4; }
+    .btn-hero {
+      padding: 11px 22px;
+      font-size: 14.5px;
+      font-weight: 700;
+      letter-spacing: 0.01em;
+    }
+    details.drawer {
+      margin-top: 12px;
+      border-top: 1px solid var(--border);
+      padding-top: 10px;
+    }
+    details.drawer > summary {
+      cursor: pointer;
+      user-select: none;
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--muted);
+      list-style: none;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    details.drawer > summary::-webkit-details-marker { display: none; }
+    details.drawer > summary::before {
+      content: ">";
+      font-family: var(--mono);
+      display: inline-block;
+      margin-right: 6px;
+      transition: transform 120ms;
+    }
+    details.drawer[open] > summary::before { transform: rotate(90deg); }
+    details.drawer > summary:hover { color: var(--text); }
+    .flow-stepper {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(150px, 1fr));
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+    @media (max-width: 900px) {
+      .flow-stepper { grid-template-columns: repeat(2, 1fr); }
+    }
+    .flow-step {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      transition: border-color 140ms, background 140ms;
+    }
+    .flow-step.active {
+      border-color: var(--accent);
+      background: rgba(34, 211, 238, 0.08);
+    }
+    .flow-step.done {
+      border-color: rgba(52, 211, 153, 0.55);
+      background: rgba(16, 185, 129, 0.06);
+    }
+    .flow-step-num {
+      font-family: var(--mono);
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--muted);
+      margin-bottom: 3px;
+    }
+    .flow-step.active .flow-step-num { color: var(--accent); }
+    .flow-step.done .flow-step-num { color: var(--good); }
+    .flow-step-title {
+      font-size: 13px;
+      font-weight: 700;
+      color: #f8fafc;
+      margin-bottom: 3px;
+    }
+    .flow-step-desc {
+      font-size: 11.8px;
+      color: var(--muted);
+      line-height: 1.4;
+    }
     .btn-ghost {
       background: transparent;
       border-color: var(--border);
@@ -527,10 +604,13 @@
         </div>
       </div>
 
-      <!-- Adapter Status -->
+      <!-- Step 1: Adapter Readiness -->
       <div class="panel">
         <div class="panel-head">
-          <h2 class="panel-title">1. Lossless Adapter Status (On-Demand RAM-Only Check)</h2>
+          <div class="row" style="gap:8px;">
+            <h2 class="panel-title">1. Lossless Adapter</h2>
+            <span id="setup-pm-badge" class="badge b-info">PRESENTMON: CHECKING</span>
+          </div>
           <div class="row">
             <button id="btn-check-adapter" class="btn" onclick="checkAdapter(false)">Check Adapter (RAM-Only)</button>
           </div>
@@ -539,152 +619,184 @@
           <div>
             <div class="row" style="gap:8px;margin-bottom:4px;">
               <span id="adapter-badge" class="badge b-info">NOT CHECKED</span>
-              <strong id="adapter-headline">USB not polled yet</strong>
+              <strong id="adapter-headline">Ready when you are (USB not polled on startup)</strong>
             </div>
             <div id="adapter-msg" style="font-size:12.5px;color:var(--muted);">
-              Click "Check Adapter" after switching your Lossless Adapter into stock Slippi Lag Test mode (via the adapter button or LAM2, with LAM2 closed). This app never flashes firmware.
+              Put your Lossless Adapter into stock Slippi Lag Test mode (via the adapter button or LAM2, with LAM2 closed), then click <strong>Check Adapter</strong>. Never flashes firmware.
             </div>
           </div>
         </div>
       </div>
 
-      <!-- Target Emulator & Run Config -->
-      <div class="grid-2">
-        <div class="panel">
-          <div class="panel-head">
-            <h2 class="panel-title">2. Target Emulator</h2>
-            <div class="seg">
-              <button id="seg-bo" class="active" onclick="setInstallKind('brawl_online')">Brawl Online</button>
-              <button id="seg-em" onclick="setInstallKind('emissary_recomp')">Emissary Recomp</button>
-              <button id="seg-bb" onclick="setInstallKind('brawlback')">Brawlback</button>
-              <button id="seg-pp" onclick="setInstallKind('project_plus')">Regular P+</button>
-            </div>
-          </div>
-          <div id="bo-auto-note" style="font-size:12.5px;color:var(--muted);margin-bottom:10px;"></div>
-          <div id="fields-dolphin">
-            <div class="field">
-              <label for="in-dolphin">Dolphin Executable</label>
-              <input id="in-dolphin" type="text" placeholder="Auto-detected for Brawl Online" />
-            </div>
-            <div class="field">
-              <label for="in-launcher">Project+ Launcher (.dol)</label>
-              <input id="in-launcher" type="text" placeholder="Project+ Offline Launcher.dol" />
-            </div>
-            <div class="field">
-              <label for="in-userdir">Dolphin User Directory (read-only copy into temp folder)</label>
-              <input id="in-userdir" type="text" placeholder="Auto-detected User folder" />
-            </div>
-            <div class="field">
-              <label for="in-iso">Brawl NTSC-U Rev 2 ISO</label>
-              <input id="in-iso" type="text" placeholder="Super Smash Bros. Brawl (RSBE01).iso" />
-            </div>
-            <div class="field">
-              <label for="in-sd">Project+ sd.raw (mounted read-only, never copied)</label>
-              <input id="in-sd" type="text" placeholder="sd.raw" />
-            </div>
-          </div>
-          <div id="fields-emissary" style="display:none">
-            <div class="field">
-              <label for="in-em-exe">EmissaryRecomp Executable (hard-linked, zero copy)</label>
-              <input id="in-em-exe" type="text" placeholder="WiiCompiled.exe" />
-            </div>
-            <div class="field">
-              <label for="in-em-userdir">EmissaryRecomp UserData Directory (Config.toml + Codes/RSBE01.gct)</label>
-              <input id="in-em-userdir" type="text" placeholder="Auto-detected UserData folder" />
-            </div>
-            <div class="field">
-              <label for="in-em-game">Brawl Disc Image (.iso) or Extracted game/DATA (read-only, never copied)</label>
-              <input id="in-em-game" type="text" placeholder="Brawl.iso or .../emissary-recomp/game/DATA" />
-            </div>
-            <div class="field">
-              <label for="in-em-sd">Project+ sd.raw (hard-linked + volatile writes, never copied)</label>
-              <input id="in-em-sd" type="text" placeholder="sd.raw" />
-            </div>
+      <!-- Step 2: Pick Target & Launch (LAM2-style streamlined card) -->
+      <div class="panel">
+        <div class="panel-head">
+          <h2 class="panel-title">2. Choose Emulator &amp; Start Test</h2>
+          <div class="seg">
+            <button id="seg-bo" class="active" onclick="setInstallKind('brawl_online')">Brawl Online</button>
+            <button id="seg-em" onclick="setInstallKind('emissary_recomp')">Emissary Recomp</button>
+            <button id="seg-bb" onclick="setInstallKind('brawlback')">Brawlback</button>
+            <button id="seg-pp" onclick="setInstallKind('project_plus')">Regular P+</button>
           </div>
         </div>
 
-        <div class="panel">
-          <div class="panel-head">
-            <h2 class="panel-title">3. Test Options &amp; Launch</h2>
-          </div>
-
-          <div class="field">
-            <label for="sel-stage">Stage Preset (Auto-Boot 2P 99-Stock Versus)</label>
-            <select id="sel-stage" style="width:100%;" onchange="onStageSelectChange()"></select>
-            <div id="stage-desc" style="font-size:11.8px;color:var(--muted);margin-top:2px;"></div>
-          </div>
-
-          <div class="field">
-            <label for="sel-crt">CRT Comparison Baseline</label>
-            <select id="sel-crt" style="width:100%;" onchange="onCrtSelectChange()">
-              <option value="pplus_est">Est. Project+ Wii + CRT (74.9 ms = 58.2 + 1f)</option>
-              <option value="melee_crt">Melee Console + CRT + PDF (58.2 ms)</option>
-              <option value="custom">Custom Measured Wii + CRT Baseline...</option>
-            </select>
-          </div>
-          <div id="custom-crt-wrap" class="field" style="display:none">
-            <label for="in-crt-ms">Custom CRT Reference (ms)</label>
-            <input id="in-crt-ms" type="number" step="0.1" value="74.9" />
-          </div>
-
-          <div style="display:flex;flex-direction:column;gap:8px;margin:12px 0 14px;">
-            <label class="check-row">
-              <input id="chk-autoboot" type="checkbox" checked />
-              <span>Auto-boot straight to 2P 99-stock Versus on selected stage (uncheck for manual CSS/SSS navigation)</span>
-            </label>
-            <label class="check-row">
-              <input id="chk-varred" type="checkbox" checked />
-              <span>Enable adapter variance reduction (standard LAM2 behavior)</span>
-            </label>
-            <label class="check-row">
-              <input id="chk-await" type="checkbox" />
-              <span>Await extra button press after match start (only if needed)</span>
-            </label>
-          </div>
-
-          <div class="warn-banner">
-            <strong>Photosensitivity Warning:</strong> The stock Lossless Adapter flashes the screen pure black/white faster than 10 times/second. Hold the sensor at vertical center, press the adapter button once to start, look away for 20+ seconds, press the button again to stop, then close the emulator.
-          </div>
-
-          <div class="row">
-            <button id="btn-run-hw" class="btn btn-primary" onclick="startRun(false)">Start Project+ Lag Test</button>
-            <button id="btn-run-mock" class="btn" onclick="startRun(true)">Preview with Mock Run</button>
+        <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:14px;">
+          <div id="bo-auto-note" style="font-size:13px;color:var(--text);"></div>
+          <div class="row" style="gap:8px;">
+            <label for="sel-stage" style="font-size:12px;color:var(--muted);font-weight:600;">Stage:</label>
+            <select id="sel-stage" onchange="onStageSelectChange()"></select>
           </div>
         </div>
+        <div id="stage-desc" style="font-size:11.8px;color:var(--muted);margin:-8px 0 14px;"></div>
+
+        <div class="row" style="gap:10px;margin-bottom:12px;">
+          <button id="btn-run-hw" class="btn btn-primary btn-hero" onclick="startRun(false)">Start Project+ Lag Test</button>
+          <button id="btn-run-mock" class="btn" onclick="startRun(true)">Preview with Mock Run</button>
+        </div>
+
+        <div class="warn-banner" style="margin-bottom:0;">
+          <strong>How to measure:</strong> Click <em>Start Project+ Lag Test</em> -> wait ~6s after the solid white screen appears for rumble init -> hold the photodiode hole flat against vertical center -> press the adapter button <strong>once</strong> to flash (~25s, look away if photosensitive) -> press <strong>again</strong> to stop -> close the emulator (<code>Alt+F4</code>).
+        </div>
+
+        <details id="paths-drawer" class="drawer">
+          <summary>
+            <span>Paths &amp; Advanced Options <span id="paths-drawer-hint" style="font-weight:400;color:var(--dim);">(auto-detected)</span></span>
+          </summary>
+          <div class="grid-2" style="margin-top:12px;">
+            <div>
+              <div id="fields-dolphin">
+                <div class="field">
+                  <label for="in-dolphin">Dolphin Executable</label>
+                  <input id="in-dolphin" type="text" placeholder="Auto-detected for Brawl Online" />
+                </div>
+                <div class="field">
+                  <label for="in-launcher">Project+ Launcher (.dol)</label>
+                  <input id="in-launcher" type="text" placeholder="Project+ Offline Launcher.dol" />
+                </div>
+                <div class="field">
+                  <label for="in-userdir">Dolphin User Directory (read-only copy into temp folder)</label>
+                  <input id="in-userdir" type="text" placeholder="Auto-detected User folder" />
+                </div>
+                <div class="field">
+                  <label for="in-iso">Brawl NTSC-U Rev 2 ISO</label>
+                  <input id="in-iso" type="text" placeholder="Super Smash Bros. Brawl (RSBE01).iso" />
+                </div>
+                <div class="field">
+                  <label for="in-sd">Project+ sd.raw (mounted read-only, never copied)</label>
+                  <input id="in-sd" type="text" placeholder="sd.raw" />
+                </div>
+              </div>
+              <div id="fields-emissary" style="display:none">
+                <div class="field">
+                  <label for="in-em-exe">EmissaryRecomp Executable (hard-linked, zero copy)</label>
+                  <input id="in-em-exe" type="text" placeholder="WiiCompiled.exe" />
+                </div>
+                <div class="field">
+                  <label for="in-em-userdir">EmissaryRecomp UserData Directory (Config.toml + Codes/RSBE01.gct)</label>
+                  <input id="in-em-userdir" type="text" placeholder="Auto-detected UserData folder" />
+                </div>
+                <div class="field">
+                  <label for="in-em-game">Brawl Disc Image (.iso) or Extracted game/DATA (read-only, never copied)</label>
+                  <input id="in-em-game" type="text" placeholder="Brawl.iso or .../emissary-recomp/game/DATA" />
+                </div>
+                <div class="field">
+                  <label for="in-em-sd">Project+ sd.raw (hard-linked + volatile writes, never copied)</label>
+                  <input id="in-em-sd" type="text" placeholder="sd.raw" />
+                </div>
+              </div>
+            </div>
+            <div>
+              <div class="field">
+                <label for="sel-crt">CRT Comparison Baseline</label>
+                <select id="sel-crt" style="width:100%;" onchange="onCrtSelectChange()">
+                  <option value="pplus_est">Est. Project+ Wii + CRT (74.9 ms = 58.2 + 1f)</option>
+                  <option value="melee_crt">Melee Console + CRT + PDF (58.2 ms)</option>
+                  <option value="custom">Custom Measured Wii + CRT Baseline...</option>
+                </select>
+              </div>
+              <div id="custom-crt-wrap" class="field" style="display:none">
+                <label for="in-crt-ms">Custom CRT Reference (ms)</label>
+                <input id="in-crt-ms" type="number" step="0.1" value="74.9" />
+              </div>
+              <div style="display:flex;flex-direction:column;gap:8px;margin-top:10px;">
+                <label class="check-row">
+                  <input id="chk-autoboot" type="checkbox" checked />
+                  <span>Auto-boot straight to 2P 99-stock Versus (uncheck for manual CSS/SSS)</span>
+                </label>
+                <label class="check-row">
+                  <input id="chk-varred" type="checkbox" checked />
+                  <span>Enable adapter variance reduction (standard LAM2 behavior)</span>
+                </label>
+                <label class="check-row">
+                  <input id="chk-await" type="checkbox" />
+                  <span>Await extra button press after match start (only if needed)</span>
+                </label>
+              </div>
+            </div>
+          </div>
+        </details>
       </div>
 
-      <!-- Live Job Progress Console -->
+      <!-- Live Guided Progress (LAM2-style stepper + expandable technical log) -->
       <div id="job-panel" class="panel" style="display:none">
         <div class="panel-head">
           <div class="row" style="gap:8px;">
-            <h2 class="panel-title">Live Run Progress</h2>
+            <h2 class="panel-title">Live Lag Test Guide</h2>
             <span id="job-badge" class="badge b-info">IDLE</span>
           </div>
           <button id="btn-open-job-result" class="btn btn-primary" style="display:none" onclick="openJobResult()">Open Result</button>
         </div>
-        <div id="job-logs" class="log-box"></div>
+        <div class="flow-stepper">
+          <div id="flow-s1" class="flow-step">
+            <div class="flow-step-num">STEP 1</div>
+            <div class="flow-step-title">Arm Adapter</div>
+            <div class="flow-step-desc">Sending RAM-only lag-test config to your Lossless Adapter.</div>
+          </div>
+          <div id="flow-s2" class="flow-step">
+            <div class="flow-step-num">STEP 2</div>
+            <div class="flow-step-title">Wait for White Screen</div>
+            <div class="flow-step-desc">Match auto-boots to pure white; wait ~6s for boot rumble + init.</div>
+          </div>
+          <div id="flow-s3" class="flow-step">
+            <div class="flow-step-num">STEP 3</div>
+            <div class="flow-step-title">Hold &amp; Flash (~25s)</div>
+            <div class="flow-step-desc">Hold sensor at center -> press button ONCE -> wait ~25s -> press AGAIN -> close emulator.</div>
+          </div>
+          <div id="flow-s4" class="flow-step">
+            <div class="flow-step-num">STEP 4</div>
+            <div class="flow-step-title">Collect &amp; Analyze</div>
+            <div class="flow-step-desc">Reading adapter RAM + PresentMon ETW and opening Results.</div>
+          </div>
+        </div>
+        <details id="job-log-drawer" class="drawer" style="margin-top:4px;padding-top:8px;">
+          <summary><span>Show live technical log</span></summary>
+          <div id="job-logs" class="log-box" style="margin-top:8px;"></div>
+        </details>
       </div>
 
-      <!-- Setup Audit -->
+      <!-- Step 3: Setup Audit (auto-collapsed when all PASS, auto-expanded on WARN/FAIL) -->
       <div class="panel">
-        <div class="panel-head">
+        <div class="panel-head" style="margin-bottom:6px;">
           <div class="row" style="gap:10px;">
-            <h2 class="panel-title">4. Emulator &amp; Display Setup Audit (Read-Only)</h2>
+            <h2 class="panel-title">3. Setup Health Check (Read-Only)</h2>
             <span id="audit-summary-pills" class="row" style="gap:6px;"></span>
           </div>
-          <button class="btn" onclick="runAudit()">Re-Audit Setup</button>
+          <button class="btn btn-ghost" onclick="runAudit()">Re-Audit</button>
         </div>
-        <div id="audit-meta" style="font-size:12.5px;color:var(--muted);margin-bottom:10px;"></div>
-        <div style="overflow-x:auto;">
-          <table>
-            <thead>
-              <tr><th>Status</th><th>Area</th><th>Setting</th><th>Actual</th><th>Recommended</th><th>Details</th></tr>
-            </thead>
-            <tbody id="audit-tbody">
-              <tr><td colspan="6" style="color:var(--muted);">Loading setup audit...</td></tr>
-            </tbody>
-          </table>
-        </div>
+        <div id="audit-meta" style="font-size:12.5px;color:var(--muted);"></div>
+        <details id="audit-drawer" class="drawer" style="margin-top:8px;padding-top:8px;">
+          <summary><span>Inspect full audit table</span></summary>
+          <div style="overflow-x:auto;margin-top:10px;">
+            <table>
+              <thead>
+                <tr><th>Status</th><th>Area</th><th>Setting</th><th>Actual</th><th>Recommended</th><th>Details</th></tr>
+              </thead>
+              <tbody id="audit-tbody">
+                <tr><td colspan="6" style="color:var(--muted);">Loading setup audit...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </details>
       </div>
     </section>
 
@@ -1099,6 +1211,7 @@ function setInstallKind(kind) {
     ? "Start EmissaryRecomp Lag Test"
     : (kind === "brawlback" ? "Start Brawlback Lag Test" : "Start Project+ Lag Test");
 
+  let isAutoDetected = false;
   if (isEm) {
     const d = pathDrafts.emissary_recomp;
     document.getElementById("in-em-exe").value = d.exe;
@@ -1106,9 +1219,10 @@ function setInstallKind(kind) {
     document.getElementById("in-em-game").value = d.game;
     document.getElementById("in-em-sd").value = d.sd;
     const em = appInfo && appInfo.emissary_recomp;
-    document.getElementById("bo-auto-note").textContent = (em && em.detected)
-      ? `Auto-detected EmissaryRecomp ${em.version || ""} (zero-copy hard links + read-only Brawl .iso or game/DATA).`
-      : "EmissaryRecomp not found in Brawl Online netplay folder; fill paths manually.";
+    isAutoDetected = Boolean(em && em.detected);
+    document.getElementById("bo-auto-note").textContent = isAutoDetected
+      ? `Ready: EmissaryRecomp ${em.version || ""} auto-detected (zero-copy hard links + read-only Brawl .iso or game/DATA).`
+      : "EmissaryRecomp not found in Brawl Online netplay folder; enter paths below.";
   } else {
     const d = pathDrafts[kind] || pathDrafts.project_plus;
     document.getElementById("in-dolphin").value = d.dolphin;
@@ -1118,22 +1232,28 @@ function setInstallKind(kind) {
     document.getElementById("in-sd").value = d.sd;
     if (kind === "brawl_online") {
       const bo = appInfo && appInfo.brawl_online;
+      isAutoDetected = Boolean(bo && bo.detected);
       document.getElementById("in-dolphin").placeholder = "Auto-detected for Brawl Online";
-      document.getElementById("bo-auto-note").textContent = (bo && bo.detected)
-        ? `Auto-detected Brawl Online ${bo.version || ""} Dolphin installation.`
-        : "Brawl Online not found in default AppData folder; fill paths manually.";
+      document.getElementById("bo-auto-note").textContent = isAutoDetected
+        ? `Ready: Brawl Online ${bo.version || ""} Dolphin auto-detected (read-only sd.raw).`
+        : "Brawl Online not found in default AppData folder; enter paths below.";
     } else if (kind === "brawlback") {
       const bb = appInfo && appInfo.brawlback;
+      isAutoDetected = Boolean(bb && bb.detected);
       document.getElementById("in-dolphin").placeholder = "Auto-detected for Brawlback";
-      document.getElementById("bo-auto-note").textContent = (bb && bb.detected)
-        ? `Auto-detected Brawlback ${bb.version || ""} Dolphin (mirrors Brawlback Client graphics settings, read-only sd.raw).`
-        : "Brawlback Client not found in default install folder; fill paths manually.";
+      document.getElementById("bo-auto-note").textContent = isAutoDetected
+        ? `Ready: Brawlback ${bb.version || ""} Dolphin auto-detected (mirrors Brawlback Client graphics, read-only sd.raw).`
+        : "Brawlback Client not found in default install folder; enter paths below.";
     } else {
       document.getElementById("in-dolphin").placeholder = "Path to Project+ Dolphin.exe";
       document.getElementById("bo-auto-note").textContent =
-        "Specify paths for your standalone Project+ Dolphin build (Dolphin.exe, Project+ Launcher.dol, User dir, Brawl ISO, sd.raw).";
+        "Enter paths for your standalone Project+ Dolphin build below.";
     }
   }
+  const pathsDrawer = document.getElementById("paths-drawer");
+  const pathsHint = document.getElementById("paths-drawer-hint");
+  if (pathsDrawer) pathsDrawer.open = !isAutoDetected;
+  if (pathsHint) pathsHint.textContent = isAutoDetected ? "(auto-detected OK - click to override)" : "(paths required)";
   runAudit();
 }
 
@@ -1185,12 +1305,15 @@ async function initApp() {
     document.getElementById("bench-tgt-em").checked = anyDetected ? hasEm : true;
     document.getElementById("bench-tgt-bb").checked = anyDetected ? hasBb : true;
     const pmBadge = document.getElementById("bench-pm-badge");
+    const setupPmBadge = document.getElementById("setup-pm-badge");
     if (appInfo && appInfo.presentmon && appInfo.presentmon.detected) {
       pmBadge.className = "badge b-pass";
       pmBadge.textContent = "PRESENTMON ETW: READY";
+      if (setupPmBadge) { setupPmBadge.className = "badge b-pass"; setupPmBadge.textContent = "PRESENTMON ETW: READY"; }
     } else {
       pmBadge.className = "badge b-info";
       pmBadge.textContent = "DXGI ONLY (PRESENTMON OPTIONAL)";
+      if (setupPmBadge) { setupPmBadge.className = "badge b-info"; setupPmBadge.textContent = "PRESENTMON: OPTIONAL"; }
     }
     setInstallKind("brawl_online");
     await refreshRuns();
@@ -1463,6 +1586,8 @@ function renderAudit(rep) {
   if (counts.fail) { chip.className = "badge b-fail"; chip.textContent = `${counts.fail} FAIL`; }
   else if (counts.warn) { chip.className = "badge b-warn"; chip.textContent = `${counts.warn} WARN`; }
   else { chip.className = "badge b-pass"; chip.textContent = "OK"; }
+  const auditDrawer = document.getElementById("audit-drawer");
+  if (auditDrawer) auditDrawer.open = (counts.fail > 0 || counts.warn > 0);
 
   if (rep.install_kind === "emissary_recomp") {
     const interpStr = (num(rep.frame_interpolation_fps, 0) <= 0)
@@ -1528,6 +1653,20 @@ async function checkAdapter(mock) {
   }
 }
 
+function updateFlowStepper(status, logText) {
+  let stage = 1;
+  if (status === "done") stage = 5;
+  else if (/Step 4\/4|Reclaiming Lossless Adapter/i.test(logText)) stage = 4;
+  else if (/Step 3\/4|Launching /i.test(logText)) stage = 3;
+  else if (/Adapter ready|Step 2\/4/i.test(logText)) stage = 2;
+  for (let i = 1; i <= 4; i++) {
+    const el = document.getElementById(`flow-s${i}`);
+    if (!el) continue;
+    el.classList.toggle("done", i < stage);
+    el.classList.toggle("active", i === stage && status === "running");
+  }
+}
+
 async function startRun(isMock) {
   saveCurrentKindDraft();
   const crtPreset = document.getElementById("sel-crt").value;
@@ -1553,6 +1692,9 @@ async function startRun(isMock) {
 
   document.getElementById("job-panel").style.display = "block";
   document.getElementById("btn-open-job-result").style.display = "none";
+  const logDrawer = document.getElementById("job-log-drawer");
+  if (logDrawer) logDrawer.open = false;
+  updateFlowStepper("running", "");
   setRunControlsDisabled(true);
   pollErrors = 0;
   document.getElementById("job-logs").textContent = "Starting run...";
@@ -1564,6 +1706,7 @@ async function startRun(isMock) {
     document.getElementById("job-badge").className = "badge b-fail";
     document.getElementById("job-badge").textContent = "ERROR";
     document.getElementById("job-logs").textContent = "ERROR: " + err.message;
+    if (logDrawer) logDrawer.open = true;
     setRunControlsDisabled(false);
   }
 }
@@ -1575,8 +1718,10 @@ async function pollJob() {
     pollErrors = 0;
     const badge = document.getElementById("job-badge");
     const logs = document.getElementById("job-logs");
-    logs.textContent = (job.logs || []).join("\n");
+    const fullLog = (job.logs || []).join("\n");
+    logs.textContent = fullLog;
     logs.scrollTop = logs.scrollHeight;
+    updateFlowStepper(job.status, fullLog);
 
     if (job.status === "running") {
       badge.className = "badge b-info";
@@ -1596,6 +1741,8 @@ async function pollJob() {
       }
     } else if (job.status === "error") {
       badge.className = "badge b-fail";
+      const logDrawer = document.getElementById("job-log-drawer");
+      if (logDrawer) logDrawer.open = true;
       badge.textContent = "FAILED";
       setRunControlsDisabled(false);
     }

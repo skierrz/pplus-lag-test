@@ -40,7 +40,8 @@ Requires Python 3.10+. The Desktop GUI, auditing, analysis, INI/GCT generation, 
 
 ### Desktop GUI (Recommended)
 
-- **Windows double-click:** Double-click [`launch_gui.pyw`](launch_gui.pyw) in the repository root (opens the desktop app window with no console window).
+- **Windows standalone `.exe`:** Build a single double-clickable `dist/ProjectPlusLagTest.exe` (bundles Python, `pyusb`, `libusb-1.0.dll`, and GUI assets with no console window) via `pip install pyinstaller pyusb libusb-package && python scripts/build_exe.py` (or `make exe`).
+- **Windows source double-click:** Double-click [`launch_gui.pyw`](launch_gui.pyw) in the repository root (opens the desktop app window with no console window).
 - **From a terminal:**
 
 ```sh
