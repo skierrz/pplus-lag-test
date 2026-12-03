@@ -727,18 +727,71 @@ def _version_sort_key(name: str) -> tuple[tuple[int, int | str], ...]:
 
 
 def _resolve_dvd_root_path(raw: Any, *base_dirs: Path | None) -> Path | None:
-    """Resolve an absolute or relative ``dvd_root`` path from ``Config.toml``."""
+    """Resolve an absolute or relative ``dvd_root`` path (disc image file or ``game/DATA`` dir)."""
     if not isinstance(raw, str) or not raw.strip():
         return None
     p = Path(raw.strip())
     if p.is_absolute():
-        return p if p.is_dir() else None
+        return p if p.exists() else None
     for base in base_dirs:
         if base is not None:
             cand = base / p
-            if cand.is_dir():
+            if cand.exists():
                 return cand
-    return p if p.is_dir() else None
+    return p if p.exists() else None
+
+
+def _read_emissary_game_json_iso(
+    em_root: Path,
+    *,
+    require_image_flag: bool = False,
+) -> Path | None:
+    """Read EmissaryRecomp v0.7.10+ ``game.json`` direct disc image path if present.
+
+    Brawl Online v0.7.7 also wrote ``game.json`` with ``"iso"`` (without ``"image": true``)
+    to record the extraction source for ``game/DATA``. When ``require_image_flag`` is True,
+    only return the ``.iso`` if ``"image": true`` is set.
+    """
+    gjson = em_root / "game.json"
+    if not gjson.is_file():
+        return None
+    try:
+        raw = json.loads(gjson.read_text(encoding="utf-8-sig", errors="replace"))
+        if isinstance(raw, dict):
+            if require_image_flag and raw.get("image") is not True:
+                return None
+            iso_str = raw.get("iso")
+            if isinstance(iso_str, str) and iso_str.strip():
+                p = Path(iso_str.strip())
+                if not p.is_absolute():
+                    p = em_root / p
+                if p.is_file():
+                    return p
+    except (OSError, json.JSONDecodeError, TypeError):
+        pass
+    return None
+
+
+def _resolve_emissary_game_source(em_root: Path, user_dir: Path | None) -> Path | None:
+    """Resolve an EmissaryRecomp Brawl disc image (.iso) or extracted ``game/DATA`` directory.
+
+    Precedence:
+      1. Explicit ``Config.toml`` ``[paths] dvd_root`` (file or directory)
+      2. ``game.json`` with ``"image": true`` (v0.7.10+ direct disc image mode)
+      3. Extracted ``game/DATA`` directory (v0.7.7 legacy installs, even if ``game.json`` also lists ``iso``)
+      4. ``game.json`` ``"iso"`` fallback when ``game/DATA`` is absent
+    """
+    if user_dir is not None and (user_dir / "Config.toml").is_file():
+        cfg = parse_toml(user_dir / "Config.toml")
+        found = _resolve_dvd_root_path(cfg.get("paths", {}).get("dvd_root"), em_root, user_dir)
+        if found is not None:
+            return found
+    iso_flagged = _read_emissary_game_json_iso(em_root, require_image_flag=True)
+    if iso_flagged is not None:
+        return iso_flagged
+    if (em_root / "game" / "DATA").is_dir():
+        return em_root / "game" / "DATA"
+    return _read_emissary_game_json_iso(em_root, require_image_flag=False)
 
 
 def detect_emissary_recomp_install(
@@ -804,12 +857,7 @@ def detect_emissary_recomp_install(
         ud = em_root / "UserData"
         user_dir = ud if ud.is_dir() else None
 
-        game_dir: Path | None = None
-        if user_dir is not None and (user_dir / "Config.toml").is_file():
-            cfg = parse_toml(user_dir / "Config.toml")
-            game_dir = _resolve_dvd_root_path(cfg.get("paths", {}).get("dvd_root"), em_root, user_dir)
-        if game_dir is None and (em_root / "game" / "DATA").is_dir():
-            game_dir = em_root / "game" / "DATA"
+        game_dir = _resolve_emissary_game_source(em_root, user_dir)
 
         sd_raw: Path | None = None
         if user_dir is not None and (user_dir / "sd.raw").is_file():
@@ -1125,9 +1173,7 @@ def resolve_emissary_metadata(
         except (OSError, json.JSONDecodeError, TypeError, AttributeError):
             pass
 
-    resolved_game = game_dir
-    if resolved_game is None and (em_root / "game" / "DATA").is_dir():
-        resolved_game = em_root / "game" / "DATA"
+    resolved_game = game_dir or _resolve_emissary_game_source(em_root, user_dir)
     resolved_online = online_user_dir
     settings_path: Path | None = None
     if em_root.parent.name.lower() == "netplay":
@@ -1415,22 +1461,35 @@ def audit_emissary_setup(
             "Non-zero picture adjustments add a second present shader pass instead of a plain copy.",
         )
 
-    # 7. Extracted Brawl disc folder
-    dvd_root_val = paths_sec.get("dvd_root", "")
+    # 7. Brawl disc image (.iso) or extracted game/DATA folder
+    em_root_parent = user_dir.resolve().parent
     resolved_game_dir = (
         emissary_game_dir
-        if (emissary_game_dir is not None and emissary_game_dir.is_dir())
-        else _resolve_dvd_root_path(dvd_root_val, user_dir.resolve().parent, user_dir)
+        if (emissary_game_dir is not None and emissary_game_dir.exists())
+        else _resolve_emissary_game_source(em_root_parent, user_dir)
     )
     if resolved_game_dir is not None:
+        is_img = resolved_game_dir.is_file()
         add(
-            "pass", "Core", "Config.toml [paths] dvd_root", "Found", "Valid extracted disc folder",
-            "Extracted Brawl game/DATA directory is present (referenced read-only during tests).",
+            "pass",
+            "Core",
+            "Config.toml [paths] dvd_root",
+            "Found (disc image)" if is_img else "Found (game/DATA)",
+            "Valid Brawl disc image or game/DATA",
+            (
+                "Brawl disc image is present and mounted read-only during tests (EmissaryRecomp direct disc image)."
+                if is_img
+                else "Extracted Brawl game/DATA directory is present (referenced read-only during tests)."
+            ),
         )
     else:
         add(
-            "fail", "Core", "Config.toml [paths] dvd_root", str(dvd_root_val or "(unset)"), "Valid extracted disc folder",
-            "Extracted Brawl disc directory (game/DATA) was not found.",
+            "fail",
+            "Core",
+            "Config.toml [paths] dvd_root",
+            str(dvd_root_val or "(unset)"),
+            "Valid Brawl disc image or game/DATA",
+            "Brawl disc image (.iso) or extracted game/DATA folder was not found.",
         )
 
     # 8. Brawl Online delay & pacing context

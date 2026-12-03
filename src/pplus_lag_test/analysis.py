@@ -329,6 +329,7 @@ class FullLagReport:
     capture: AdapterCapture | None = None
     waveforms_nits: list[list[float]] = field(default_factory=list)
     diagnostics: list[dict[str, str]] = field(default_factory=list)
+    present_telemetry: dict[str, Any] | None = None
     notes: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
@@ -345,6 +346,7 @@ class FullLagReport:
             "capture": self.capture.to_dict() if self.capture else None,
             "waveforms_nits": self.waveforms_nits,
             "diagnostics": self.diagnostics,
+            "present_telemetry": self.present_telemetry,
             "notes": self.notes,
         }
 
@@ -967,6 +969,56 @@ def render_html_report(report: FullLagReport) -> str:
             f"<tbody>{d_rows}</tbody></table>"
         )
 
+    def _pt_float(d: dict[str, Any], key: str, default: float = 0.0) -> float:
+        v = d.get(key)
+        if isinstance(v, bool) or v is None:
+            return default
+        try:
+            fv = float(v)
+            return fv if math.isfinite(fv) else default
+        except (TypeError, ValueError):
+            return default
+
+    def _pt_opt_float(d: dict[str, Any], key: str) -> float | None:
+        v = d.get(key)
+        if isinstance(v, bool) or v is None:
+            return None
+        try:
+            fv = float(v)
+            return fv if math.isfinite(fv) else None
+        except (TypeError, ValueError):
+            return None
+
+    def _pt_int(d: dict[str, Any], key: str, default: int = 0) -> int:
+        v = d.get(key)
+        if isinstance(v, bool) or v is None:
+            return default
+        try:
+            fv = float(v)
+            return int(fv) if math.isfinite(fv) else default
+        except (TypeError, ValueError):
+            return default
+
+    pt_html = ""
+    if isinstance(report.present_telemetry, dict) and _pt_int(report.present_telemetry, "frames_captured") > 0:
+        pt = report.present_telemetry
+        gpu_avg = _pt_opt_float(pt, "gpu_render_avg_ms")
+        disp_avg = _pt_opt_float(pt, "display_latency_avg_ms")
+        api_avg = _pt_opt_float(pt, "present_api_avg_ms")
+        disp_label = str(pt.get("display_latency_label") or "MsUntilDisplayed")
+        pt_html = f"""
+        <h2>Frame Pacing &amp; Flip Model ({esc(str(pt.get('source') or 'presentmon'))})</h2>
+        <table>
+          <thead><tr><th>Metric</th><th>Value</th><th>Notes</th></tr></thead>
+          <tbody>
+            <tr><td>Primary Windows PresentMode</td><td><code>{esc(str(pt.get('primary_present_mode') or 'n/a'))}</code></td><td>Direct Hardware Flip avoids DWM composition queue</td></tr>
+            <tr><td>Average / 1% Low / 0.1% Low FPS</td><td>{_pt_float(pt, 'avg_fps'):.1f} / {_pt_float(pt, 'fps_1pct_low'):.1f} / {_pt_float(pt, 'fps_01pct_low'):.1f} FPS</td><td>n={_pt_int(pt, 'frames_captured')} frames ({_pt_int(pt, 'dropped_frames')} dropped)</td></tr>
+            <tr><td>Frame Time (p50 / p95 / p99 / max)</td><td>{_pt_float(pt, 'frame_time_p50_ms'):.2f} / {_pt_float(pt, 'frame_time_p95_ms'):.2f} / {_pt_float(pt, 'frame_time_p99_ms'):.2f} / {_pt_float(pt, 'frame_time_max_ms'):.2f} ms</td><td>Hitches: {_pt_int(pt, 'stutters_over_20ms')} &gt;20ms, {_pt_int(pt, 'stutters_over_25ms')} &gt;25ms</td></tr>
+            <tr><td>GPU Render / Present API / {esc(disp_label)}</td><td>{f'{gpu_avg:.2f} ms' if gpu_avg is not None else 'n/a'} / {f'{api_avg:.2f} ms' if api_avg is not None else 'n/a'} / {f'{disp_avg:.2f} ms' if disp_avg is not None else 'n/a'}</td><td>Kernel ETW GPU render, Present() stall, and {esc(disp_label)}</td></tr>
+          </tbody>
+        </table>
+        """
+
     audit_html = ""
     if report.audit is not None:
         badge_map = {"pass": "ok", "info": "info", "warn": "warn", "fail": "fail"}
@@ -1028,6 +1080,7 @@ def render_html_report(report: FullLagReport) -> str:
     {quantile_rows}
     {breakdown_html}
     {proj_html}
+    {pt_html}
     {waveform_html}
     {audit_html}
     {notes_html}

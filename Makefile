@@ -2,7 +2,7 @@
 
 PYTHON ?= python3
 
-.PHONY: help gui check-host boot-check verify-payload audit run
+.PHONY: help gui check-host boot-check verify-payload audit bench run
 
 help:
 	@echo "Targets:"
@@ -10,6 +10,7 @@ help:
 	@echo "  make check-host       Run host-side unit tests (no emulator or USB required)"
 	@echo "  make verify-payload   Live D3D Dolphin verification of the P+ 3.2.1 lag-test payload"
 	@echo "  make audit            Audit local Brawl Online / Brawlback / EmissaryRecomp / Dolphin settings and displays"
+	@echo "  make bench            Run a mock dry-run of the automated software benchmark matrix"
 	@echo "  make boot-check       Boot isolated P+ Dolphin to Training CSS via harness"
 	@echo "  make run              Launch isolated P+ Dolphin interactively"
 
@@ -24,6 +25,9 @@ verify-payload:
 
 audit:
 	PYTHONPATH=src $(PYTHON) -m pplus_lag_test audit
+
+bench:
+	PYTHONPATH=src $(PYTHON) -m pplus_lag_test bench --mock
 
 boot-check:
 	$(PYTHON) -I scripts/emu.py boot-check

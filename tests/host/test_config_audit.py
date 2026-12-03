@@ -320,6 +320,66 @@ class ConfigAuditTests(unittest.TestCase):
             self.assertEqual(by_setting["Config.toml [video] frame_interpolation_fps"].actual, "Off (60 FPS)")
             self.assertEqual(by_setting["Config.toml [paths] dvd_root"].severity, "pass")
 
+    def test_emissary_v0710_game_json_direct_iso_detection_and_audit(self):
+        with tempfile.TemporaryDirectory() as td:
+            bo = Path(td)
+            em = bo / "netplay" / "emissary-recomp"
+            ver = em / "versions" / "v0.7.10"
+            ud = em / "UserData"
+            online_user = bo / "netplay" / "User"
+            ver.mkdir(parents=True)
+            (ud / "Codes").mkdir(parents=True)
+            (online_user / "Config").mkdir(parents=True)
+            (ver / "WiiCompiled.exe").write_bytes(b"exe")
+            (ud / "sd.raw").write_bytes(b"sd")
+            iso = bo / "Brawl.iso"
+            iso.write_bytes(b"RSBE01")
+            (em / "current.json").write_text(
+                '{"version": "v0.7.10", "program": "WiiCompiled.exe"}',
+                encoding="utf-8",
+            )
+            (em / "game.json").write_text(
+                '{"image": true, "iso": "' + str(iso).replace("\\", "\\\\") + '"}',
+                encoding="utf-8",
+            )
+            # v0.7.10 Config.toml has no dvd_root and no extracted game/DATA folder
+            (ud / "Config.toml").write_text(
+                "[video]\n"
+                'vsync = "auto"\n'
+                'display_mode = "exclusive"\n'
+                "frame_interpolation_fps = 0\n"
+                "resolution_multiplier = 2.25\n"
+                "msaa = 4\n",
+                encoding="utf-8",
+            )
+            inst = detect_emissary_recomp_install(appdata_dir=bo)
+            self.assertIsNotNone(inst)
+            assert inst is not None
+            self.assertEqual(inst.version, "v0.7.10")
+            self.assertEqual(inst.emissary_game_dir.resolve(), iso.resolve())
+
+            monitors = [MonitorInfo("DISPLAY1", "Test 240Hz", True, 1920, 1080, 240, 240)]
+            rep = audit_emissary_setup(ud, emissary_version="v0.7.10", monitors=monitors)
+            by_setting = {f.setting: f for f in rep.findings}
+            self.assertEqual(by_setting["Config.toml [paths] dvd_root"].severity, "pass")
+            self.assertIn("disc image", by_setting["Config.toml [paths] dvd_root"].actual)
+            self.assertEqual([f for f in rep.findings if f.severity in ("fail", "warn")], [])
+
+            # Legacy v0.7.7 install: game.json has "iso" WITHOUT "image": true AND game/DATA exists
+            # -> must prefer extracted game/DATA over raw .iso!
+            from pplus_lag_test.config_audit import resolve_emissary_metadata
+
+            legacy_data = em / "game" / "DATA"
+            legacy_data.mkdir(parents=True)
+            (em / "game.json").write_text(
+                '{"iso": "' + str(iso).replace("\\", "\\\\") + '"}',
+                encoding="utf-8",
+            )
+            _, _, res_legacy_game, _, _ = resolve_emissary_metadata(user_dir=ud)
+            self.assertIsNotNone(res_legacy_game)
+            assert res_legacy_game is not None
+            self.assertEqual(res_legacy_game.resolve(), legacy_data.resolve())
+
     def test_detect_brawlback_install_and_redacts_auth_fields(self):
         import json as _json
 

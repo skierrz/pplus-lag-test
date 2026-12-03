@@ -4,6 +4,7 @@ Subcommands:
   gui       Launch the local desktop GUI workbench.
   audit     Inspect Brawl Online, Brawlback, EmissaryRecomp, or P+ Dolphin configs and monitors.
   run       Run a lag test (real RAM-only USB adapter or --mock offline dry-run).
+  bench     Run automated software Input-to-Present + frame-pacing benchmarks (no sensor needed).
   analyze   Analyze a saved pplus-lag-test JSON or LAM2 v5 JSON capture into HTML.
   emit-ini  Export the Project+ 3.2.1 [OnFrame] GameSettings INI files for Dolphin.
   emit-gct  Patch a Project+ 3.2.1 RSBE01.gct codeset with the lag-test Gecko codes.
@@ -24,11 +25,18 @@ from .analysis import (
     load_capture_json,
     render_html_report,
 )
+from .bench import (
+    BenchConfig,
+    PresentTelemetrySummary,
+    run_benchmark_matrix,
+)
 from .config_audit import (
     AuditReport,
     audit_dolphin_setup,
     audit_emissary_setup,
     detect_brawl_online_install,
+    detect_brawlback_install,
+    detect_emissary_recomp_install,
     resolve_brawlback_metadata,
     resolve_emissary_metadata,
 )
@@ -38,6 +46,7 @@ from .payload import (
     STAGE_PRESETS,
     parse_gecko_codelist_limit,
     patch_gct_bytes,
+    resolve_stage_preset,
     write_rsbe01_ini,
 )
 from .runner import RunOptions, build_report_from_capture, run_lag_test
@@ -271,6 +280,8 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
     else:
         target_label = "Project+ Dolphin"
 
+    saved_pt = PresentTelemetrySummary.from_dict(raw_saved.get("present_telemetry")) if raw_saved else None
+
     report = build_report_from_capture(
         capture,
         audit,
@@ -281,6 +292,7 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
         include_online_projections=(
             eff_kind in ("brawl_online", "brawlback", "emissary_recomp") and not is_lam2
         ),
+        present_telemetry=saved_pt,
     )
 
     if report.run_analyses:
@@ -332,6 +344,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
         auto_boot=not args.no_auto_boot,
         mock_adapter=args.mock,
         skip_dolphin_launch=args.mock,
+        enable_presentmon=not args.no_presentmon,
+        presentmon_exe=Path(args.presentmon) if args.presentmon else None,
     )
     report, _, _ = run_lag_test(opts)
     if report.run_analyses:
@@ -340,6 +354,110 @@ def _cmd_run(args: argparse.Namespace) -> int:
             f"\nResult: avg80 = {p.average80_ms:.2f} ms | median = {p.median_ms:.2f} ms | "
             f"0->80% resp = {p.response_0_80_ms:.2f} ms | n = {p.nb_measures}"
         )
+    return 0
+
+
+def _cmd_bench(args: argparse.Namespace) -> int:
+    valid_targets = ("brawl_online", "emissary_recomp", "brawlback", "project_plus")
+    if args.targets.strip():
+        targets: list[str] = []
+        for raw_t in args.targets.split(","):
+            t = raw_t.strip()
+            if t and t not in targets:
+                targets.append(t)
+    else:
+        targets = []
+        if detect_brawl_online_install() is not None:
+            targets.append("brawl_online")
+        if detect_emissary_recomp_install() is not None:
+            targets.append("emissary_recomp")
+        if detect_brawlback_install() is not None:
+            targets.append("brawlback")
+        if not targets:
+            targets = ["brawl_online"] if args.mock else []
+    if not targets:
+        print(
+            "error: no installed Project+ targets auto-detected. Pass --targets explicitly "
+            "(e.g. --targets brawl_online,emissary_recomp,brawlback).",
+            file=sys.stderr,
+        )
+        return 2
+    for t in targets:
+        if t not in valid_targets:
+            print(f"error: unknown target {t!r}; choose from {', '.join(valid_targets)}", file=sys.stderr)
+            return 2
+
+    raw_stages = [s.strip() for s in args.stages.split(",") if s.strip()] or [DEFAULT_STAGE_PRESET]
+    stages: list[str] = []
+    for s in raw_stages:
+        try:
+            k = resolve_stage_preset(s).key
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        if k not in stages:
+            stages.append(k)
+
+    if args.display_mode == "exclusive" and not args.pacing_only:
+        print(
+            "error: --display-mode exclusive requires --pacing-only (DXGI Desktop Duplication cannot sample "
+            "pixels in Exclusive Fullscreen; use borderless or windowed for virtual-photodiode runs).",
+            file=sys.stderr,
+        )
+        return 2
+
+    if not math.isfinite(args.duration) or args.duration <= 0.0:
+        print("error: --duration must be a finite positive number.", file=sys.stderr)
+        return 2
+
+    backends = [b.strip() for b in args.backends.split(",") if b.strip()] if args.backends.strip() else [""]
+    flashes = max(5, min(500, int(args.flashes)))
+    duration_s = max(2.0, min(300.0, float(args.duration)))
+    pm_exe = Path(args.presentmon) if args.presentmon else None
+
+    configs: list[BenchConfig] = []
+    for t in targets:
+        for st in stages:
+            for bk in backends:
+                configs.append(
+                    BenchConfig(
+                        install_kind=t,
+                        stage_preset=st,
+                        display_mode=args.display_mode,
+                        gfx_backend=bk,
+                        num_flashes=flashes,
+                        pacing_only=args.pacing_only,
+                        pacing_duration_s=duration_s,
+                        presentmon_exe=pm_exe,
+                        mock=args.mock,
+                        dolphin_exe=Path(args.dolphin) if args.dolphin else None,
+                        launcher_dol=Path(args.launcher_dol) if args.launcher_dol else None,
+                        user_dir=Path(args.user_dir) if args.user_dir else None,
+                        brawl_iso=Path(args.brawl_iso) if args.brawl_iso else None,
+                        sd_raw=Path(args.sd_raw) if args.sd_raw else None,
+                        emissary_game_dir=Path(args.emissary_game_dir) if args.emissary_game_dir else None,
+                        online_user_dir=Path(args.online_user_dir) if args.online_user_dir else None,
+                    )
+                )
+
+    suite, _, _ = run_benchmark_matrix(configs, output_dir=Path(args.out_dir))
+    print("\nSummary:")
+    for e in suite.entries:
+        if e.error:
+            print(f"  {e.target_label:28s} | {e.stage_preset:20s} | ERROR: {e.error}")
+            continue
+        lat_s = (
+            f"in->present={e.latency.avg_ms:.2f} ms (med {e.latency.median_ms:.2f}, n={e.latency.samples})"
+            if (e.latency and e.latency.samples > 0)
+            else "pacing-only"
+        )
+        pacing = e.presentmon or e.dxgi_pacing
+        fps_s = (
+            f"{pacing.avg_fps:.1f} FPS (1% low {pacing.fps_1pct_low:.1f}, p99 {pacing.frame_time_p99_ms:.2f} ms)"
+            if pacing
+            else "no pacing"
+        )
+        print(f"  {e.target_label:28s} | {e.stage_preset:20s} | {lat_s} | {fps_s}")
     return 0
 
 
@@ -356,7 +474,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     s_audit = sub.add_parser("audit", help="Audit Brawl Online, Brawlback, EmissaryRecomp, or Dolphin configs and monitors")
     s_audit.add_argument("--user-dir", default="", help="Dolphin User or EmissaryRecomp UserData directory")
-    s_audit.add_argument("--emissary-game-dir", default="", help="Optional extracted Brawl game/DATA path (EmissaryRecomp)")
+    s_audit.add_argument("--emissary-game-dir", default="", help="Optional Brawl .iso disc image or extracted game/DATA path (EmissaryRecomp)")
     s_audit.add_argument("--online-user-dir", default="", help="Optional Brawl Online netplay/User path for online delay audit")
     s_audit.add_argument("--kind", choices=kind_choices, default="brawl_online")
     s_audit.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
@@ -397,7 +515,7 @@ def build_parser() -> argparse.ArgumentParser:
     s_run.add_argument("--launcher-dol", default="", help="Path to Project+ Launcher .dol (Dolphin)")
     s_run.add_argument("--user-dir", default="", help="Path to Dolphin User or EmissaryRecomp UserData directory")
     s_run.add_argument("--brawl-iso", default="", help="Path to Super Smash Bros. Brawl NTSC-U ISO (Dolphin)")
-    s_run.add_argument("--emissary-game-dir", default="", help="Path to extracted Brawl game/DATA folder (EmissaryRecomp)")
+    s_run.add_argument("--emissary-game-dir", default="", help="Path to Brawl .iso disc image or extracted game/DATA folder (EmissaryRecomp)")
     s_run.add_argument("--online-user-dir", default="", help="Optional Brawl Online netplay/User folder (EmissaryRecomp)")
     s_run.add_argument("--sd-raw", default="", help="Path to Project+ sd.raw image")
     s_run.add_argument("--kind", choices=kind_choices, default="brawl_online")
@@ -422,7 +540,52 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Skip CSS/SSS auto-boot hooks so you can navigate manually to a match",
     )
+    s_run.add_argument("--presentmon", default="", help="Optional path to Intel PresentMon CLI for ETW telemetry")
+    s_run.add_argument("--no-presentmon", action="store_true", help="Disable optional PresentMon ETW sidecar")
     s_run.add_argument("--mock", action="store_true", help="Offline dry-run with synthetic adapter data (never opens USB)")
+
+    s_bench = sub.add_parser(
+        "bench",
+        help="Run automated software Input-to-Present + frame-pacing benchmarks (no photodiode sensor)",
+    )
+    s_bench.add_argument(
+        "--targets",
+        default="",
+        help="Comma-separated targets from brawl_online,emissary_recomp,brawlback,project_plus (default: all auto-detected)",
+    )
+    s_bench.add_argument(
+        "--stages",
+        default=DEFAULT_STAGE_PRESET,
+        help=f"Comma-separated stage presets (default: {DEFAULT_STAGE_PRESET})",
+    )
+    s_bench.add_argument(
+        "--backends",
+        default="",
+        help="Optional comma-separated graphics backends to sweep (Dolphin: Vulkan,D3D; Emissary: vulkan,d3d12,auto)",
+    )
+    s_bench.add_argument(
+        "--display-mode",
+        choices=("borderless", "windowed", "exclusive", "inherit"),
+        default="borderless",
+        help="Display presentation mode (default: borderless / Independent Flip; exclusive requires --pacing-only)",
+    )
+    s_bench.add_argument("--flashes", type=int, default=80, help="Black -> White virtual flashes per config (default: 80)")
+    s_bench.add_argument(
+        "--pacing-only",
+        action="store_true",
+        help="Skip virtual input flashing; measure steady-state frame pacing + PresentMon only",
+    )
+    s_bench.add_argument("--duration", type=float, default=15.0, help="Steady-state seconds for --pacing-only (default: 15)")
+    s_bench.add_argument("--presentmon", default="", help="Optional path to Intel PresentMon CLI executable")
+    s_bench.add_argument("--out-dir", default="lag-test-results", help="Output directory for bench JSON + comparison HTML")
+    s_bench.add_argument("--dolphin", default="", help="Optional explicit executable override (single-target bench)")
+    s_bench.add_argument("--launcher-dol", default="", help="Optional explicit Launcher .dol override")
+    s_bench.add_argument("--user-dir", default="", help="Optional explicit User / UserData dir override")
+    s_bench.add_argument("--brawl-iso", default="", help="Optional explicit Brawl ISO override")
+    s_bench.add_argument("--sd-raw", default="", help="Optional explicit sd.raw override")
+    s_bench.add_argument("--emissary-game-dir", default="", help="Optional explicit Brawl .iso or game/DATA override")
+    s_bench.add_argument("--online-user-dir", default="", help="Optional explicit Brawl Online User dir override")
+    s_bench.add_argument("--mock", action="store_true", help="Offline synthetic benchmark matrix preview (never launches emulators)")
 
     s_gui = sub.add_parser("gui", help="Launch the desktop graphical frontend")
     s_gui.add_argument("--port", type=int, default=0, help="Localhost port (default: auto)")
@@ -449,6 +612,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_analyze(args)
     if args.cmd == "run":
         return _cmd_run(args)
+    if args.cmd == "bench":
+        return _cmd_bench(args)
     if args.cmd == "gui":
         return launch_gui(
             port=args.port,

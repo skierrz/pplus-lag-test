@@ -41,6 +41,12 @@ from .analysis import (
     load_capture_json,
     render_html_report,
 )
+from .bench import (
+    BenchConfig,
+    PresentTelemetrySummary,
+    find_presentmon_exe,
+    run_benchmark_matrix,
+)
 from .config_audit import (
     AuditReport,
     audit_dolphin_setup,
@@ -151,6 +157,7 @@ class GuiAppState:
         self.lock = threading.Lock()
         self._usb_lock = threading.Lock()
         self.job = JobState()
+        self.bench_job = JobState()
         self._client_factory = client_factory or (
             lambda is_mock: MockAdapterClient() if is_mock else LibUsbAdapterClient()
         )
@@ -175,11 +182,15 @@ class GuiAppState:
 
     def is_job_running(self) -> bool:
         with self.lock:
-            return self.job.status == "running"
+            return self.job.status == "running" or self.bench_job.status == "running"
 
     def snapshot_job(self) -> dict[str, Any]:
         with self.lock:
             return asdict(self.job)
+
+    def snapshot_bench_job(self) -> dict[str, Any]:
+        with self.lock:
+            return asdict(self.bench_job)
 
     def check_adapter_status(self, *, mock: bool = False) -> tuple[HTTPStatus, dict[str, Any]]:
         """Explicit user-triggered RAM-only adapter mode query (zero flash writes)."""
@@ -248,9 +259,11 @@ class GuiAppState:
             return []
         entries: list[tuple[float, Path]] = []
         for p in self.output_dir.glob("*.json"):
-            if not SAFE_FILENAME_RE.match(p.name):
+            if not SAFE_FILENAME_RE.match(p.name) or p.is_symlink():
                 continue
             try:
+                if p.resolve().parent != self.output_dir:
+                    continue
                 mtime = p.stat().st_mtime
             except OSError:
                 continue
@@ -259,11 +272,15 @@ class GuiAppState:
 
         items: list[dict[str, Any]] = []
         for mtime, p in entries:
+            if p.name.startswith("pplus-bench-"):
+                continue
             try:
                 raw = json.loads(p.read_text(encoding="utf-8", errors="replace"))
             except (OSError, json.JSONDecodeError):
                 continue
             if not isinstance(raw, dict):
+                continue
+            if "entries" in raw and "run_analyses" not in raw:
                 continue
             analyses = raw.get("run_analyses")
             if not isinstance(analyses, list):
@@ -297,13 +314,168 @@ class GuiAppState:
             )
         return items
 
+    def list_benches(self) -> list[dict[str, Any]]:
+        """Return metadata summaries for saved software benchmark suites, newest first."""
+        if not self.output_dir.is_dir():
+            return []
+        entries: list[tuple[float, Path]] = []
+        for p in self.output_dir.glob("pplus-bench-*.json"):
+            if not SAFE_FILENAME_RE.match(p.name) or p.is_symlink():
+                continue
+            try:
+                if p.resolve().parent != self.output_dir:
+                    continue
+                mtime = p.stat().st_mtime
+            except OSError:
+                continue
+            entries.append((mtime, p))
+        entries.sort(key=lambda pair: pair[0], reverse=True)
+        items: list[dict[str, Any]] = []
+        for mtime, p in entries:
+            try:
+                raw = json.loads(
+                    p.read_text(encoding="utf-8", errors="replace"),
+                    parse_constant=_reject_non_finite_json,
+                )
+            except (OSError, ValueError, json.JSONDecodeError):
+                continue
+            if not isinstance(raw, dict) or not isinstance(raw.get("entries"), list):
+                continue
+            items.append(
+                {
+                    "filename": p.name,
+                    "mtime": float(mtime),
+                    "created_at": str(raw.get("created_at") or ""),
+                    "is_mock": bool(raw.get("is_mock", False)),
+                    "entry_count": len(raw["entries"]),
+                }
+            )
+        return items
+
     def load_run_path(self, filename: str) -> Path:
         if not SAFE_FILENAME_RE.match(filename):
             raise ValueError("Invalid run filename")
-        path = (self.output_dir / filename).resolve()
+        raw_path = self.output_dir / filename
+        if raw_path.is_symlink():
+            raise FileNotFoundError(filename)
+        path = raw_path.resolve()
         if path.parent != self.output_dir or not path.is_file():
             raise FileNotFoundError(filename)
         return path
+
+    def start_bench_job(self, payload: dict[str, Any]) -> tuple[HTTPStatus, str]:
+        """Validate options and launch a software benchmark matrix on a worker thread."""
+        is_mock = bool(payload.get("mock", False))
+        valid_targets = ("brawl_online", "emissary_recomp", "brawlback")
+        raw_targets = payload.get("targets")
+        if not isinstance(raw_targets, list) or not raw_targets:
+            return HTTPStatus.BAD_REQUEST, "Select at least one target emulator to benchmark."
+        if len(raw_targets) > 16:
+            return HTTPStatus.BAD_REQUEST, "Too many benchmark targets specified."
+        targets: list[str] = []
+        for t in raw_targets:
+            ts = str(t or "").strip()
+            if ts not in valid_targets:
+                return HTTPStatus.BAD_REQUEST, f"Invalid benchmark target: {ts!r}"
+            if ts not in targets:
+                targets.append(ts)
+
+        raw_stages = payload.get("stages")
+        if not isinstance(raw_stages, list) or not raw_stages:
+            stages = [DEFAULT_STAGE_PRESET]
+        else:
+            if len(raw_stages) > 32:
+                return HTTPStatus.BAD_REQUEST, "Too many benchmark stages specified."
+            stages = []
+            for st in raw_stages:
+                try:
+                    k = resolve_stage_preset(str(st or "")).key
+                except ValueError as exc:
+                    return HTTPStatus.BAD_REQUEST, str(exc)
+                if k not in stages:
+                    stages.append(k)
+
+        display_mode = str(payload.get("display_mode") or "borderless").strip().lower()
+        if display_mode not in ("borderless", "windowed", "exclusive", "inherit"):
+            return (
+                HTTPStatus.BAD_REQUEST,
+                f"Invalid display_mode {display_mode!r}; expected borderless, windowed, exclusive, or inherit.",
+            )
+
+        flashes = max(5, min(500, _safe_int(payload.get("num_flashes", 80), 80)))
+        pacing_only = bool(payload.get("pacing_only", False))
+        if display_mode == "exclusive" and not pacing_only:
+            return (
+                HTTPStatus.BAD_REQUEST,
+                "Exclusive fullscreen requires pacing_only=true (DXGI Desktop Duplication cannot sample pixels in Exclusive Fullscreen).",
+            )
+        duration_s = max(2.0, min(300.0, _safe_float(payload.get("pacing_duration_s", 15.0), 15.0)))
+        try:
+            pm_exe = _clean_optional_path(payload.get("presentmon_exe"), "presentmon_exe")
+        except ValueError as exc:
+            return HTTPStatus.BAD_REQUEST, str(exc)
+
+        configs: list[BenchConfig] = [
+            BenchConfig(
+                install_kind=t,
+                stage_preset=st,
+                display_mode=display_mode,
+                num_flashes=flashes,
+                pacing_only=pacing_only,
+                pacing_duration_s=duration_s,
+                presentmon_exe=pm_exe,
+                mock=is_mock,
+            )
+            for t in targets
+            for st in stages
+        ]
+
+        with self.lock:
+            if self.job.status == "running" or self.bench_job.status == "running":
+                return HTTPStatus.CONFLICT, "Another test or benchmark job is already running."
+            self.bench_job = JobState(
+                status="running",
+                mode="mock" if is_mock else "software",
+                started_at=time.time(),
+                logs=[],
+            )
+
+        def _log(msg: str) -> None:
+            with self.lock:
+                for line in str(msg).splitlines():
+                    self.bench_job.logs.append(line)
+
+        def _worker() -> None:
+            try:
+                _, json_path, html_path = run_benchmark_matrix(
+                    configs, output_dir=self.output_dir, log=_log
+                )
+                with self.lock:
+                    self.bench_job.status = "done"
+                    self.bench_job.finished_at = time.time()
+                    self.bench_job.result_filename = json_path.name
+                    self.bench_job.html_filename = html_path.name
+                    self.last_client_ping = time.monotonic()
+                    self.client_closed_at = None
+            except Exception as exc:
+                with self.lock:
+                    self.bench_job.status = "error"
+                    self.bench_job.finished_at = time.time()
+                    self.bench_job.error = str(exc)
+                    self.bench_job.logs.append(f"ERROR: {exc}")
+                    self.last_client_ping = time.monotonic()
+                    self.client_closed_at = None
+
+        t = threading.Thread(target=_worker, name="pplus-lag-test-bench", daemon=True)
+        try:
+            t.start()
+        except Exception as exc:
+            with self.lock:
+                self.bench_job.status = "error"
+                self.bench_job.finished_at = time.time()
+                self.bench_job.error = str(exc)
+            return HTTPStatus.INTERNAL_SERVER_ERROR, f"Failed to start benchmark worker: {exc}"
+        return HTTPStatus.ACCEPTED, "started"
 
     def start_run_job(self, payload: dict[str, Any]) -> tuple[HTTPStatus, str]:
         """Validate options and launch a lag test (real or mock) on a worker thread."""
@@ -380,8 +552,8 @@ class GuiAppState:
                 )
         try:
             with self.lock:
-                if self.job.status == "running":
-                    return HTTPStatus.CONFLICT, "A lag-test run is already in progress."
+                if self.job.status == "running" or self.bench_job.status == "running":
+                    return HTTPStatus.CONFLICT, "A lag-test or benchmark run is already in progress."
                 self.job = JobState(
                     status="running",
                     mode="mock" if is_mock else "hardware",
@@ -488,6 +660,7 @@ class GuiAppState:
         clean_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(source_name).stem).strip("._-") or "capture"
         stamp = time.strftime("%Y-%m-%d-%H-%M-%S")
 
+        saved_pt = PresentTelemetrySummary.from_dict(raw_saved.get("present_telemetry")) if raw_saved else None
         report = build_report_from_capture(
             capture,
             saved_audit,
@@ -496,6 +669,7 @@ class GuiAppState:
             crt_reference_ms=crt_reference_ms,
             crt_reference_label=crt_reference_label,
             include_online_projections=include_proj,
+            present_telemetry=saved_pt,
             extra_notes=[f"Imported from {Path(source_name).name}."],
         )
         self.output_dir.mkdir(parents=True, exist_ok=True)
@@ -665,10 +839,15 @@ def _make_handler(state: GuiAppState, port: int) -> type[BaseHTTPRequestHandler]
                 bo = detect_brawl_online_install()
                 bb = detect_brawlback_install()
                 em = detect_emissary_recomp_install()
+                pm_exe = find_presentmon_exe()
                 self._send_json(
                     {
                         "version": __version__,
                         "output_dir": str(state.output_dir),
+                        "presentmon": {
+                            "detected": pm_exe is not None,
+                            "path": str(pm_exe) if pm_exe else "",
+                        },
                         "default_stage_preset": DEFAULT_STAGE_PRESET,
                         "stage_presets": [
                             {
@@ -731,6 +910,63 @@ def _make_handler(state: GuiAppState, port: int) -> type[BaseHTTPRequestHandler]
                 self._send_json(snap)
                 return
 
+            if path == "/api/bench-job":
+                state.record_heartbeat()
+                self._send_json(state.snapshot_bench_job())
+                return
+
+            if path == "/api/benches":
+                self._send_json({"benches": state.list_benches()})
+                return
+
+            if path.startswith("/api/benches/"):
+                tail = urllib.parse.unquote(path[len("/api/benches/") :])
+                if tail.endswith("/html"):
+                    fname = tail[: -len("/html")]
+                    if not fname.startswith("pplus-bench-"):
+                        self._send_json({"error": "Bench not found"}, HTTPStatus.NOT_FOUND)
+                        return
+                    try:
+                        b_path = state.load_run_path(fname)
+                    except (ValueError, FileNotFoundError):
+                        self._send_json({"error": "Bench not found"}, HTTPStatus.NOT_FOUND)
+                        return
+                    raw_html_sibling = b_path.with_suffix(".html")
+                    if raw_html_sibling.is_symlink():
+                        self._send_json({"error": "Bench HTML report not found"}, HTTPStatus.NOT_FOUND)
+                        return
+                    html_sibling = raw_html_sibling.resolve()
+                    if html_sibling.parent != state.output_dir or not html_sibling.is_file():
+                        self._send_json({"error": "Bench HTML report not found"}, HTTPStatus.NOT_FOUND)
+                        return
+                    dl_name = Path(fname).with_suffix(".html").name
+                    self._send_bytes(
+                        html_sibling.read_bytes(),
+                        "text/html; charset=utf-8",
+                        extra_headers={"Content-Disposition": f'attachment; filename="{dl_name}"'},
+                    )
+                    return
+                if not tail.startswith("pplus-bench-"):
+                    self._send_json({"error": "Bench not found"}, HTTPStatus.NOT_FOUND)
+                    return
+                try:
+                    b_path = state.load_run_path(tail)
+                except (ValueError, FileNotFoundError):
+                    self._send_json({"error": "Bench not found"}, HTTPStatus.NOT_FOUND)
+                    return
+                try:
+                    parsed_bench = json.loads(
+                        b_path.read_text(encoding="utf-8", errors="replace"),
+                        parse_constant=_reject_non_finite_json,
+                    )
+                    if not isinstance(parsed_bench, dict):
+                        raise ValueError("Bench JSON must be an object")
+                except (OSError, ValueError, json.JSONDecodeError):
+                    self._send_json({"error": "Invalid or non-finite bench JSON"}, HTTPStatus.BAD_REQUEST)
+                    return
+                self._send_json(parsed_bench)
+                return
+
             if path == "/api/runs":
                 self._send_json({"runs": state.list_runs()})
                 return
@@ -739,6 +975,9 @@ def _make_handler(state: GuiAppState, port: int) -> type[BaseHTTPRequestHandler]
                 tail = urllib.parse.unquote(path[len("/api/runs/") :])
                 if tail.endswith("/html"):
                     fname = tail[: -len("/html")]
+                    if fname.startswith("pplus-bench-"):
+                        self._send_json({"error": "Run not found"}, HTTPStatus.NOT_FOUND)
+                        return
                     try:
                         run_path = state.load_run_path(fname)
                     except (ValueError, FileNotFoundError):
@@ -746,7 +985,11 @@ def _make_handler(state: GuiAppState, port: int) -> type[BaseHTTPRequestHandler]
                         return
                     html_sibling = run_path.with_suffix(".html")
                     resolved_sibling = html_sibling.resolve()
-                    if resolved_sibling.parent == state.output_dir and resolved_sibling.is_file():
+                    if (
+                        not html_sibling.is_symlink()
+                        and resolved_sibling.parent == state.output_dir
+                        and resolved_sibling.is_file()
+                    ):
                         html_bytes = resolved_sibling.read_bytes()
                     else:
                         try:
@@ -760,6 +1003,7 @@ def _make_handler(state: GuiAppState, port: int) -> type[BaseHTTPRequestHandler]
                             if crt_ms <= 0.0:
                                 crt_ms = PPLUS_CRT_REFERENCE_ESTIMATE_MS
                             saved_audit = AuditReport.from_dict(raw.get("audit"))
+                            saved_pt = PresentTelemetrySummary.from_dict(raw.get("present_telemetry"))
                             saved_target = str(raw.get("target_emulator") or "Project+ Dolphin")
                             rep = build_report_from_capture(
                                 cap,
@@ -769,6 +1013,7 @@ def _make_handler(state: GuiAppState, port: int) -> type[BaseHTTPRequestHandler]
                                 crt_reference_ms=crt_ms,
                                 crt_reference_label=str(raw.get("crt_reference_label") or ""),
                                 include_online_projections=bool(raw.get("online_projections")),
+                                present_telemetry=saved_pt,
                             )
                             html_bytes = render_html_report(rep).encode("utf-8")
                         except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
@@ -777,7 +1022,7 @@ def _make_handler(state: GuiAppState, port: int) -> type[BaseHTTPRequestHandler]
                                 HTTPStatus.BAD_REQUEST,
                             )
                             return
-                    dl_name = run_path.with_suffix(".html").name
+                    dl_name = Path(fname).with_suffix(".html").name
                     self._send_bytes(
                         html_bytes,
                         "text/html; charset=utf-8",
@@ -785,6 +1030,9 @@ def _make_handler(state: GuiAppState, port: int) -> type[BaseHTTPRequestHandler]
                     )
                     return
 
+                if tail.startswith("pplus-bench-"):
+                    self._send_json({"error": "Run not found"}, HTTPStatus.NOT_FOUND)
+                    return
                 try:
                     run_path = state.load_run_path(tail)
                 except (ValueError, FileNotFoundError):
@@ -887,6 +1135,17 @@ def _make_handler(state: GuiAppState, port: int) -> type[BaseHTTPRequestHandler]
                 self._send_json({"status": "running"}, HTTPStatus.ACCEPTED)
                 return
 
+            if path == "/api/bench":
+                body = self._read_json_body()
+                if body is None:
+                    return
+                http_status, msg = state.start_bench_job(body)
+                if http_status != HTTPStatus.ACCEPTED:
+                    self._send_json({"error": msg}, http_status)
+                    return
+                self._send_json({"status": "running"}, HTTPStatus.ACCEPTED)
+                return
+
             if path == "/api/import":
                 body = self._read_json_body()
                 if body is None:
@@ -914,7 +1173,7 @@ def _make_handler(state: GuiAppState, port: int) -> type[BaseHTTPRequestHandler]
                     return
                 if state.is_job_running():
                     self._send_json(
-                        {"error": "Cannot quit while a lag test is actively running. Close the emulator or wait for capture to finish first."},
+                        {"error": "Cannot quit while a lag test or software benchmark is actively running. Close the emulator or wait for capture to finish first."},
                         HTTPStatus.CONFLICT,
                         close=True,
                     )
@@ -1002,7 +1261,7 @@ def _start_lifecycle_watchdog(
     def _watch() -> None:
         while not state.shutdown_event.wait(1.0):
             with state.lock:
-                running = state.job.status == "running"
+                running = state.job.status == "running" or state.bench_job.status == "running"
                 seen = state.client_seen
                 closed_at = state.client_closed_at
                 last_ping = state.last_client_ping

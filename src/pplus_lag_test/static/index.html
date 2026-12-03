@@ -489,6 +489,10 @@
         <span>Setup &amp; Run</span>
         <span id="nav-audit-chip" class="badge b-info" style="display:none"></span>
       </button>
+      <button id="nav-bench" onclick="switchView('bench')">
+        <span>Software Bench</span>
+        <span id="nav-bench-chip" class="badge b-info">0</span>
+      </button>
       <button id="nav-results" onclick="switchView('results')">
         <span>Results &amp; Compare</span>
         <span id="nav-runs-chip" class="badge b-info">0</span>
@@ -589,8 +593,8 @@
               <input id="in-em-userdir" type="text" placeholder="Auto-detected UserData folder" />
             </div>
             <div class="field">
-              <label for="in-em-game">Extracted Brawl Disc Folder (read-only game/DATA, never copied)</label>
-              <input id="in-em-game" type="text" placeholder=".../emissary-recomp/game/DATA" />
+              <label for="in-em-game">Brawl Disc Image (.iso) or Extracted game/DATA (read-only, never copied)</label>
+              <input id="in-em-game" type="text" placeholder="Brawl.iso or .../emissary-recomp/game/DATA" />
             </div>
             <div class="field">
               <label for="in-em-sd">Project+ sd.raw (hard-linked + volatile writes, never copied)</label>
@@ -684,7 +688,94 @@
       </div>
     </section>
 
-    <!-- ==================== VIEW 2: RESULTS & COMPARE ==================== -->
+    <!-- ==================== VIEW 2: SOFTWARE BENCHMARK MATRIX ==================== -->
+    <section id="view-bench" class="view">
+      <div class="page-head">
+        <div>
+          <h1>Software Benchmark Matrix</h1>
+          <p class="subtitle">Zero-sensor Input-to-Present latency &amp; frame pacing via virtual pad + DXGI Desktop Duplication (plus optional PresentMon ETW).</p>
+        </div>
+        <div class="row">
+          <span id="bench-pm-badge" class="badge b-info">PRESENTMON: CHECKING</span>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="panel">
+          <div class="panel-head"><h2 class="panel-title">1. Targets &amp; Stage Matrix</h2></div>
+          <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:14px;">
+            <label class="check-row"><input id="bench-tgt-bo" type="checkbox" checked /><span>Brawl Online Dolphin</span></label>
+            <label class="check-row"><input id="bench-tgt-em" type="checkbox" checked /><span>EmissaryRecomp</span></label>
+            <label class="check-row"><input id="bench-tgt-bb" type="checkbox" checked /><span>Brawlback Dolphin</span></label>
+          </div>
+          <div class="field">
+            <label for="bench-stage">Stage Preset</label>
+            <select id="bench-stage" style="width:100%;"></select>
+          </div>
+          <label class="check-row" style="margin-top:6px;">
+            <input id="bench-add-hd" type="checkbox" />
+            <span>Also sweep Dream Land HD in the same matrix (compare floor vs HD stage variance)</span>
+          </label>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head"><h2 class="panel-title">2. Capture Settings &amp; Run</h2></div>
+          <div class="grid-2" style="gap:10px;">
+            <div class="field">
+              <label for="bench-display">Display Mode</label>
+              <select id="bench-display" style="width:100%;">
+                <option value="borderless">Borderless (Independent Flip)</option>
+                <option value="windowed">Windowed (DWM)</option>
+                <option value="exclusive">Exclusive Fullscreen (Pacing-Only + PresentMon)</option>
+                <option value="inherit">Inherit User Config</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="bench-flashes">Virtual Flashes / Target</label>
+              <input id="bench-flashes" type="number" min="5" max="500" value="80" />
+            </div>
+          </div>
+          <label class="check-row" style="margin:6px 0 12px;">
+            <input id="bench-pacing-only" type="checkbox" />
+            <span>Pacing-only mode (no flashing; works even in Exclusive Fullscreen with PresentMon)</span>
+          </label>
+          <div class="row">
+            <button id="btn-bench-run" class="btn btn-primary" onclick="startBench(false)">Run Software Benchmark</button>
+            <button id="btn-bench-mock" class="btn" onclick="startBench(true)">Preview Mock Matrix</button>
+          </div>
+          <div style="font-size:12px;color:var(--muted);margin-top:10px;">
+            Never touches your Lossless Adapter USB device or writes to <code>sd.raw</code>. Measures emulator + OS + present deltas (excludes monitor hardware scanout/G2G and physical GCAdapter polling).
+          </div>
+        </div>
+      </div>
+
+      <div id="bench-job-panel" class="panel" style="display:none">
+        <div class="panel-head">
+          <div class="row" style="gap:8px;">
+            <h2 class="panel-title">Live Benchmark Progress</h2>
+            <span id="bench-job-badge" class="badge b-info">IDLE</span>
+          </div>
+        </div>
+        <div id="bench-job-logs" class="log-box"></div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <div class="row" style="gap:10px;">
+            <h2 class="panel-title">3. Matrix Comparison Results</h2>
+            <select id="sel-bench-history" onchange="loadSelectedBench()">
+              <option value="">No saved benchmarks yet</option>
+            </select>
+          </div>
+          <button id="btn-export-bench-html" class="btn" disabled onclick="exportBenchHtml()">Export Comparison HTML</button>
+        </div>
+        <div id="bench-results-body">
+          <div style="color:var(--muted);font-size:13px;">Run a software benchmark or click <strong>Preview Mock Matrix</strong> to compare targets side by side.</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== VIEW 3: RESULTS & COMPARE ==================== -->
     <section id="view-results" class="view">
       <div class="page-head">
         <div>
@@ -794,6 +885,19 @@
           </table>
         </div>
 
+        <!-- PresentMon ETW Frame Pacing & Flip Model (optional sidecar on hardware runs) -->
+        <div id="pt-panel" class="panel" style="display:none">
+          <div class="panel-head">
+            <h2 id="pt-title" class="panel-title">Frame Pacing &amp; Flip Model (PresentMon ETW)</h2>
+          </div>
+          <table>
+            <thead>
+              <tr><th>Metric</th><th class="num">Value</th><th>Notes</th></tr>
+            </thead>
+            <tbody id="pt-tbody"></tbody>
+          </table>
+        </div>
+
         <!-- Online Effective Latency Projections -->
         <div id="proj-panel" class="panel" style="display:none">
           <div class="panel-head">
@@ -827,7 +931,7 @@
           <ul style="margin:0;padding-left:18px;color:var(--muted);line-height:1.7;">
             <li><strong>Zero firmware writes / no custom firmware:</strong> The USB client implements ONLY the 11 volatile RAM-only control requests of stock <code>LAG_TEST_AUTO_MELEE</code> mode (<code>27..32, 42, 100, 101, 200, 201</code>) with a strict per-request direction allowlist. Bootloader and flash-write commands do not exist in this codebase.</li>
             <li><strong>Zero automatic USB polling:</strong> Opening this app never touches your Lossless Adapter until you explicitly click <em>Check Adapter</em> or <em>Start Project+ Lag Test</em>.</li>
-            <li><strong>Zero multi-GB duplication (BYOF):</strong> Dolphin and Brawlback runs point <code>WiiSDCardPath</code> read-only at your existing <code>sd.raw</code> (<code>WiiSDCardAllowWrites = False</code>, preserving Brawlback's exact SD hash check). EmissaryRecomp runs use hard links for <code>WiiCompiled.exe</code>, DLLs, and <code>sd.raw</code> with <code>BRAWL_SD_VOLATILE_WRITES=1</code> and point <code>dvd_root</code> read-only at your existing extracted <code>game/DATA</code> folder.</li>
+            <li><strong>Zero multi-GB duplication (BYOF):</strong> Dolphin and Brawlback runs point <code>WiiSDCardPath</code> read-only at your existing <code>sd.raw</code> (<code>WiiSDCardAllowWrites = False</code>, preserving Brawlback's exact SD hash check). EmissaryRecomp runs use hard links for <code>WiiCompiled.exe</code>, DLLs, and <code>sd.raw</code> with <code>BRAWL_SD_VOLATILE_WRITES=1</code> and point <code>dvd_root</code> read-only at your existing Brawl <code>.iso</code> disc image (v0.7.10+) or extracted <code>game/DATA</code> folder.</li>
             <li><strong>Localhost-only + CSRF protected:</strong> This GUI server binds strictly to <code>127.0.0.1</code> and validates <code>Host</code>, <code>Origin</code>, and a per-session random CSRF token on every write endpoint.</li>
           </ul>
         </div>
@@ -867,7 +971,12 @@ let compareReport = null;
 let waveformMode = "nits";
 let jobPollTimer = null;
 let pollErrors = 0;
+let benchPollTimer = null;
+let benchPollErrors = 0;
+let currentBenchName = "";
+let savedBenches = [];
 let loadRunSeq = 0;
+let loadBenchSeq = 0;
 let auditSeq = 0;
 let compareSeq = 0;
 let heartbeatTimer = null;
@@ -923,7 +1032,7 @@ async function apiPost(path, body) {
 }
 
 function switchView(name) {
-  for (const v of ["setup", "results", "about"]) {
+  for (const v of ["setup", "bench", "results", "about"]) {
     document.getElementById("view-" + v).classList.toggle("active", v === name);
     document.getElementById("nav-" + v).classList.toggle("active", v === name);
   }
@@ -937,12 +1046,16 @@ function switchView(name) {
 
 function populateStagePresets() {
   const sel = document.getElementById("sel-stage");
+  const bsel = document.getElementById("bench-stage");
   const presets = (appInfo && Array.isArray(appInfo.stage_presets)) ? appInfo.stage_presets : [];
-  sel.innerHTML = presets.map(p =>
+  const optsHtml = presets.map(p =>
     `<option value="${esc(p.key)}">${esc(p.label)}</option>`
   ).join("");
+  sel.innerHTML = optsHtml;
+  if (bsel) bsel.innerHTML = optsHtml;
   if (appInfo && appInfo.default_stage_preset) {
     sel.value = appInfo.default_stage_preset;
+    if (bsel) bsel.value = appInfo.default_stage_preset;
   }
   onStageSelectChange();
 }
@@ -994,7 +1107,7 @@ function setInstallKind(kind) {
     document.getElementById("in-em-sd").value = d.sd;
     const em = appInfo && appInfo.emissary_recomp;
     document.getElementById("bo-auto-note").textContent = (em && em.detected)
-      ? `Auto-detected EmissaryRecomp ${em.version || ""} (zero-copy hard links + read-only game/DATA).`
+      ? `Auto-detected EmissaryRecomp ${em.version || ""} (zero-copy hard links + read-only Brawl .iso or game/DATA).`
       : "EmissaryRecomp not found in Brawl Online netplay folder; fill paths manually.";
   } else {
     const d = pathDrafts[kind] || pathDrafts.project_plus;
@@ -1063,11 +1176,239 @@ async function initApp() {
       };
     }
     populateStagePresets();
+    // Configure Software Bench defaults from auto-detected installs + PresentMon status
+    const hasBo = Boolean(appInfo && appInfo.brawl_online && appInfo.brawl_online.detected);
+    const hasEm = Boolean(appInfo && appInfo.emissary_recomp && appInfo.emissary_recomp.detected);
+    const hasBb = Boolean(appInfo && appInfo.brawlback && appInfo.brawlback.detected);
+    const anyDetected = hasBo || hasEm || hasBb;
+    document.getElementById("bench-tgt-bo").checked = anyDetected ? hasBo : true;
+    document.getElementById("bench-tgt-em").checked = anyDetected ? hasEm : true;
+    document.getElementById("bench-tgt-bb").checked = anyDetected ? hasBb : true;
+    const pmBadge = document.getElementById("bench-pm-badge");
+    if (appInfo && appInfo.presentmon && appInfo.presentmon.detected) {
+      pmBadge.className = "badge b-pass";
+      pmBadge.textContent = "PRESENTMON ETW: READY";
+    } else {
+      pmBadge.className = "badge b-info";
+      pmBadge.textContent = "DXGI ONLY (PRESENTMON OPTIONAL)";
+    }
     setInstallKind("brawl_online");
     await refreshRuns();
+    await refreshBenches();
   } catch (err) {
     console.error(err);
   }
+}
+
+function setBenchControlsDisabled(disabled) {
+  document.getElementById("btn-bench-run").disabled = disabled;
+  document.getElementById("btn-bench-mock").disabled = disabled;
+}
+
+async function startBench(isMock) {
+  const targets = [];
+  if (document.getElementById("bench-tgt-bo").checked) targets.push("brawl_online");
+  if (document.getElementById("bench-tgt-em").checked) targets.push("emissary_recomp");
+  if (document.getElementById("bench-tgt-bb").checked) targets.push("brawlback");
+  if (!targets.length) {
+    alert("Select at least one target emulator to benchmark.");
+    return;
+  }
+  const primaryStage = document.getElementById("bench-stage").value || "battlefield_duel_64";
+  const stages = [primaryStage];
+  if (document.getElementById("bench-add-hd").checked && primaryStage !== "dream_land_hd") {
+    stages.push("dream_land_hd");
+  }
+  const flashes = Math.max(5, Math.min(500, parseInt(document.getElementById("bench-flashes").value, 10) || 80));
+  const displayMode = document.getElementById("bench-display").value || "borderless";
+  const pacingOnly = document.getElementById("bench-pacing-only").checked;
+  if (displayMode === "exclusive" && !pacingOnly) {
+    alert("Exclusive Fullscreen requires Pacing-only mode (DXGI Desktop Duplication cannot sample pixels in Exclusive Fullscreen).");
+    return;
+  }
+  const payload = {
+    targets,
+    stages,
+    display_mode: displayMode,
+    num_flashes: flashes,
+    pacing_only: pacingOnly,
+    mock: Boolean(isMock),
+  };
+
+  document.getElementById("bench-job-panel").style.display = "block";
+  document.getElementById("bench-job-badge").className = "badge b-info";
+  document.getElementById("bench-job-badge").textContent = "STARTING";
+  document.getElementById("bench-job-logs").textContent = "Starting software benchmark matrix...";
+  setBenchControlsDisabled(true);
+  benchPollErrors = 0;
+
+  try {
+    await apiPost("/api/bench", payload);
+    pollBenchJob();
+  } catch (err) {
+    document.getElementById("bench-job-badge").className = "badge b-fail";
+    document.getElementById("bench-job-badge").textContent = "ERROR";
+    document.getElementById("bench-job-logs").textContent = "ERROR: " + err.message;
+    setBenchControlsDisabled(false);
+  }
+}
+
+async function pollBenchJob() {
+  if (benchPollTimer) clearTimeout(benchPollTimer);
+  try {
+    const job = await apiGet("/api/bench-job");
+    benchPollErrors = 0;
+    const badge = document.getElementById("bench-job-badge");
+    const logs = document.getElementById("bench-job-logs");
+    logs.textContent = (job.logs || []).join("\n");
+    logs.scrollTop = logs.scrollHeight;
+    if (job.status === "running") {
+      badge.className = "badge b-info";
+      badge.textContent = `RUNNING (${String(job.mode || "").toUpperCase()})`;
+      benchPollTimer = setTimeout(pollBenchJob, 400);
+    } else if (job.status === "done") {
+      badge.className = "badge b-pass";
+      badge.textContent = "COMPLETE";
+      setBenchControlsDisabled(false);
+      await refreshBenches();
+      if (job.result_filename) {
+        await loadBench(job.result_filename);
+      }
+    } else if (job.status === "error") {
+      badge.className = "badge b-fail";
+      badge.textContent = "FAILED";
+      setBenchControlsDisabled(false);
+    }
+  } catch (err) {
+    benchPollErrors++;
+    if (benchPollErrors <= 5) {
+      benchPollTimer = setTimeout(pollBenchJob, 800);
+      return;
+    }
+    document.getElementById("bench-job-badge").className = "badge b-warn";
+    document.getElementById("bench-job-badge").textContent = "POLL LOST";
+    setBenchControlsDisabled(false);
+  }
+}
+
+async function refreshBenches() {
+  try {
+    const data = await apiGet("/api/benches");
+    savedBenches = data.benches || [];
+    document.getElementById("nav-bench-chip").textContent = String(savedBenches.length);
+    const sel = document.getElementById("sel-bench-history");
+    if (!savedBenches.length) {
+      sel.innerHTML = '<option value="">No saved benchmarks yet</option>';
+      document.getElementById("btn-export-bench-html").disabled = true;
+      return;
+    }
+    sel.innerHTML = savedBenches.map(b =>
+      `<option value="${esc(b.filename)}">${esc(b.filename)} (${b.entry_count} configs${b.is_mock ? ", MOCK" : ""})</option>`
+    ).join("");
+    if (currentBenchName && savedBenches.some(b => b.filename === currentBenchName)) {
+      sel.value = currentBenchName;
+    } else if (!currentBenchName) {
+      await loadBench(savedBenches[0].filename);
+    }
+  } catch (_) {}
+}
+
+async function loadSelectedBench() {
+  const fn = document.getElementById("sel-bench-history").value;
+  if (fn) await loadBench(fn);
+}
+
+async function loadBench(filename) {
+  const seq = ++loadBenchSeq;
+  try {
+    const suite = await apiGet("/api/benches/" + encodeURIComponent(filename));
+    if (seq !== loadBenchSeq) return;
+    currentBenchName = filename;
+    document.getElementById("sel-bench-history").value = filename;
+    document.getElementById("btn-export-bench-html").disabled = false;
+    renderBenchSuite(suite);
+  } catch (err) {
+    if (seq !== loadBenchSeq) return;
+    document.getElementById("bench-results-body").innerHTML =
+      `<div style="color:var(--warn);">Could not load benchmark: ${esc(err.message)}</div>`;
+  }
+}
+
+function exportBenchHtml() {
+  if (!currentBenchName) return;
+  window.location.href = "/api/benches/" + encodeURIComponent(currentBenchName) + "/html";
+}
+
+function renderBenchSuite(suite) {
+  const entries = Array.isArray(suite && suite.entries) ? suite.entries : [];
+  if (!entries.length) {
+    document.getElementById("bench-results-body").innerHTML =
+      '<div style="color:var(--muted);">Benchmark suite has no entries.</div>';
+    return;
+  }
+  const avgs = entries
+    .filter(e => !e.error && e.latency && e.latency.samples > 0)
+    .map(e => num(e.latency.avg_ms));
+  const fastest = avgs.length ? Math.min(...avgs) : null;
+  const diagItems = [];
+  const rows = entries.map(e => {
+    const p = e.presentmon || e.dxgi_pacing;
+    if (e.error) {
+      return `<tr><td><strong>${esc(e.target_label)}</strong></td><td>${esc(e.stage_label)}</td><td><code>${esc(e.gfx_backend)}</code> / ${esc(e.display_mode)}</td><td colspan="7" style="color:var(--fail);">ERROR: ${esc(e.error)}</td></tr>`;
+    }
+    const hasLat = Boolean(e.latency && e.latency.samples > 0);
+    const avgS = hasLat ? `<strong>${fmt(e.latency.avg_ms, 2)} ms</strong>` : "n/a";
+    let deltaS = "--";
+    if (hasLat && fastest !== null) {
+      const d = num(e.latency.avg_ms) - fastest;
+      deltaS = Math.abs(d) < 0.05 ? '<span class="badge b-pass">FASTEST</span>' : `+${d.toFixed(2)} ms`;
+    }
+    const medS = hasLat ? `${fmt(e.latency.median_ms, 2)} ms (${fmt(e.latency.p10_ms, 1)}-${fmt(e.latency.p90_ms, 1)})` : "n/a";
+    const fpsS = p ? `${fmt(p.avg_fps, 1)} / ${fmt(p.fps_1pct_low, 1)} FPS` : "n/a";
+    const p99S = p ? `${fmt(p.frame_time_p99_ms, 2)} ms (${Math.trunc(num(p.stutters_over_25ms))} &gt;25ms)` : "n/a";
+    const resS = (num(e.cpu_time_s) > 0 || num(e.peak_ram_mib) > 0)
+      ? `${fmt(e.cpu_time_s, 1)}s / ${fmt(e.peak_ram_mib, 0)} MiB`
+      : "n/a";
+    const pmS = p ? (p.primary_present_mode ? esc(p.primary_present_mode) : "DXGI") : "n/a";
+    if (Array.isArray(e.diagnostics)) {
+      for (const d of e.diagnostics) {
+        const sev = String(d.severity || "info").toLowerCase();
+        const cls = sev === "pass" ? "b-pass" : sev === "fail" ? "b-fail" : sev === "warn" ? "b-warn" : "b-info";
+        diagItems.push(
+          `<div class="diag-item"><span class="badge ${cls}">${esc(sev)}</span><div><div class="diag-title">${esc(e.target_label)} (${esc(e.stage_label)}): ${esc(d.title || "")}</div><div class="diag-detail">${esc(d.detail || "")}</div></div></div>`
+        );
+      }
+    }
+    return `<tr>
+      <td><strong>${esc(e.target_label)}</strong></td>
+      <td>${esc(e.stage_label)}</td>
+      <td><code>${esc(e.gfx_backend)}</code> / ${esc(e.display_mode)}</td>
+      <td class="num">${avgS}</td>
+      <td class="num">${deltaS}</td>
+      <td class="num">${medS}</td>
+      <td class="num">${fpsS}</td>
+      <td class="num">${p99S}</td>
+      <td class="num">${resS}</td>
+      <td>${pmS}</td>
+    </tr>`;
+  }).join("");
+  const diagHtml = diagItems.length
+    ? `<div style="margin-top:14px;"><div class="panel-title" style="margin-bottom:8px;">Frame Pacing &amp; Flip Diagnostics</div><div class="diag-list">${diagItems.join("")}</div></div>`
+    : "";
+  document.getElementById("bench-results-body").innerHTML = `
+    <div style="overflow-x:auto;">
+      <table>
+        <thead>
+          <tr>
+            <th>Target</th><th>Stage</th><th>Backend / Mode</th>
+            <th class="num">Avg In-&gt;Present</th><th class="num">Delta</th>
+            <th class="num">Median (p10-p90)</th><th class="num">Avg / 1% Low</th>
+            <th class="num">Frame p99 (Hitches)</th><th class="num">CPU / RAM</th><th>Flip Model</th>
+          </tr>
+        </thead>
+        <tbody>${rows}</tbody>
+      </table>
+    </div>${diagHtml}`;
 }
 
 async function runAudit() {
@@ -1514,6 +1855,26 @@ function renderResults() {
     document.getElementById("stack-legend").innerHTML = "";
     document.getElementById("breakdown-tbody").innerHTML =
       '<tr><td colspan="3" style="color:var(--muted);">No latency breakdown available for this capture.</td></tr>';
+  }
+
+  // PresentMon ETW Frame Pacing & Flip Model (if captured alongside run)
+  const pt = currentReport.present_telemetry;
+  const ptPanel = document.getElementById("pt-panel");
+  if (pt && typeof pt === "object" && num(pt.frames_captured, 0) > 0) {
+    ptPanel.style.display = "block";
+    document.getElementById("pt-title").textContent =
+      `Frame Pacing & Flip Model (${pt.source || "presentmon"})`;
+    const gpuS = pt.gpu_render_avg_ms != null ? `${fmt(pt.gpu_render_avg_ms, 2)} ms` : "n/a";
+    const apiS = pt.present_api_avg_ms != null ? `${fmt(pt.present_api_avg_ms, 2)} ms` : "n/a";
+    const dispS = pt.display_latency_avg_ms != null ? `${fmt(pt.display_latency_avg_ms, 2)} ms` : "n/a";
+    const dispLbl = esc(pt.display_latency_label || "MsUntilDisplayed");
+    document.getElementById("pt-tbody").innerHTML = `
+      <tr><td>Primary Windows PresentMode</td><td class="num"><code>${esc(pt.primary_present_mode || "n/a")}</code></td><td style="color:var(--muted);">Hardware Flip bypasses DWM compositor queueing</td></tr>
+      <tr><td>Avg / 1% Low / 0.1% Low FPS</td><td class="num">${fmt(pt.avg_fps, 1)} / ${fmt(pt.fps_1pct_low, 1)} / ${fmt(pt.fps_01pct_low, 1)} FPS</td><td style="color:var(--muted);">n=${Math.trunc(num(pt.frames_captured))} frames (${Math.trunc(num(pt.dropped_frames))} dropped)</td></tr>
+      <tr><td>Frame Time (p50 / p95 / p99 / max)</td><td class="num">${fmt(pt.frame_time_p50_ms, 2)} / ${fmt(pt.frame_time_p95_ms, 2)} / ${fmt(pt.frame_time_p99_ms, 2)} / ${fmt(pt.frame_time_max_ms, 2)} ms</td><td style="color:var(--muted);">Hitches: ${Math.trunc(num(pt.stutters_over_20ms))} &gt;20ms, ${Math.trunc(num(pt.stutters_over_25ms))} &gt;25ms</td></tr>
+      <tr><td>GPU Render / Present API / ${dispLbl}</td><td class="num">${gpuS} / ${apiS} / ${dispS}</td><td style="color:var(--muted);">Kernel ETW render duration, Present() stall, and ${dispLbl}</td></tr>`;
+  } else {
+    ptPanel.style.display = "none";
   }
 
   // Online Latency Projections (Brawl Online / EmissaryRecomp vs Brawlback)

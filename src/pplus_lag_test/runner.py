@@ -33,6 +33,11 @@ from .analysis import (
     convert_waveforms_to_nits,
     render_html_report,
 )
+from .bench import (
+    PresentMonRecorder,
+    PresentTelemetrySummary,
+    present_telemetry_diagnostics,
+)
 from .config_audit import (
     AuditReport,
     DolphinInstall,
@@ -522,6 +527,8 @@ class RunOptions:
     mock_adapter: bool = False
     skip_dolphin_launch: bool = False
     reclaim_timeout_s: float = 10.0
+    enable_presentmon: bool = True
+    presentmon_exe: Path | None = None
 
 
 def resolve_install(opts: RunOptions) -> DolphinInstall:
@@ -664,6 +671,7 @@ def build_report_from_capture(
     crt_reference_label: str = "Est. P+ Wii + CRT (58.2 + 1f)",
     include_online_projections: bool = True,
     stage_label: str = "selected stage",
+    present_telemetry: PresentTelemetrySummary | None = None,
     extra_notes: list[str] | None = None,
 ) -> FullLagReport:
     """Analyze all runs in an AdapterCapture and assemble a FullLagReport."""
@@ -719,6 +727,8 @@ def build_report_from_capture(
         if primary is not None
         else []
     )
+    if present_telemetry is not None:
+        diagnostics.extend(present_telemetry_diagnostics(present_telemetry))
     notes = list(extra_notes or [])
     notes.append(
         "CRT reference baseline defaults to Melee CRT (58.2 ms) + 1 frame (~74.9 ms) for Brawl's "
@@ -738,6 +748,7 @@ def build_report_from_capture(
         capture=capture,
         waveforms_nits=waveforms_nits,
         diagnostics=diagnostics,
+        present_telemetry=present_telemetry.to_dict() if present_telemetry else None,
         notes=notes,
     )
 
@@ -776,8 +787,8 @@ def run_lag_test(
                 missing_em.append("EmissaryRecomp UserData folder")
             elif not (install.user_dir / "Codes" / "RSBE01.gct").is_file():
                 missing_em.append("EmissaryRecomp UserData/Codes/RSBE01.gct")
-            if install.emissary_game_dir is None or not install.emissary_game_dir.is_dir():
-                missing_em.append("Extracted Brawl disc folder (game/DATA)")
+            if install.emissary_game_dir is None or not install.emissary_game_dir.exists():
+                missing_em.append("Brawl disc image (.iso) or extracted game/DATA folder")
             if install.sd_raw is None or not install.sd_raw.is_file():
                 missing_em.append("sd.raw image")
             if missing_em:
@@ -944,6 +955,7 @@ def run_lag_test(
             # Release USB interface so Dolphin / EmissaryRecomp can open the GameCube adapter cleanly.
             adapter.close()
 
+        present_telemetry: PresentTelemetrySummary | None = None
         if will_launch and launch_cmd is not None:
             if is_emissary:
                 emu_name = "Project+ EmissaryRecomp"
@@ -964,7 +976,13 @@ def run_lag_test(
                 f"  5. Close {emu_name} to collect results and generate your JSON + HTML report."
             )
             proc = subprocess.Popen(launch_cmd, cwd=launch_cwd, env=launch_env)
+            pm_rec: PresentMonRecorder | None = None
             try:
+                if opts.enable_presentmon:
+                    pm_rec = PresentMonRecorder(presentmon_exe=opts.presentmon_exe, skip_initial_seconds=5.0)
+                    started = pm_rec.start(proc.pid)
+                    if started or opts.presentmon_exe is not None or pm_rec.exe is not None:
+                        log(f"  Telemetry: {pm_rec.status_message}")
                 rc = proc.wait()
                 if rc != 0:
                     log(f"  Note: {emu_name} exited with code {rc}; proceeding to collect adapter RAM results.")
@@ -977,6 +995,15 @@ def run_lag_test(
                         proc.kill()
                         proc.wait(timeout=10)
                 raise
+            finally:
+                if pm_rec is not None:
+                    present_telemetry = pm_rec.stop_and_parse()
+                    if present_telemetry is not None:
+                        log(
+                            f"  PresentMon: {present_telemetry.primary_present_mode or 'n/a'} | "
+                            f"{present_telemetry.avg_fps:.1f} FPS (1% low {present_telemetry.fps_1pct_low:.1f}) | "
+                            f"p99 {present_telemetry.frame_time_p99_ms:.2f} ms"
+                        )
         else:
             log("Step 3/4: Skipping emulator launch (mock/dry-run mode).")
     finally:
@@ -1026,6 +1053,7 @@ def run_lag_test(
         crt_reference_label=opts.crt_reference_label,
         include_online_projections=(install.kind in ("brawl_online", "brawlback", "emissary_recomp")),
         stage_label=preset.label,
+        present_telemetry=present_telemetry,
         extra_notes=extra_notes,
     )
 
