@@ -629,7 +629,7 @@
   <aside class="rail">
     <div class="brand">
       <div class="brand-title"><span class="brand-dot"></span> P+ Lag Test</div>
-      <div class="brand-sub">RAM-ONLY | NO FLASH WRITES</div>
+      <div class="brand-sub">STOCK FW | AUTO MODE SWITCH</div>
     </div>
 
     <nav class="nav">
@@ -667,7 +667,7 @@
       <div class="page-head">
         <div>
           <h1>Project+ Lossless Adapter Lag Test</h1>
-          <p class="subtitle">Uses your adapter's stock Slippi Lag Test mode with zero firmware writes and zero sd.raw copying.</p>
+          <p class="subtitle">Automatically switches your Lossless Adapter into stock Slippi Lag Test mode, measures, and restores Switch/Dolphin mode right after - no LAM2 needed and no firmware flashing.</p>
         </div>
         <div class="row">
           <button class="btn" onclick="triggerImport()">Import JSON / LAM2 Capture</button>
@@ -683,17 +683,18 @@
             <span id="setup-pm-badge" class="badge b-info">PRESENTMON: CHECKING</span>
           </div>
           <div class="row">
-            <button id="btn-check-adapter" class="btn" onclick="checkAdapter(false)">Check Adapter (RAM-Only)</button>
+            <button id="btn-restore-adapter" class="btn btn-ghost" style="display:none" onclick="restoreAdapterMode()">Restore Switch/Dolphin Mode</button>
+            <button id="btn-check-adapter" class="btn" onclick="checkAdapter(false)">Check Adapter</button>
           </div>
         </div>
         <div class="adapter-box">
           <div>
             <div class="row" style="gap:8px;margin-bottom:4px;">
               <span id="adapter-badge" class="badge b-info">NOT CHECKED</span>
-              <strong id="adapter-headline">Ready when you are (USB not polled on startup)</strong>
+              <strong id="adapter-headline">Leave adapter in normal Switch/Dolphin mode (USB not polled on startup)</strong>
             </div>
             <div id="adapter-msg" style="font-size:12.5px;color:var(--muted);">
-              Put your Lossless Adapter into stock Slippi Lag Test mode (via the adapter button or LAM2, with LAM2 closed), then click <strong>Check Adapter</strong>. Never flashes firmware.
+              Close Dolphin and LAM2 so the adapter is free, then click <strong>Start Project+ Lag Test</strong> (or <strong>Check Adapter</strong> first). Switches automatically into stock Slippi Lag Test mode and restores Switch/Dolphin mode when done. Never flashes firmware.
             </div>
           </div>
         </div>
@@ -1012,6 +1013,10 @@
               </div>
               <div style="display:flex;flex-direction:column;gap:8px;margin-top:10px;">
                 <label class="check-row">
+                  <input id="chk-autoswitch" type="checkbox" checked />
+                  <span>Auto-switch Lossless Adapter into stock Slippi Lag Test mode &amp; restore Switch/Dolphin mode after test</span>
+                </label>
+                <label class="check-row">
                   <input id="chk-autoboot" type="checkbox" checked />
                   <span>Auto-boot straight to 2P 99-stock Versus (uncheck for manual CSS/SSS)</span>
                 </label>
@@ -1041,8 +1046,8 @@
         <div class="flow-stepper">
           <div id="flow-s1" class="flow-step">
             <div class="flow-step-num">STEP 1</div>
-            <div class="flow-step-title">Arm Adapter</div>
-            <div class="flow-step-desc">Sending RAM-only lag-test config to your Lossless Adapter.</div>
+            <div class="flow-step-title">Switch &amp; Arm Adapter</div>
+            <div class="flow-step-desc">Switching into stock Slippi Lag Test mode and sending RAM config.</div>
           </div>
           <div id="flow-s2" class="flow-step">
             <div class="flow-step-num">STEP 2</div>
@@ -1056,8 +1061,8 @@
           </div>
           <div id="flow-s4" class="flow-step">
             <div class="flow-step-num">STEP 4</div>
-            <div class="flow-step-title">Collect &amp; Analyze</div>
-            <div class="flow-step-desc">Reading adapter RAM + PresentMon ETW and opening Results.</div>
+            <div class="flow-step-title">Collect &amp; Restore</div>
+            <div class="flow-step-desc">Reading adapter RAM + PresentMon ETW, restoring Switch/Dolphin mode, and opening Results.</div>
           </div>
         </div>
         <details id="job-log-drawer" class="drawer" style="margin-top:4px;padding-top:8px;">
@@ -1349,8 +1354,8 @@
         <div class="panel">
           <div class="panel-head"><h2 class="panel-title">Hardware Safety Guarantees</h2></div>
           <ul style="margin:0;padding-left:18px;color:var(--muted);line-height:1.7;">
-            <li><strong>Zero firmware writes / no custom firmware:</strong> The USB client implements ONLY the 11 volatile RAM-only control requests of stock <code>LAG_TEST_AUTO_MELEE</code> mode (<code>27..32, 42, 100, 101, 200, 201</code>) with a strict per-request direction allowlist. Bootloader and flash-write commands do not exist in this codebase.</li>
-            <li><strong>Zero automatic USB polling:</strong> Opening this app never touches your Lossless Adapter until you explicitly click <em>Check Adapter</em> or <em>Start Project+ Lag Test</em>.</li>
+            <li><strong>Zero firmware flashing / no custom binaries:</strong> Never uploads firmware, kernels, profiles, or mode tables, and structurally omits BOOTSEL and arbitrary flash writes. All lag-test commands use volatile RAM-only control transfers (<code>27..32, 42, 100, 101, 200, 201</code>) plus <code>bRequest=66</code> for rebooting into Configuration mode. Automatic mode switching writes ONLY the adapter's hardcoded 1-byte active mode slot index (<code>0x1C000</code>) to launch your already-installed stock Slippi Lag Test mode and restores your previous mode automatically when done (disable <em>Auto-switch</em> for strict zero-write RAM-only operation).</li>
+            <li><strong>Zero automatic USB polling:</strong> Opening this app never touches your Lossless Adapter until you explicitly click <em>Check Adapter</em>, <em>Restore Switch/Dolphin Mode</em>, or <em>Start Project+ Lag Test</em>.</li>
             <li><strong>Zero multi-GB duplication (BYOF):</strong> Dolphin and Brawlback runs point <code>WiiSDCardPath</code> read-only at your existing <code>sd.raw</code> (<code>WiiSDCardAllowWrites = False</code>, preserving Brawlback's exact SD hash check). EmissaryRecomp runs use hard links for <code>WiiCompiled.exe</code>, DLLs, and <code>sd.raw</code> with <code>BRAWL_SD_VOLATILE_WRITES=1</code> and point <code>dvd_root</code> read-only at your existing Brawl <code>.iso</code> disc image (v0.7.10+) or extracted <code>game/DATA</code> folder.</li>
             <li><strong>Localhost-only + CSRF protected:</strong> This GUI server binds strictly to <code>127.0.0.1</code> and validates <code>Host</code>, <code>Origin</code>, and a per-session random CSRF token on every write endpoint.</li>
           </ul>
@@ -1403,6 +1408,8 @@ let compareSeq = 0;
 let heartbeatTimer = null;
 let appStopped = false;
 let kindInitialized = false;
+let usbOpInFlight = false;
+let runJobInFlight = false;
 const pathDrafts = {
   brawl_online: { dolphin: "", launcher: "", userdir: "", iso: "", sd: "" },
   brawlback: { dolphin: "", launcher: "", userdir: "", iso: "", sd: "" },
@@ -1434,6 +1441,12 @@ function setRunControlsDisabled(disabled) {
   document.getElementById("btn-run-hw").disabled = disabled;
   document.getElementById("btn-run-mock").disabled = disabled;
   document.getElementById("btn-check-adapter").disabled = disabled;
+  const restoreBtn = document.getElementById("btn-restore-adapter");
+  if (restoreBtn) restoreBtn.disabled = disabled;
+}
+
+function syncRunControlsDisabled() {
+  setRunControlsDisabled(usbOpInFlight || runJobInFlight);
 }
 
 async function apiGet(path) {
@@ -2068,45 +2081,103 @@ function renderAudit(rep) {
 }
 
 async function checkAdapter(mock) {
-  const btn = document.getElementById("btn-check-adapter");
-  btn.disabled = true;
+  if (usbOpInFlight || runJobInFlight) return;
+  const restoreBtn = document.getElementById("btn-restore-adapter");
+  usbOpInFlight = true;
+  syncRunControlsDisabled();
   document.getElementById("adapter-badge").className = "badge b-info";
   document.getElementById("adapter-badge").textContent = "CHECKING";
-  document.getElementById("adapter-headline").textContent = "Querying DeviceId (bRequest=42, RAM-only)...";
+  document.getElementById("adapter-headline").textContent = "Probing Lossless Adapter (read-only)...";
   try {
     const st = await apiPost("/api/adapter-status", { mock: Boolean(mock) });
     const badge = document.getElementById("adapter-badge");
+    const autoSwitchEnabled = Boolean(document.getElementById("chk-autoswitch")?.checked);
+    if (restoreBtn) {
+      restoreBtn.style.display = st.can_restore_dolphin ? "inline-flex" : "none";
+    }
     if (st.ready_for_lag_test) {
-      badge.className = "badge b-pass";
-      badge.textContent = "READY";
-      document.getElementById("adapter-headline").textContent =
-        `Slippi Lag Test Mode (Board rev ${st.board_revision || "?"}, FW v${st.program_version || "?"})`;
+      if (st.device_mode === "LAG_TEST_AUTO_MELEE") {
+        badge.className = "badge b-pass";
+        badge.textContent = "READY (LAG TEST)";
+        document.getElementById("adapter-headline").textContent =
+          `Slippi Lag Test Mode (Board rev ${st.board_revision || "?"}, FW v${st.program_version || "?"})`;
+        document.getElementById("adapter-msg").textContent = st.message || "";
+      } else if (!autoSwitchEnabled) {
+        badge.className = "badge b-warn";
+        badge.textContent = "MANUAL SWITCH NEEDED";
+        document.getElementById("adapter-headline").textContent =
+          `${st.device_mode || "Switch/Dolphin"} Mode - Auto-switch is turned off`;
+        document.getElementById("adapter-msg").textContent =
+          "Auto-switch is unchecked under Paths & Advanced Options. Re-enable Auto-switch (recommended) or switch the adapter to Slippi Lag Test mode manually before starting.";
+      } else if (st.device_mode === "CONFIG_MODE") {
+        badge.className = "badge b-pass";
+        badge.textContent = "READY (AUTO-SWITCH)";
+        document.getElementById("adapter-headline").textContent =
+          `Configuration Mode (will auto-launch Slippi Lag Test slot #${st.lag_test_slot_index ?? "?"})`;
+        document.getElementById("adapter-msg").textContent = st.message || "";
+      } else {
+        badge.className = "badge b-pass";
+        badge.textContent = "READY (AUTO-SWITCH)";
+        document.getElementById("adapter-headline").textContent =
+          `${st.device_mode || "Switch/Dolphin"} Mode (auto-switches for test & restores right after)`;
+        document.getElementById("adapter-msg").textContent = st.message || "";
+      }
     } else if (st.connected) {
       badge.className = "badge b-warn";
-      badge.textContent = st.device_mode || "WRONG MODE";
-      document.getElementById("adapter-headline").textContent = `Adapter connected, switch mode first`;
+      badge.textContent = st.device_mode || "ATTENTION";
+      document.getElementById("adapter-headline").textContent = "Adapter detected - action needed";
+      document.getElementById("adapter-msg").textContent = st.message || "";
     } else {
       badge.className = "badge b-fail";
       badge.textContent = "NOT FOUND";
       document.getElementById("adapter-headline").textContent = "Lossless Adapter not accessible";
+      document.getElementById("adapter-msg").textContent = st.message || "";
     }
-    document.getElementById("adapter-msg").textContent = st.message || "";
   } catch (err) {
     document.getElementById("adapter-badge").className = "badge b-fail";
     document.getElementById("adapter-badge").textContent = "ERROR";
     document.getElementById("adapter-headline").textContent = "Adapter query failed";
     document.getElementById("adapter-msg").textContent = err.message;
   } finally {
-    btn.disabled = false;
+    usbOpInFlight = false;
+    syncRunControlsDisabled();
+  }
+}
+
+async function restoreAdapterMode() {
+  if (usbOpInFlight || runJobInFlight) return;
+  const restoreBtn = document.getElementById("btn-restore-adapter");
+  usbOpInFlight = true;
+  syncRunControlsDisabled();
+  document.getElementById("adapter-badge").className = "badge b-info";
+  document.getElementById("adapter-badge").textContent = "RESTORING";
+  document.getElementById("adapter-headline").textContent = "Switching Lossless Adapter back to Switch/Dolphin mode...";
+  try {
+    const res = await apiPost("/api/adapter-restore", { mock: false });
+    const autoSwitchEnabled = Boolean(document.getElementById("chk-autoswitch")?.checked);
+    document.getElementById("adapter-badge").className = "badge b-pass";
+    document.getElementById("adapter-badge").textContent = autoSwitchEnabled ? "READY (AUTO-SWITCH)" : "SWITCH/DOLPHIN";
+    document.getElementById("adapter-headline").textContent = "Restored to Switch/Dolphin Mode";
+    document.getElementById("adapter-msg").textContent = res.message || "Adapter restored.";
+    if (restoreBtn) restoreBtn.style.display = "none";
+  } catch (err) {
+    document.getElementById("adapter-badge").className = "badge b-warn";
+    document.getElementById("adapter-badge").textContent = "RESTORE FAILED";
+    document.getElementById("adapter-headline").textContent = "Could not restore Switch/Dolphin mode";
+    document.getElementById("adapter-msg").textContent = err.message;
+    if (restoreBtn) restoreBtn.style.display = "inline-flex";
+  } finally {
+    usbOpInFlight = false;
+    syncRunControlsDisabled();
   }
 }
 
 function updateFlowStepper(status, logText) {
   let stage = 1;
   if (status === "done") stage = 5;
-  else if (/Step 4\/4|Reclaiming Lossless Adapter/i.test(logText)) stage = 4;
-  else if (/Step 3\/4|Launching /i.test(logText)) stage = 3;
-  else if (/Adapter ready|Step 2\/4/i.test(logText)) stage = 2;
+  else if (/Step 4\/4|Reclaiming Lossless Adapter|Auto-restore:/i.test(logText)) stage = 4;
+  else if (/Active Rollback LIVE/i.test(logText)) stage = 3;
+  else if (/Step 3\/4|Launching /i.test(logText)) stage = 2;
   for (let i = 1; i <= 4; i++) {
     const el = document.getElementById(`flow-s${i}`);
     if (!el) continue;
@@ -2134,6 +2205,7 @@ async function startRun(isMock) {
     crt_preset: crtPreset,
     crt_reference_ms: Number.isFinite(parsedCrt) ? parsedCrt : 74.9,
     auto_boot: document.getElementById("chk-autoboot").checked,
+    auto_switch_mode: document.getElementById("chk-autoswitch").checked,
     use_variance_reduction: document.getElementById("chk-varred").checked,
     await_button_press: document.getElementById("chk-await").checked,
     rollback_mode: rollbackMode,
@@ -2149,7 +2221,8 @@ async function startRun(isMock) {
   const logDrawer = document.getElementById("job-log-drawer");
   if (logDrawer) logDrawer.open = (rollbackMode === "active_rollback");
   updateFlowStepper("running", "");
-  setRunControlsDisabled(true);
+  runJobInFlight = true;
+  syncRunControlsDisabled();
   pollErrors = 0;
   document.getElementById("job-logs").textContent = "Starting run...";
 
@@ -2161,7 +2234,25 @@ async function startRun(isMock) {
     document.getElementById("job-badge").textContent = "ERROR";
     document.getElementById("job-logs").textContent = "ERROR: " + err.message;
     if (logDrawer) logDrawer.open = true;
-    setRunControlsDisabled(false);
+    runJobInFlight = false;
+    syncRunControlsDisabled();
+  }
+}
+
+function maybeSurfaceRestoreControl(job, fullLog) {
+  const restoreBtn = document.getElementById("btn-restore-adapter");
+  if (!restoreBtn || job.mode !== "hardware") return;
+  const needsRestore = /Restore Switch\/Dolphin Mode|could not auto-restore/i.test(fullLog);
+  if (needsRestore || job.status === "error") {
+    restoreBtn.style.display = "inline-flex";
+  }
+  if (/could not auto-restore/i.test(fullLog)) {
+    document.getElementById("adapter-badge").className = "badge b-warn";
+    document.getElementById("adapter-badge").textContent = "RESTORE NEEDED";
+    document.getElementById("adapter-headline").textContent =
+      "Adapter may still be in Slippi Lag Test or Configuration mode";
+    document.getElementById("adapter-msg").textContent =
+      "Click 'Restore Switch/Dolphin Mode' above (or unplug and replug your adapter) before playing.";
   }
 }
 
@@ -2178,13 +2269,17 @@ async function pollJob() {
     updateFlowStepper(job.status, fullLog);
 
     if (job.status === "running") {
+      runJobInFlight = true;
+      syncRunControlsDisabled();
       badge.className = "badge b-info";
       badge.textContent = `RUNNING (${String(job.mode || "").toUpperCase()})`;
       jobPollTimer = setTimeout(pollJob, 400);
     } else if (job.status === "done") {
       badge.className = "badge b-pass";
       badge.textContent = "COMPLETE";
-      setRunControlsDisabled(false);
+      runJobInFlight = false;
+      syncRunControlsDisabled();
+      maybeSurfaceRestoreControl(job, fullLog);
       if (job.result_filename) {
         document.getElementById("btn-open-job-result").style.display = "inline-flex";
         document.getElementById("btn-open-job-result").dataset.file = job.result_filename;
@@ -2198,7 +2293,9 @@ async function pollJob() {
       const logDrawer = document.getElementById("job-log-drawer");
       if (logDrawer) logDrawer.open = true;
       badge.textContent = "FAILED";
-      setRunControlsDisabled(false);
+      runJobInFlight = false;
+      syncRunControlsDisabled();
+      maybeSurfaceRestoreControl(job, fullLog);
     }
   } catch (err) {
     pollErrors++;
@@ -2209,7 +2306,8 @@ async function pollJob() {
     document.getElementById("job-badge").className = "badge b-warn";
     document.getElementById("job-badge").textContent = "POLL LOST";
     document.getElementById("job-logs").textContent += `\nWARNING: Lost contact with local server (${err.message}).`;
-    setRunControlsDisabled(false);
+    runJobInFlight = false;
+    syncRunControlsDisabled();
   }
 }
 

@@ -6,10 +6,11 @@ window (Edge/Chrome ``--app`` mode when available, else the default browser).
 
 Hardware safety:
   - Never polls or opens the USB adapter automatically on startup or page load.
-  - Only checks or arms the adapter when the user explicitly clicks "Check Adapter"
-    or "Start Project+ Lag Test", using the RAM-only ``usb_protocol`` client.
-  - Serializes USB adapter access and blocks adapter status checks while a live
-    hardware run is in progress.
+  - Only checks, restores, or arms the adapter when the user explicitly clicks
+    "Check Adapter", "Restore Switch/Dolphin Mode", or "Start Project+ Lag Test",
+    using ``usb_protocol`` (stock firmware only; optional 1-byte mode-slot selector).
+  - Serializes USB adapter access and blocks adapter status checks, mode restores,
+    and app shutdown while a live hardware run or USB operation is in progress.
 """
 
 from __future__ import annotations
@@ -209,6 +210,7 @@ class GuiAppState:
         self.csrf_token = secrets.token_hex(32)
         self.lock = threading.Lock()
         self._usb_lock = threading.Lock()
+        self._usb_ops_active = 0
         self.job = JobState()
         self.bench_job = JobState()
         self._client_factory = client_factory or (
@@ -235,7 +237,11 @@ class GuiAppState:
 
     def is_job_running(self) -> bool:
         with self.lock:
-            return self.job.status == "running" or self.bench_job.status == "running"
+            return (
+                self.job.status == "running"
+                or self.bench_job.status == "running"
+                or self._usb_ops_active > 0
+            )
 
     def snapshot_job(self) -> dict[str, Any]:
         with self.lock:
@@ -246,11 +252,11 @@ class GuiAppState:
             return asdict(self.bench_job)
 
     def check_adapter_status(self, *, mock: bool = False) -> tuple[HTTPStatus, dict[str, Any]]:
-        """Explicit user-triggered RAM-only adapter mode query (zero flash writes)."""
+        """Explicit user-triggered read-only adapter mode probe across Game and Config modes."""
         if not self._usb_lock.acquire(blocking=False):
             return (
                 HTTPStatus.CONFLICT,
-                {"error": "Another adapter USB check is already in progress."},
+                {"error": "Another adapter USB operation is already in progress."},
             )
         try:
             with self.lock:
@@ -259,50 +265,62 @@ class GuiAppState:
                         HTTPStatus.CONFLICT,
                         {"error": "Cannot check adapter while a hardware lag test is actively running."},
                     )
-            client = self.make_client(mock=mock)
+                self._usb_ops_active += 1
             try:
-                client.connect()
+                client = self.make_client(mock=mock)
                 try:
-                    dev_id = client.get_device_id()
-                    ready = dev_id == DeviceId.LAG_TEST_AUTO_MELEE
-                    info: dict[str, Any] = {
-                        "connected": True,
-                        "device_id": int(dev_id),
-                        "device_mode": dev_id.name,
-                        "ready_for_lag_test": ready,
-                        "mock": mock,
-                    }
-                    if ready:
-                        static_data = client.get_static_data()
-                        info["board_revision"] = static_data.board_revision_str
-                        info["program_version"] = static_data.program_version_str
-                        info["message"] = (
-                            f"Adapter ready in Slippi Lag Test mode "
-                            f"(board rev {static_data.board_revision_str}, "
-                            f"firmware v{static_data.program_version_str})."
-                        )
-                    else:
-                        info["message"] = (
-                            f"Adapter detected in {dev_id.name} mode (DeviceId={int(dev_id)}). "
-                            "This tool never writes firmware or changes modes in flash. Switch "
-                            "the adapter into Slippi Lag Test mode using its mode button or "
-                            "Lossless Adapter Manager 2, close LAM2, then check again."
-                        )
+                    info = client.probe_status()
+                    info["mock"] = mock
                     return HTTPStatus.OK, info
-                finally:
-                    client.close()
-            except AdapterProtocolError as exc:
-                return (
-                    HTTPStatus.OK,
-                    {
-                        "connected": False,
-                        "device_id": 0,
-                        "device_mode": "DISCONNECTED",
-                        "ready_for_lag_test": False,
-                        "mock": mock,
-                        "message": str(exc),
-                    },
-                )
+                except AdapterProtocolError as exc:
+                    return (
+                        HTTPStatus.OK,
+                        {
+                            "connected": False,
+                            "device_id": 0,
+                            "device_mode": "DISCONNECTED",
+                            "ready_for_lag_test": False,
+                            "auto_switch_supported": False,
+                            "can_restore_dolphin": False,
+                            "mock": mock,
+                            "message": str(exc),
+                        },
+                    )
+            finally:
+                with self.lock:
+                    self._usb_ops_active = max(0, self._usb_ops_active - 1)
+        finally:
+            self._usb_lock.release()
+
+    def restore_adapter_dolphin_mode(self, *, mock: bool = False) -> tuple[HTTPStatus, dict[str, Any]]:
+        """Explicit user-triggered recovery back to Switch/Dolphin mode."""
+        if not self._usb_lock.acquire(blocking=False):
+            return (
+                HTTPStatus.CONFLICT,
+                {"error": "Another adapter USB operation is already in progress."},
+            )
+        try:
+            with self.lock:
+                if not mock and self.job.status == "running" and self.job.mode == "hardware":
+                    return (
+                        HTTPStatus.CONFLICT,
+                        {"error": "Cannot switch adapter mode while a hardware lag test is actively running."},
+                    )
+                self._usb_ops_active += 1
+            try:
+                client = self.make_client(mock=mock)
+                try:
+                    res = client.switch_to_dolphin_mode()
+                    res["mock"] = mock
+                    return HTTPStatus.OK, res
+                except AdapterProtocolError as exc:
+                    return (
+                        HTTPStatus.BAD_REQUEST,
+                        {"error": str(exc)},
+                    )
+            finally:
+                with self.lock:
+                    self._usb_ops_active = max(0, self._usb_ops_active - 1)
         finally:
             self._usb_lock.release()
 
@@ -649,8 +667,9 @@ class GuiAppState:
             crt_reference_label=crt_label,
             await_button_press=bool(payload.get("await_button_press", False)),
             use_variance_reduction=bool(payload.get("use_variance_reduction", True)),
-            auto_boot=bool(payload.get("auto_boot", True)),
+            auto_boot=auto_boot_flag,
             suppress_pause=bool(payload.get("suppress_pause", True)),
+            auto_switch_mode=bool(payload.get("auto_switch_mode", True)),
             mock_adapter=is_mock,
             skip_dolphin_launch=is_mock,
             overrides=overrides,
@@ -668,7 +687,7 @@ class GuiAppState:
             if not usb_acquired:
                 return (
                     HTTPStatus.CONFLICT,
-                    "Adapter USB check is currently in progress. Wait a moment and retry.",
+                    "Another adapter USB operation is currently in progress. Wait a moment and retry.",
                 )
         try:
             with self.lock:
@@ -1270,6 +1289,16 @@ def _make_handler(state: GuiAppState, port: int) -> type[BaseHTTPRequestHandler]
                 self._send_json(status_obj, http_status)
                 return
 
+            if path == "/api/adapter-restore":
+                body = self._read_json_body()
+                if body is None:
+                    return
+                http_status, status_obj = state.restore_adapter_dolphin_mode(
+                    mock=bool(body.get("mock", False))
+                )
+                self._send_json(status_obj, http_status)
+                return
+
             if path == "/api/run":
                 body = self._read_json_body()
                 if body is None:
@@ -1319,7 +1348,7 @@ def _make_handler(state: GuiAppState, port: int) -> type[BaseHTTPRequestHandler]
                     return
                 if state.is_job_running():
                     self._send_json(
-                        {"error": "Cannot quit while a lag test or software benchmark is actively running. Close the emulator or wait for capture to finish first."},
+                        {"error": "Cannot quit while a lag test, benchmark, or adapter USB operation is actively running. Close the emulator or wait for it to finish first."},
                         HTTPStatus.CONFLICT,
                         close=True,
                     )
@@ -1407,7 +1436,11 @@ def _start_lifecycle_watchdog(
     def _watch() -> None:
         while not state.shutdown_event.wait(1.0):
             with state.lock:
-                running = state.job.status == "running" or state.bench_job.status == "running"
+                running = (
+                    state.job.status == "running"
+                    or state.bench_job.status == "running"
+                    or state._usb_ops_active > 0
+                )
                 seen = state.client_seen
                 closed_at = state.client_closed_at
                 last_ping = state.last_client_ping

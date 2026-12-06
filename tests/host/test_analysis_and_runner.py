@@ -31,7 +31,11 @@ from pplus_lag_test.runner import (  # noqa: E402
     resolve_install,
     run_lag_test,
 )
-from pplus_lag_test.usb_protocol import LagTestRunInfo, MockAdapterClient  # noqa: E402
+from pplus_lag_test.usb_protocol import (  # noqa: E402
+    LagTestRunInfo,
+    MockAdapterClient,
+    ModeSwitchState,
+)
 
 
 class AnalysisAndRunnerTests(unittest.TestCase):
@@ -504,6 +508,153 @@ class AnalysisAndRunnerTests(unittest.TestCase):
             with self.assertRaises(FileNotFoundError) as ctx:
                 run_lag_test(opts, client=NeverTouchUsbClient(), log=lambda _: None)
             self.assertIn("Brawlback Client", str(ctx.exception))
+
+    def test_run_lag_test_auto_switch_order_and_restore_on_error(self):
+        class LifecycleClient(MockAdapterClient):
+            def __init__(self, *, fail_on_launch: bool = False):
+                super().__init__(mean_latency_ms=33.0, sample_count=40)
+                self.events: list[str] = []
+                self.fail_on_launch = fail_on_launch
+
+            def ensure_lag_test_mode(self, *, log=None) -> ModeSwitchState:
+                self.events.append("ensure")
+                return ModeSwitchState(
+                    initial_mode="switch_dolphin",
+                    switched_from_game_to_config=True,
+                    switched_from_config_to_lag_test=True,
+                    restore_mode_index=0,
+                    lag_test_mode_index=1,
+                )
+
+            def connect(self) -> None:
+                self.events.append("connect")
+                super().connect()
+
+            def send_runtime_config(self, config) -> None:
+                self.events.append("config")
+                super().send_runtime_config(config)
+
+            def launch_lag_test(self) -> None:
+                self.events.append("launch")
+                if self.fail_on_launch:
+                    raise RuntimeError("simulated launch failure")
+                super().launch_lag_test()
+
+            def collect_capture(self):
+                self.events.append("collect")
+                return super().collect_capture()
+
+            def close(self) -> None:
+                self.events.append("close")
+                super().close()
+
+            def restore_mode(self, state: ModeSwitchState, *, log=None, reclaim_timeout_s=5.0) -> bool:
+                self.events.append("restore")
+                return getattr(self, "restore_return", True)
+
+        with tempfile.TemporaryDirectory() as td:
+            # 1. Normal auto-switch run collects capture BEFORE restoring adapter mode
+            c1 = LifecycleClient()
+            opts1 = RunOptions(
+                output_dir=Path(td) / "out1",
+                mock_adapter=False,
+                skip_dolphin_launch=True,
+                auto_switch_mode=True,
+            )
+            run_lag_test(opts1, client=c1, log=lambda _: None)
+            self.assertEqual(
+                c1.events,
+                ["ensure", "connect", "config", "launch", "close", "connect", "collect", "close", "restore"],
+            )
+
+            # 2. Mid-run error STILL triggers restore_mode in finally
+            c2 = LifecycleClient(fail_on_launch=True)
+            opts2 = RunOptions(
+                output_dir=Path(td) / "out2",
+                mock_adapter=False,
+                skip_dolphin_launch=True,
+                auto_switch_mode=True,
+            )
+            with self.assertRaises(RuntimeError):
+                run_lag_test(opts2, client=c2, log=lambda _: None)
+            self.assertEqual(c2.events, ["ensure", "connect", "config", "launch", "close", "restore"])
+
+            # 3. auto_switch_mode=False skips both ensure_lag_test_mode and restore_mode
+            c3 = LifecycleClient()
+            opts3 = RunOptions(
+                output_dir=Path(td) / "out3",
+                mock_adapter=False,
+                skip_dolphin_launch=True,
+                auto_switch_mode=False,
+            )
+            run_lag_test(opts3, client=c3, log=lambda _: None)
+            self.assertNotIn("ensure", c3.events)
+            self.assertNotIn("restore", c3.events)
+
+            # 4. restore_mode returning False logs an explicit recovery warning (never silent)
+            c4 = LifecycleClient()
+            c4.restore_return = False  # type: ignore[attr-defined]
+            logs4: list[str] = []
+            run_lag_test(
+                RunOptions(
+                    output_dir=Path(td) / "out4",
+                    mock_adapter=False,
+                    skip_dolphin_launch=True,
+                    auto_switch_mode=True,
+                ),
+                client=c4,
+                log=logs4.append,
+            )
+            self.assertTrue(any("could not auto-restore" in line for line in logs4))
+            self.assertTrue(any("Restore Switch/Dolphin Mode" in line for line in logs4))
+
+            # 5. Legacy 7-method AdapterClient without mode-switch methods still works with auto_switch_mode=True
+            backing = MockAdapterClient(mean_latency_ms=34.0, sample_count=30)
+
+            class LegacySevenMethodClient:
+                connect = backing.connect
+                close = backing.close
+                get_device_id = backing.get_device_id
+                get_static_data = backing.get_static_data
+                send_runtime_config = backing.send_runtime_config
+                launch_lag_test = backing.launch_lag_test
+                collect_capture = backing.collect_capture
+
+            run_lag_test(
+                RunOptions(
+                    output_dir=Path(td) / "out5",
+                    mock_adapter=False,
+                    skip_dolphin_launch=True,
+                    auto_switch_mode=True,
+                ),
+                client=LegacySevenMethodClient(),  # type: ignore[arg-type]
+                log=lambda _: None,
+            )
+
+    def test_cli_restore_adapter_and_run_error_handling(self):
+        from unittest.mock import patch
+        from pplus_lag_test.cli import main as cli_main
+        from pplus_lag_test.usb_protocol import AdapterProtocolError
+
+        class FakeOkCliAdapter:
+            def switch_to_dolphin_mode(self, *, log=None):
+                return {"restored": True, "device_mode": "SWITCH_DOLPHIN", "message": "Restored ok."}
+
+        class FakeErrCliAdapter:
+            def switch_to_dolphin_mode(self, *, log=None):
+                raise AdapterProtocolError("No adapter found")
+
+        with patch("pplus_lag_test.cli.LibUsbAdapterClient", return_value=FakeOkCliAdapter()):
+            self.assertEqual(cli_main(["restore-adapter"]), 0)
+
+        with patch("pplus_lag_test.cli.LibUsbAdapterClient", return_value=FakeErrCliAdapter()):
+            self.assertEqual(cli_main(["restore-adapter"]), 1)
+
+        with patch("pplus_lag_test.cli.run_lag_test", side_effect=AdapterProtocolError("Adapter busy")) as m_run:
+            rc = cli_main(["run", "--no-auto-switch"])
+            self.assertEqual(rc, 1)
+            called_opts = m_run.call_args.args[0]
+            self.assertFalse(called_opts.auto_switch_mode)
 
 
 if __name__ == "__main__":

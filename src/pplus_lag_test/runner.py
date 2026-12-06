@@ -76,6 +76,7 @@ from .usb_protocol import (
     LagTestRuntimeConfig,
     LibUsbAdapterClient,
     MockAdapterClient,
+    ModeSwitchState,
 )
 
 
@@ -1147,6 +1148,7 @@ class RunOptions:
     use_variance_reduction: bool = True
     auto_boot: bool = True
     suppress_pause: bool = True
+    auto_switch_mode: bool = True
     mock_adapter: bool = False
     skip_dolphin_launch: bool = False
     reclaim_timeout_s: float = 10.0
@@ -1896,276 +1898,319 @@ def run_lag_test(
         else (MockAdapterClient() if opts.mock_adapter else LibUsbAdapterClient())
     )
 
+    mode_switch_state: ModeSwitchState | None = None
+    capture: AdapterCapture | None = None
+    present_telemetry: PresentTelemetrySummary | None = None
     try:
-        log("Step 2/4: Connecting to Lossless Adapter (RAM-only lag-test mode, zero flash writes)...")
-        adapter.connect()
         try:
-            static_info = adapter.get_static_data()
-            log(
-                f"  Adapter ready: board rev {static_info.board_revision_str}, "
-                f"lag-test firmware v{static_info.program_version_str}"
-            )
-            rt_cfg = LagTestRuntimeConfig(
-                dont_use_variance_reduction=0 if opts.use_variance_reduction else 1,
-                trigger_init_sequence_with_a_button_press=0,
-                milliseconds_to_wait_to_trigger_init_sequence=1000,
-                dont_turn_off_slippi_delay_during_test=0,
-                await_button_press_after_match_start=1 if opts.await_button_press else 0,
-            )
-            adapter.send_runtime_config(rt_cfg)
-            adapter.launch_lag_test()
-        finally:
-            # Release USB interface so Dolphin / EmissaryRecomp can open the GameCube adapter cleanly.
-            adapter.close()
-
-        present_telemetry: PresentTelemetrySummary | None = None
-        if will_launch and launch_cmd is not None:
-            if is_emissary:
-                emu_name = "Project+ EmissaryRecomp"
-            elif install.kind == "brawlback":
-                emu_name = "Brawlback Dolphin"
+            ensure_fn = getattr(adapter, "ensure_lag_test_mode", None)
+            if opts.auto_switch_mode and not opts.mock_adapter and callable(ensure_fn):
+                log("Step 2/4: Checking Lossless Adapter mode (auto-switching into stock Slippi Lag Test mode if needed)...")
+                mode_switch_state = ensure_fn(log=log)
             else:
-                emu_name = "Project+ Dolphin"
-            boot_hint = "~8s" if (is_emissary or is_active_rb) else "~5s"
-            rb_note = (
-                f"\n  Active Rollback mode: wait for 'Active Rollback LIVE' (~8-10s) before pressing the adapter button."
-                if is_active_rb
-                else ""
-            )
-            log(
-                f"Step 3/4: Launching {emu_name}.{rb_note}\n"
-                f"  1. Wait {boot_hint} for the solid white screen, then ~6s for the boot-rumble handshake\n"
-                "     and adapter init sequence to finish (screen may toggle black/white during init).\n"
-                "  2. Hold the back of the adapter (photodiode hole) against the vertical center of\n"
-                "     your display.\n"
-                "  3. Press the adapter button ONCE to start flashing (WARNING: screen flashes >10x/s;\n"
-                "     look away if photosensitive). Hold steady for 20+ seconds.\n"
-                "  4. Press the adapter button AGAIN to stop flashing and save the run.\n"
-                f"  5. Close {emu_name} to collect results and generate your JSON + HTML report."
-            )
-            proc = subprocess.Popen(launch_cmd, cwd=launch_cwd, env=launch_env)
-            proc_peer: subprocess.Popen[bytes] | None = None
-            rb_stop = threading.Event()
-            rb_thread: threading.Thread | None = None
-            pm_rec: PresentMonRecorder | None = None
+                log("Step 2/4: Connecting to Lossless Adapter (RAM-only lag-test mode, zero flash writes)...")
+            adapter.connect()
             try:
-                if peer_cmd is not None and bo_ports is not None:
-                    peer_kwargs: dict[str, Any] = {
-                        "env": peer_env,
-                        "stdout": subprocess.DEVNULL,
-                        "stderr": subprocess.DEVNULL,
-                    }
-                    if os.name == "nt" and hasattr(subprocess, "STARTUPINFO"):
-                        si = subprocess.STARTUPINFO()
-                        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-                        si.wShowWindow = 7  # SW_SHOWMINNOACTIVE
-                        peer_kwargs["startupinfo"] = si
-                    proc_peer = subprocess.Popen(peer_cmd, **peer_kwargs)
-                    h1, h2, u1_udp, u2_udp = bo_ports
+                static_info = adapter.get_static_data()
+                log(
+                    f"  Adapter ready: board rev {static_info.board_revision_str}, "
+                    f"lag-test firmware v{static_info.program_version_str}"
+                )
+                rt_cfg = LagTestRuntimeConfig(
+                    dont_use_variance_reduction=0 if opts.use_variance_reduction else 1,
+                    trigger_init_sequence_with_a_button_press=0,
+                    milliseconds_to_wait_to_trigger_init_sequence=1000,
+                    dont_turn_off_slippi_delay_during_test=0,
+                    await_button_press_after_match_start=1 if opts.await_button_press else 0,
+                )
+                adapter.send_runtime_config(rt_cfg)
+                adapter.launch_lag_test()
+            finally:
+                # Release USB interface so Dolphin / EmissaryRecomp can open the GameCube adapter cleanly.
+                adapter.close()
 
-                    def _coord_bo_gprb() -> None:
-                        try:
-                            for hp in (h1, h2):
-                                dead = time.monotonic() + 14.0
-                                ready_h = False
+            if will_launch and launch_cmd is not None:
+                if is_emissary:
+                    emu_name = "Project+ EmissaryRecomp"
+                elif install.kind == "brawlback":
+                    emu_name = "Brawlback Dolphin"
+                else:
+                    emu_name = "Project+ Dolphin"
+                boot_hint = "~8s" if (is_emissary or is_active_rb) else "~5s"
+                rb_note = (
+                    f"\n  Active Rollback mode: wait for 'Active Rollback LIVE' (~8-10s) before pressing the adapter button."
+                    if is_active_rb
+                    else ""
+                )
+                log(
+                    f"Step 3/4: Launching {emu_name}.{rb_note}\n"
+                    f"  1. Wait {boot_hint} for the solid white screen, then ~6s for the boot-rumble handshake\n"
+                    "     and adapter init sequence to finish (screen may toggle black/white during init).\n"
+                    "  2. Hold the back of the adapter (photodiode hole) against the vertical center of\n"
+                    "     your display.\n"
+                    "  3. Press the adapter button ONCE to start flashing (WARNING: screen flashes >10x/s;\n"
+                    "     look away if photosensitive). Hold steady for 20+ seconds.\n"
+                    "  4. Press the adapter button AGAIN to stop flashing and save the run.\n"
+                    f"  5. Close {emu_name} to collect results and generate your JSON + HTML report."
+                )
+                proc = subprocess.Popen(launch_cmd, cwd=launch_cwd, env=launch_env)
+                proc_peer: subprocess.Popen[bytes] | None = None
+                rb_stop = threading.Event()
+                rb_thread: threading.Thread | None = None
+                pm_rec: PresentMonRecorder | None = None
+                try:
+                    if peer_cmd is not None and bo_ports is not None:
+                        peer_kwargs: dict[str, Any] = {
+                            "env": peer_env,
+                            "stdout": subprocess.DEVNULL,
+                            "stderr": subprocess.DEVNULL,
+                        }
+                        if os.name == "nt" and hasattr(subprocess, "STARTUPINFO"):
+                            si = subprocess.STARTUPINFO()
+                            si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+                            si.wShowWindow = 7  # SW_SHOWMINNOACTIVE
+                            peer_kwargs["startupinfo"] = si
+                        proc_peer = subprocess.Popen(peer_cmd, **peer_kwargs)
+                        h1, h2, u1_udp, u2_udp = bo_ports
+
+                        def _coord_bo_gprb() -> None:
+                            try:
+                                for hp in (h1, h2):
+                                    dead = time.monotonic() + 14.0
+                                    ready_h = False
+                                    while not rb_stop.is_set() and time.monotonic() < dead:
+                                        if proc.poll() is not None or (
+                                            proc_peer is not None and proc_peer.poll() is not None
+                                        ):
+                                            return
+                                        try:
+                                            reply = _brawl_online_harness_rpc(hp, {"cmd": "status"}, timeout=1.0)
+                                            if reply.get("ok") is True:
+                                                ready_h = True
+                                                break
+                                        except (OSError, ValueError):
+                                            time.sleep(0.2)
+                                    if not ready_h:
+                                        log("  Warning: Brawl Online harness port did not respond; rollback not armed.")
+                                        with rb_lock:
+                                            if rollback_session is not None:
+                                                rollback_session["status_detail"] = "Harness port timeout."
+                                        return
+                                r1 = _brawl_online_harness_rpc(
+                                    h1,
+                                    {
+                                        "cmd": "gprb_connect",
+                                        "role": "host",
+                                        "port": u1_udp,
+                                        "host": "127.0.0.1",
+                                        "remote_port": u2_udp,
+                                        "delay": rb_delay,
+                                    },
+                                    timeout=3.0,
+                                )
+                                r2 = _brawl_online_harness_rpc(
+                                    h2,
+                                    {
+                                        "cmd": "gprb_connect",
+                                        "role": "join",
+                                        "port": u2_udp,
+                                        "host": "127.0.0.1",
+                                        "remote_port": u1_udp,
+                                        "delay": rb_delay,
+                                    },
+                                    timeout=3.0,
+                                )
+                                if r1.get("ok") is not True or r2.get("ok") is not True:
+                                    err_msg = str(r1.get("error") or r2.get("error") or "unknown error")
+                                    log(f"  Warning: Brawl Online gprb_connect failed ({err_msg}); rollback not armed.")
+                                    with rb_lock:
+                                        if rollback_session is not None:
+                                            rollback_session["status_detail"] = f"gprb_connect rejected: {err_msg}"
+                                    return
+                                log(f"  Brawl Online localhost peer connected (delay={rb_delay}f); waiting for match start barrier...")
+                                dead = time.monotonic() + 25.0
                                 while not rb_stop.is_set() and time.monotonic() < dead:
                                     if proc.poll() is not None or (
                                         proc_peer is not None and proc_peer.poll() is not None
                                     ):
                                         return
                                     try:
-                                        reply = _brawl_online_harness_rpc(hp, {"cmd": "status"}, timeout=1.0)
-                                        if reply.get("ok") is True:
-                                            ready_h = True
-                                            break
+                                        resp = _brawl_online_harness_rpc(h1, {"cmd": "gprb_status"}, timeout=2.0)
+                                        res = resp.get("result", {}) if resp.get("ok") is True else {}
                                     except (OSError, ValueError):
-                                        time.sleep(0.2)
-                                if not ready_h:
-                                    log("  Warning: Brawl Online harness port did not respond; rollback not armed.")
-                                    with rb_lock:
-                                        if rollback_session is not None:
-                                            rollback_session["status_detail"] = "Harness port timeout."
-                                    return
-                            r1 = _brawl_online_harness_rpc(
-                                h1,
-                                {
-                                    "cmd": "gprb_connect",
-                                    "role": "host",
-                                    "port": u1_udp,
-                                    "host": "127.0.0.1",
-                                    "remote_port": u2_udp,
-                                    "delay": rb_delay,
-                                },
-                                timeout=3.0,
-                            )
-                            r2 = _brawl_online_harness_rpc(
-                                h2,
-                                {
-                                    "cmd": "gprb_connect",
-                                    "role": "join",
-                                    "port": u2_udp,
-                                    "host": "127.0.0.1",
-                                    "remote_port": u1_udp,
-                                    "delay": rb_delay,
-                                },
-                                timeout=3.0,
-                            )
-                            if r1.get("ok") is not True or r2.get("ok") is not True:
-                                err_msg = str(r1.get("error") or r2.get("error") or "unknown error")
-                                log(f"  Warning: Brawl Online gprb_connect failed ({err_msg}); rollback not armed.")
-                                with rb_lock:
-                                    if rollback_session is not None:
-                                        rollback_session["status_detail"] = f"gprb_connect rejected: {err_msg}"
-                                return
-                            log(f"  Brawl Online localhost peer connected (delay={rb_delay}f); waiting for match start barrier...")
-                            dead = time.monotonic() + 25.0
-                            while not rb_stop.is_set() and time.monotonic() < dead:
-                                if proc.poll() is not None or (
-                                    proc_peer is not None and proc_peer.poll() is not None
-                                ):
-                                    return
-                                try:
-                                    resp = _brawl_online_harness_rpc(h1, {"cmd": "gprb_status"}, timeout=2.0)
-                                    res = resp.get("result", {}) if resp.get("ok") is True else {}
-                                except (OSError, ValueError):
+                                        time.sleep(0.4)
+                                        continue
+                                    if isinstance(res, dict) and res.get("phase") == "running":
+                                        with rb_lock:
+                                            if rollback_session is not None:
+                                                rollback_session["verified_running"] = True
+                                                rollback_session["region_ranges"] = _safe_bounded_int(
+                                                    res.get("region_ranges"), 0, 0, 100000
+                                                )
+                                                rollback_session["status_detail"] = (
+                                                    f"Verified live Gprb::Session running (delay={rb_delay}f, "
+                                                    f"PadsHostDecoded active, RollbackPresentPacing={'On' if eff_bo_pacing else 'Off'})."
+                                                )
+                                        log(
+                                            f"  Active Rollback LIVE: Brawl Online Gprb::Session running "
+                                            f"(delay={rb_delay}f, PadsHostDecoded active, "
+                                            f"RollbackPresentPacing={'On' if eff_bo_pacing else 'Off'})."
+                                        )
+                                        return
                                     time.sleep(0.4)
-                                    continue
-                                if isinstance(res, dict) and res.get("phase") == "running":
-                                    with rb_lock:
-                                        if rollback_session is not None:
-                                            rollback_session["verified_running"] = True
-                                            rollback_session["region_ranges"] = _safe_bounded_int(
-                                                res.get("region_ranges"), 0, 0, 100000
-                                            )
-                                            rollback_session["status_detail"] = (
-                                                f"Verified live Gprb::Session running (delay={rb_delay}f, "
-                                                f"PadsHostDecoded active, RollbackPresentPacing={'On' if eff_bo_pacing else 'Off'})."
-                                            )
-                                    log(
-                                        f"  Active Rollback LIVE: Brawl Online Gprb::Session running "
-                                        f"(delay={rb_delay}f, PadsHostDecoded active, "
-                                        f"RollbackPresentPacing={'On' if eff_bo_pacing else 'Off'})."
-                                    )
+                                with rb_lock:
+                                    if rollback_session is not None and not rollback_session.get("verified_running"):
+                                        rollback_session["status_detail"] = (
+                                            "Gprb::Session connected; did not reach 'running' within 25s."
+                                        )
+                            except Exception as exc:
+                                log(f"  Warning: Brawl Online rollback coordinator error: {exc}")
+
+                        rb_thread = threading.Thread(target=_coord_bo_gprb, name="pplus-bo-gprb", daemon=True)
+                        rb_thread.start()
+                    elif bb_log_path is not None and is_active_rb:
+
+                        def _watch_bb_gekkonet() -> None:
+                            dead = time.monotonic() + 20.0
+                            while not rb_stop.is_set() and time.monotonic() < dead:
+                                if proc.poll() is not None:
                                     return
+                                if bb_log_path is not None and bb_log_path.is_file():
+                                    try:
+                                        txt = bb_log_path.read_text(encoding="utf-8", errors="replace")
+                                    except OSError:
+                                        txt = ""
+                                    if "GekkoNet: Started project-plus" in txt:
+                                        with rb_lock:
+                                            if rollback_session is not None:
+                                                rollback_session["verified_running"] = True
+                                                rollback_session["status_detail"] = (
+                                                    f"Verified live Brawlback GekkoNet UDP session "
+                                                    f"(delay={rb_delay}f, rollback_window={rb_window}f, vi_begin_field)."
+                                                )
+                                        log(
+                                            f"  Active Rollback LIVE: Brawlback GekkoNet session running "
+                                            f"(delay={rb_delay}f, rollback_window={rb_window}f, vi_begin_field)."
+                                        )
+                                        return
                                 time.sleep(0.4)
-                            with rb_lock:
-                                if rollback_session is not None and not rollback_session.get("verified_running"):
-                                    rollback_session["status_detail"] = (
-                                        "Gprb::Session connected; did not reach 'running' within 25s."
-                                    )
-                        except Exception as exc:
-                            log(f"  Warning: Brawl Online rollback coordinator error: {exc}")
 
-                    rb_thread = threading.Thread(target=_coord_bo_gprb, name="pplus-bo-gprb", daemon=True)
-                    rb_thread.start()
-                elif bb_log_path is not None and is_active_rb:
+                        rb_thread = threading.Thread(target=_watch_bb_gekkonet, name="pplus-bb-watch", daemon=True)
+                        rb_thread.start()
 
-                    def _watch_bb_gekkonet() -> None:
-                        dead = time.monotonic() + 20.0
-                        while not rb_stop.is_set() and time.monotonic() < dead:
-                            if proc.poll() is not None:
-                                return
-                            if bb_log_path is not None and bb_log_path.is_file():
-                                try:
-                                    txt = bb_log_path.read_text(encoding="utf-8", errors="replace")
-                                except OSError:
-                                    txt = ""
-                                if "GekkoNet: Started project-plus" in txt:
-                                    with rb_lock:
-                                        if rollback_session is not None:
-                                            rollback_session["verified_running"] = True
-                                            rollback_session["status_detail"] = (
-                                                f"Verified live Brawlback GekkoNet UDP session "
-                                                f"(delay={rb_delay}f, rollback_window={rb_window}f, vi_begin_field)."
-                                            )
-                                    log(
-                                        f"  Active Rollback LIVE: Brawlback GekkoNet session running "
-                                        f"(delay={rb_delay}f, rollback_window={rb_window}f, vi_begin_field)."
-                                    )
-                                    return
-                            time.sleep(0.4)
-
-                    rb_thread = threading.Thread(target=_watch_bb_gekkonet, name="pplus-bb-watch", daemon=True)
-                    rb_thread.start()
-
-                if opts.enable_presentmon:
-                    pm_rec = PresentMonRecorder(
-                        presentmon_exe=opts.presentmon_exe,
-                        skip_initial_seconds=8.0 if is_active_rb else 5.0,
-                    )
-                    started = pm_rec.start(proc.pid)
-                    if started or opts.presentmon_exe is not None or pm_rec.exe is not None:
-                        log(f"  Telemetry: {pm_rec.status_message}")
-                rc = proc.wait()
-                if rc != 0:
-                    log(f"  Note: {emu_name} exited with code {rc}; proceeding to collect adapter RAM results.")
-            except BaseException:
-                if proc.poll() is None:
-                    proc.terminate()
-                    try:
-                        proc.wait(timeout=10)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
-                        proc.wait(timeout=10)
-                raise
-            finally:
-                rb_stop.set()
-                if proc_peer is not None:
-                    try:
-                        if proc_peer.poll() is None:
-                            proc_peer.terminate()
-                            try:
-                                proc_peer.wait(timeout=5)
-                            except subprocess.TimeoutExpired:
-                                proc_peer.kill()
+                    if opts.enable_presentmon:
+                        pm_rec = PresentMonRecorder(
+                            presentmon_exe=opts.presentmon_exe,
+                            skip_initial_seconds=8.0 if is_active_rb else 5.0,
+                        )
+                        started = pm_rec.start(proc.pid)
+                        if started or opts.presentmon_exe is not None or pm_rec.exe is not None:
+                            log(f"  Telemetry: {pm_rec.status_message}")
+                    rc = proc.wait()
+                    if rc != 0:
+                        log(f"  Note: {emu_name} exited with code {rc}; proceeding to collect adapter RAM results.")
+                except BaseException:
+                    if proc.poll() is None:
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=10)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            proc.wait(timeout=10)
+                    raise
+                finally:
+                    rb_stop.set()
+                    if proc_peer is not None:
+                        try:
+                            if proc_peer.poll() is None:
+                                proc_peer.terminate()
                                 try:
                                     proc_peer.wait(timeout=5)
                                 except subprocess.TimeoutExpired:
-                                    pass
-                    except OSError:
-                        pass
-                if rb_thread is not None and rb_thread.is_alive():
-                    try:
-                        rb_thread.join(timeout=3.5)
-                    except RuntimeError:
-                        pass
-                if pm_rec is not None:
-                    try:
-                        present_telemetry = pm_rec.stop_and_parse()
-                        if present_telemetry is not None:
-                            log(
-                                f"  PresentMon: {present_telemetry.primary_present_mode or 'n/a'} | "
-                                f"{present_telemetry.avg_fps:.1f} FPS (1% low {present_telemetry.fps_1pct_low:.1f}) | "
-                                f"p99 {present_telemetry.frame_time_p99_ms:.2f} ms"
-                            )
-                    except Exception as exc:
-                        log(f"  Warning: PresentMon teardown error ({exc}).")
-        else:
-            log("Step 3/4: Skipping emulator launch (mock/dry-run mode).")
-    finally:
-        if bb_rendezvous is not None:
-            bb_rendezvous.stop()
-        if tmp_ctx is not None:
-            try:
-                tmp_ctx.cleanup()
-            except OSError as exc:
-                log(f"  Warning: temporary runtime cleanup deferred ({exc}).")
+                                    proc_peer.kill()
+                                    try:
+                                        proc_peer.wait(timeout=5)
+                                    except subprocess.TimeoutExpired:
+                                        pass
+                        except OSError:
+                            pass
+                    if rb_thread is not None and rb_thread.is_alive():
+                        try:
+                            rb_thread.join(timeout=3.5)
+                        except RuntimeError:
+                            pass
+                    if pm_rec is not None:
+                        try:
+                            present_telemetry = pm_rec.stop_and_parse()
+                            if present_telemetry is not None:
+                                log(
+                                    f"  PresentMon: {present_telemetry.primary_present_mode or 'n/a'} | "
+                                    f"{present_telemetry.avg_fps:.1f} FPS (1% low {present_telemetry.fps_1pct_low:.1f}) | "
+                                    f"p99 {present_telemetry.frame_time_p99_ms:.2f} ms"
+                                )
+                        except Exception as exc:
+                            log(f"  Warning: PresentMon teardown error ({exc}).")
+            else:
+                log("Step 3/4: Skipping emulator launch (mock/dry-run mode).")
+        finally:
+            if bb_rendezvous is not None:
+                bb_rendezvous.stop()
+            if tmp_ctx is not None:
+                try:
+                    tmp_ctx.cleanup()
+                except OSError as exc:
+                    log(f"  Warning: temporary runtime cleanup deferred ({exc}).")
 
-    log("Step 4/4: Reclaiming Lossless Adapter and reading RAM results...")
-    deadline = time.monotonic() + opts.reclaim_timeout_s
-    capture: AdapterCapture | None = None
-    while True:
-        try:
-            adapter.connect()
+        log("Step 4/4: Reclaiming Lossless Adapter and reading RAM results...")
+        deadline = time.monotonic() + opts.reclaim_timeout_s
+        while True:
             try:
-                capture = adapter.collect_capture()
-            finally:
-                adapter.close()
-            break
-        except Exception:
-            if time.monotonic() >= deadline or opts.mock_adapter:
-                raise
-            time.sleep(0.4)
+                adapter.connect()
+                try:
+                    capture = adapter.collect_capture()
+                finally:
+                    adapter.close()
+                break
+            except Exception:
+                if time.monotonic() >= deadline or opts.mock_adapter:
+                    raise
+                time.sleep(0.4)
+    finally:
+        restore_fn = getattr(adapter, "restore_mode", None)
+        if (
+            mode_switch_state is not None
+            and callable(restore_fn)
+            and (
+                mode_switch_state.switched_from_config_to_lag_test
+                or mode_switch_state.switched_from_game_to_config
+            )
+        ):
+            try:
+                try:
+                    restored_ok = restore_fn(
+                        mode_switch_state, log=log, reclaim_timeout_s=opts.reclaim_timeout_s
+                    )
+                except TypeError:
+                    restored_ok = restore_fn(mode_switch_state, log=log)
+                if not restored_ok:
+                    log(
+                        "  Warning: could not auto-restore Lossless Adapter mode (adapter did not respond in time). "
+                        "Click 'Restore Switch/Dolphin Mode' in the app before playing."
+                    )
+            except Exception as exc:
+                log(
+                    f"  Warning: could not auto-restore Lossless Adapter mode ({exc}). "
+                    "Click 'Restore Switch/Dolphin Mode' in the app before playing."
+                )
+        elif (
+            mode_switch_state is not None
+            and mode_switch_state.initial_mode == "lag_test"
+            and not opts.mock_adapter
+        ):
+            log(
+                "  Note: Adapter started in Slippi Lag Test mode directly, so it was left in that mode. "
+                "Click 'Restore Switch/Dolphin Mode' before playing."
+            )
 
     assert capture is not None
     if opts.mock_adapter and is_active_rb:

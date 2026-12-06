@@ -1,13 +1,14 @@
 """Command-line interface for the Project+ Lossless Adapter lag test suite.
 
 Subcommands:
-  gui       Launch the local desktop GUI workbench.
-  audit     Inspect Brawl Online, Brawlback, EmissaryRecomp, or P+ Dolphin configs and monitors.
-  run       Run a lag test (real RAM-only USB adapter or --mock offline dry-run).
-  bench     Run automated software Input-to-Present + frame-pacing benchmarks (no sensor needed).
-  analyze   Analyze a saved pplus-lag-test JSON or LAM2 v5 JSON capture into HTML.
-  emit-ini  Export the Project+ 3.2.1 [OnFrame] GameSettings INI files for Dolphin.
-  emit-gct  Patch a Project+ 3.2.1 RSBE01.gct codeset with the lag-test Gecko codes.
+  gui              Launch the local desktop GUI workbench.
+  audit            Inspect Brawl Online, Brawlback, EmissaryRecomp, or P+ Dolphin configs and monitors.
+  run              Run a lag test (auto-switches stock adapter mode or --no-auto-switch / --mock).
+  restore-adapter  Switch a Lossless Adapter from Lag Test or Config mode back to Switch/Dolphin mode.
+  bench            Run automated software Input-to-Present + frame-pacing benchmarks (no sensor needed).
+  analyze          Analyze a saved pplus-lag-test JSON or LAM2 v5 JSON capture into HTML.
+  emit-ini         Export the Project+ 3.2.1 [OnFrame] GameSettings INI files for Dolphin.
+  emit-gct         Patch a Project+ 3.2.1 RSBE01.gct codeset with the lag-test Gecko codes.
 """
 
 from __future__ import annotations
@@ -56,6 +57,7 @@ from .runner import (
     build_report_from_capture,
     run_lag_test,
 )
+from .usb_protocol import AdapterProtocolError, LibUsbAdapterClient
 
 
 def _print_audit(report: AuditReport) -> None:
@@ -402,6 +404,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         await_button_press=args.await_button_after_match,
         use_variance_reduction=not args.no_variance_reduction,
         auto_boot=not args.no_auto_boot,
+        auto_switch_mode=not args.no_auto_switch,
         mock_adapter=args.mock,
         skip_dolphin_launch=args.mock,
         enable_presentmon=not args.no_presentmon,
@@ -417,6 +420,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+    except AdapterProtocolError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
     if report.run_analyses:
         p = report.run_analyses[report.primary_run_index]
         grade_str = f" | Grade {report.setup_grade.grade}" if report.setup_grade else ""
@@ -616,6 +622,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Skip CSS/SSS auto-boot hooks so you can navigate manually to a match",
     )
+    s_run.add_argument(
+        "--no-auto-switch",
+        action="store_true",
+        help="Do not automatically switch the Lossless Adapter between Switch/Dolphin and Slippi Lag Test modes (strict zero-write RAM-only mode)",
+    )
     s_run.add_argument("--presentmon", default="", help="Optional path to Intel PresentMon CLI for ETW telemetry")
     s_run.add_argument("--no-presentmon", action="store_true", help="Disable optional PresentMon ETW sidecar")
     s_run.add_argument(
@@ -709,7 +720,23 @@ def build_parser() -> argparse.ArgumentParser:
     )
     s_gui.add_argument("--no-open", action="store_true", help="Start local server without opening an app window")
 
+    sub.add_parser(
+        "restore-adapter",
+        help="Switch a Lossless Adapter in Slippi Lag Test or Configuration mode back to Switch/Dolphin mode",
+    )
+
     return p
+
+
+def _cmd_restore_adapter() -> int:
+    client = LibUsbAdapterClient()
+    try:
+        res = client.switch_to_dolphin_mode(log=print)
+    except AdapterProtocolError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    print(res.get("message", "Restored."))
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -727,6 +754,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_run(args)
     if args.cmd == "bench":
         return _cmd_bench(args)
+    if args.cmd == "restore-adapter":
+        return _cmd_restore_adapter()
     if args.cmd == "gui":
         return launch_gui(
             port=args.port,

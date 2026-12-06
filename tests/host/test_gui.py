@@ -153,7 +153,9 @@ class GuiServerTests(unittest.TestCase):
         html_txt = raw.decode("utf-8")
         self.assertNotIn("__PPLUS_CSRF_TOKEN__", html_txt)
         self.assertIn(self.state.csrf_token, html_txt)
-        self.assertIn("RAM-ONLY | NO FLASH WRITES", html_txt)
+        self.assertIn("STOCK FW | AUTO MODE SWITCH", html_txt)
+        self.assertIn('id="chk-autoswitch"', html_txt)
+        self.assertIn('id="btn-restore-adapter"', html_txt)
 
         code2, _, info_raw = _http_req(self.url + "api/info")
         self.assertEqual(code2, 200)
@@ -595,6 +597,130 @@ class GuiServerTests(unittest.TestCase):
         self.assertEqual(code, 200)
         parsed = json.loads(raw.decode("utf-8"))
         self.assertEqual(parsed["dolphin_version"], "0.2.16")
+
+    def test_adapter_restore_endpoint_and_status_modes(self):
+        # Missing CSRF token -> 403
+        code, _, _ = _http_req(self.url + "api/adapter-restore", method="POST", body={"mock": True})
+        self.assertEqual(code, 403)
+
+        # Cross-origin POST -> 403
+        code_xo, _, _ = _http_req(
+            self.url + "api/adapter-restore",
+            method="POST",
+            body={"mock": True},
+            headers={**self.csrf_headers, "Origin": "https://evil.example"},
+        )
+        self.assertEqual(code_xo, 403)
+
+        # Active hardware run blocks /api/adapter-restore with 409
+        with self.state.lock:
+            self.state.job.status = "running"
+            self.state.job.mode = "hardware"
+        try:
+            code_busy, _, _ = _http_req(
+                self.url + "api/adapter-restore",
+                method="POST",
+                body={"mock": False},
+                headers=self.csrf_headers,
+            )
+            self.assertEqual(code_busy, 409)
+        finally:
+            with self.state.lock:
+                self.state.job.status = "idle"
+                self.state.job.mode = ""
+
+        # Valid restore request succeeds cleanly
+        code_ok, _, raw_ok = _http_req(
+            self.url + "api/adapter-restore",
+            method="POST",
+            body={"mock": True},
+            headers=self.csrf_headers,
+        )
+        self.assertEqual(code_ok, 200)
+        res = json.loads(raw_ok.decode("utf-8"))
+        self.assertTrue(res["restored"])
+        self.assertEqual(res["device_mode"], "SWITCH_DOLPHIN")
+
+        # Adapter status reports Switch/Dolphin auto-switch capability via probe_status()
+        class SwitchModeMock(MockAdapterClient):
+            def probe_status(self):
+                return {
+                    "connected": True,
+                    "device_id": 3,
+                    "device_mode": "SWITCH_DOLPHIN",
+                    "ready_for_lag_test": True,
+                    "auto_switch_supported": True,
+                    "can_restore_dolphin": False,
+                    "message": "Ready in SWITCH_DOLPHIN mode.",
+                }
+
+        srv2, state2, url2 = create_server(
+            port=0,
+            output_dir=self.out_dir,
+            client_factory=lambda _mock: SwitchModeMock(),
+        )
+        t2 = threading.Thread(target=srv2.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        t2.start()
+        try:
+            code_st, _, raw_st = _http_req(
+                url2 + "api/adapter-status",
+                method="POST",
+                body={"mock": False},
+                headers={"X-CSRF-Token": state2.csrf_token},
+            )
+            self.assertEqual(code_st, 200)
+            st = json.loads(raw_st.decode("utf-8"))
+            self.assertTrue(st["ready_for_lag_test"])
+            self.assertTrue(st["auto_switch_supported"])
+            self.assertEqual(st["device_mode"], "SWITCH_DOLPHIN")
+        finally:
+            srv2.shutdown()
+            srv2.server_close()
+            t2.join(timeout=3)
+
+        # In-flight /api/adapter-restore blocks concurrent /api/run (hardware) and /api/shutdown with 409
+        entered = threading.Event()
+        release = threading.Event()
+
+        class BlockingRestoreMock(MockAdapterClient):
+            def switch_to_dolphin_mode(self, *, log=None):
+                entered.set()
+                release.wait(timeout=3.0)
+                return super().switch_to_dolphin_mode(log=log)
+
+        srv3, state3, url3 = create_server(
+            port=0,
+            output_dir=self.out_dir,
+            client_factory=lambda _mock: BlockingRestoreMock(),
+        )
+        t3 = threading.Thread(target=srv3.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        t3.start()
+        hdrs3 = {"X-CSRF-Token": state3.csrf_token}
+        restore_result: dict[str, int] = {}
+
+        def _call_restore():
+            code_r, _, _ = _http_req(url3 + "api/adapter-restore", method="POST", body={"mock": False}, headers=hdrs3)
+            restore_result["code"] = code_r
+
+        tr = threading.Thread(target=_call_restore, daemon=True)
+        tr.start()
+        try:
+            self.assertTrue(entered.wait(timeout=2.0), "restore did not enter switch_to_dolphin_mode")
+            code_run_conflict, _, _ = _http_req(
+                url3 + "api/run", method="POST", body={"mock": False, "kind": "brawl_online"}, headers=hdrs3
+            )
+            self.assertEqual(code_run_conflict, 409)
+            code_shut_conflict, _, _ = _http_req(
+                url3 + "api/shutdown", method="POST", body={}, headers=hdrs3
+            )
+            self.assertEqual(code_shut_conflict, 409)
+        finally:
+            release.set()
+            tr.join(timeout=3.0)
+            srv3.shutdown()
+            srv3.server_close()
+            t3.join(timeout=3)
+        self.assertEqual(restore_result.get("code"), 200)
 
 
 if __name__ == "__main__":
