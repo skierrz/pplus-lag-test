@@ -34,6 +34,7 @@ from pplus_lag_test.usb_protocol import (  # noqa: E402
     USB_VID_CONFIG_MODE,
     USB_VID_NINTENDO,
     AdapterProtocolError,
+    BinaryLogEntry,
     DeviceId,
     DynamicLagTesterData,
     LagTestRunInfo,
@@ -46,6 +47,7 @@ from pplus_lag_test.usb_protocol import (  # noqa: E402
     build_select_mode_commit_packet,
     build_select_mode_data_packet,
     build_select_mode_init_packet,
+    diagnose_empty_capture,
     format_bcd_version,
     parse_binary_log_ring,
     parse_modes_page,
@@ -139,24 +141,115 @@ class UsbProtocolTests(unittest.TestCase):
         self.assertEqual(client.require_lag_test_mode(), DeviceId.LAG_TEST_AUTO_MELEE)
 
     def test_binary_log_ring_parser_with_wraparound(self):
-        # Build 3 records: [id, u32 ts, u32 arg, len] (10 bytes) or no-arg (6 bytes)
-        r1 = struct.pack("<BI", 1, 1000) + bytes([6])
-        r2 = struct.pack("<BII", 2, 2500, 42) + bytes([10])
-        r3 = struct.pack("<BI", 3, 4000) + bytes([6])
-        stream = r1 + r2 + r3  # 22 bytes total
-        # Place into a 32-byte ring wrapping around offset 24
+        # Stock firmware framing: [payload (b bytes)][u8 b], where b excludes the length byte itself.
+        # Include:
+        #   - 1-byte non-T4 record (id=1: Custom profile present)
+        #   - 3-byte non-T4 record with u16 arg (id=21: Board revision = 776)
+        #   - 5-byte T4 record (id=18: rumble received @ 16,260,329 us)
+        #   - 9-byte T4 chart-overwrite record (id=30 @ 29,097,199 us, measure=16, chart=2)
+        p1 = bytes([1])
+        p2 = bytes([21]) + struct.pack("<H", 776)
+        p3 = struct.pack("<BI", 18, 16_260_329)
+        p4 = struct.pack("<BI", 30, 29_097_199) + bytes([16, 0, 0, 2])
+        stream = b"".join(p + bytes([len(p)]) for p in (p1, p2, p3, p4))
+        # Place into a 32-byte ring wrapping around offset 20
         ring = bytearray(32)
-        start = 24
+        start = 20
         for i, b in enumerate(stream):
             ring[(start + i) % 32] = b
         head = (start + len(stream)) % 32
         entries = parse_binary_log_ring(bytes(ring), head)
-        self.assertEqual(len(entries), 3)
-        self.assertEqual([(e.log_id, e.timestamp_ms, e.args) for e in entries], [
-            (1, 1000, ()),
-            (2, 2500, (42,)),
-            (3, 4000, ()),
-        ])
+        self.assertEqual(len(entries), 4)
+        self.assertEqual(
+            [(e.log_id, e.timestamp_us, e.timestamp_ms, e.args) for e in entries],
+            [
+                (1, None, 0, ()),
+                (21, None, 0, (776,)),
+                (18, 16_260_329, 16_260, ()),
+                (30, 29_097_199, 29_097, (2, 16)),
+            ],
+        )
+        self.assertIn("[Chart 2, measure 16]", entries[3].format_line())
+        self.assertEqual(parse_binary_log_ring(b"", 0), [])
+        self.assertEqual(parse_binary_log_ring(b"\x00" * 16, 0), [])
+        self.assertEqual(parse_binary_log_ring(b"\xFF" * 8, 4), [])
+
+    def test_read_core_logs_header_order_and_short_final_chunk(self):
+        # Verify bRequest=200 unpacks (head_idx, buf_len) in that exact order,
+        # requests exact remaining bytes on the final chunk (< 64), and parses records.
+        p1 = struct.pack("<BI", 15, 11_190_322)  # first poll
+        p2 = struct.pack("<BI", 18, 16_260_329)  # rumble received
+        p3 = struct.pack("<BI", 19, 21_860_439)  # setup done
+        stream = b"".join(p + bytes([len(p)]) for p in (p1, p2, p3))  # 18 bytes
+        buf = bytearray(70)  # non-multiple of 64 -> 64-byte chunk + 6-byte final chunk
+        buf[0 : len(stream)] = stream
+        head_idx = len(stream)
+        chunk_sizes: list[int] = []
+
+        class LogDev:
+            def ctrl_transfer(self, bm, req, val, idx, data_or_len, timeout=0):
+                if req == 200:
+                    assert val == 0 and idx == 0 and data_or_len == 8
+                    return struct.pack("<II", head_idx, len(buf))
+                if req == 201:
+                    chunk_sizes.append(int(data_or_len))
+                    off = idx * 64
+                    return bytes(buf[off : off + int(data_or_len)])
+                raise AssertionError(f"unexpected req {req}")
+
+        client = LibUsbAdapterClient()
+        client._dev = LogDev()
+        logs = client._read_core_logs(0)
+        self.assertEqual(chunk_sizes, [64, 6])
+        self.assertEqual([e.log_id for e in logs], [15, 18, 19])
+        self.assertEqual(logs[1].timestamp_us, 16_260_329)
+
+    def test_diagnose_empty_capture_branches(self):
+        e = lambda lid: BinaryLogEntry(log_id=lid, timestamp_ms=0)
+        self.assertIn("No adapter diagnostic logs", diagnose_empty_capture([], []))
+        self.assertIn("never received USB polls", diagnose_empty_capture([e(2), e(4)], [e(20)]))
+        self.assertIn("boot-ready rumble was not received", diagnose_empty_capture([e(15), e(16)], [e(20)]))
+        self.assertIn("~6s setup sequence", diagnose_empty_capture([e(15), e(18)], [e(20)]))
+        self.assertIn("button on the Lossless Adapter was not pressed", diagnose_empty_capture([e(15), e(18), e(19)], [e(20)]))
+        self.assertIn("before pressing the adapter button a second time", diagnose_empty_capture([e(15), e(18), e(19), e(9), e(14)], [e(24)]))
+        self.assertIn("enough black/white contrast", diagnose_empty_capture([e(15), e(18), e(19), e(9), e(11)], [e(24), e(25)]))
+        self.assertIn("0 valid measures", diagnose_empty_capture([e(15), e(18), e(19), e(9), e(11)], [e(24), e(26), e(25)]))
+        # Core 0 Start (9) without Stop (11) when Core 1 logs are empty must still report missing second press
+        self.assertIn("before pressing the adapter button a second time", diagnose_empty_capture([e(15), e(18), e(19), e(9)], []))
+        # Prior-run ring entries before the latest BEGIN LAG TESTING (41) must not mask latest-run failures
+        prior_c0 = [
+            BinaryLogEntry(41, 1000, (), 1_000_000),
+            BinaryLogEntry(15, 2000, (), 2_000_000),
+            BinaryLogEntry(18, 3000, (), 3_000_000),
+            BinaryLogEntry(19, 8000, (), 8_000_000),
+            BinaryLogEntry(9, 10000, (), 10_000_000),
+            BinaryLogEntry(14, 15000, (), 15_000_000),
+            BinaryLogEntry(41, 60000, (), 60_000_000),
+            BinaryLogEntry(15, 62000, (), 62_000_000),
+        ]
+        prior_c1 = [
+            BinaryLogEntry(24, 10000, (), 10_000_000),
+            BinaryLogEntry(25, 15000, (), 15_000_000),
+        ]
+        self.assertIn("boot-ready rumble was not received", diagnose_empty_capture(prior_c0, prior_c1))
+
+        # Short intermediate USB chunk in _read_core_logs aborts immediately instead of looping
+        calls = 0
+
+        class ShortChunkDev:
+            def ctrl_transfer(self, bm, req, val, idx, data_or_len, timeout=0):
+                nonlocal calls
+                calls += 1
+                if req == 200:
+                    return struct.pack("<II", 64, 512)
+                if req == 201:
+                    return b"\x00" * 10  # short chunk (< 64)
+                raise AssertionError(f"unexpected req {req}")
+
+        c_short = LibUsbAdapterClient()
+        c_short._dev = ShortChunkDev()
+        self.assertEqual(c_short._read_core_logs(0), [])
+        self.assertEqual(calls, 2)  # 1 header + 1 short chunk -> immediate abort
 
     def test_mock_adapter_client_workflow(self):
         mock = MockAdapterClient(mean_latency_ms=33.0, sample_count=80)

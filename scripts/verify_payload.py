@@ -6,13 +6,16 @@ and verifies:
   1. Automatic zero-input boot straight into 2P Versus scMelee (Mario vs Fox,
      both Human on GC Ports 1 & 2, 99 stocks, infinite time, no items, selected
      stage preset - default Battlefield Duel 64 via ASL 0x4000).
-  2. Boot-ready rumble pulse fires on match start and stops cleanly after 120 frames.
+  2. Boot-ready rumble pulse fires on match start (up to 600 frames / 10s,
+     stopping early cleanly on first button press after 30 frames).
   3. Pause suppression blocks Start / Start+B / L+R+A+Start on P1 and P2.
-  4. Initial screen renders pure white (#FFFFFF), pressing A flips to pure black
-     (#000000), pressing X flips back to pure white (#FFFFFF).
+  4. Stage-visible white/black background: left band, right band, top strip,
+     and clear center render pure white (#FFFFFF) on boot / X and pure black
+     (#000000) on A across all 4 GC ports, while the 3D stage, fighters, and
+     HUD remain drawn on top.
   5. Exact 0-frame parity: pressing X from grounded Wait flips BOTH Mario's
-     soStatusModule action state (to JumpSquat) AND the rendered full-screen
-     D3D screenshot from black to white on the exact same game frame.
+     soStatusModule action state (to JumpSquat) AND the rendered background
+     from black to white on the exact same game frame.
 """
 
 from __future__ import annotations
@@ -56,6 +59,39 @@ STATUS_KIND = 0x34
 
 STATUS_WAIT = 0x00
 STATUS_JUMPSQUAT = 0x0A  # Brawl/P+ ftStatus::JumpSquat (0x0B is airborne JumpF)
+
+# Normalized ROIs for the stage-visible white/black layout (640x480 logical coords):
+#   Left band:  0..124 (tick at 0..14)  -> sample 0.04..0.17 x 0.35..0.65
+#   Right band: 516..640 (tick 626..640)-> sample 0.83..0.96 x 0.35..0.65
+#   Top strip:  124..516 x 0..56        -> sample 0.35..0.65 x 0.02..0.10
+#   Full frame: entire viewport (must contain visible stage/fighter/HUD pixels)
+ROI_LEFT = (0.04, 0.35, 0.17, 0.65)
+ROI_RIGHT = (0.83, 0.35, 0.96, 0.65)
+ROI_TOP = (0.35, 0.02, 0.65, 0.10)
+ROI_FULL = (0.0, 0.0, 1.0, 1.0)
+
+
+def assert_stage_bg_color(path: Path, expect_white: bool, label: str) -> dict[str, float]:
+    l_left = shots.mean_luma(path, box=ROI_LEFT)
+    l_right = shots.mean_luma(path, box=ROI_RIGHT)
+    l_top = shots.mean_luma(path, box=ROI_TOP)
+    l_full = shots.mean_luma(path, box=ROI_FULL)
+    metrics = {"left": l_left, "right": l_right, "top": l_top, "full": l_full}
+    if expect_white:
+        assert l_left >= 254.0 and l_right >= 254.0 and l_top >= 254.0, (
+            f"{label}: expected pure white (>=254) on bands/top, got {metrics}"
+        )
+        assert l_full < 245.0, (
+            f"{label}: full-frame luma {l_full:.2f} too close to solid white (stage/fighters hidden!)"
+        )
+    else:
+        assert l_left <= 1.0 and l_right <= 1.0 and l_top <= 1.0, (
+            f"{label}: expected pure black (<=1) on bands/top, got {metrics}"
+        )
+        assert l_full > 10.0, (
+            f"{label}: full-frame luma {l_full:.2f} too close to solid black (stage/fighters hidden!)"
+        )
+    return metrics
 
 
 def read_player_action(emu, player_no: int = 0) -> int | None:
@@ -178,7 +214,7 @@ def main() -> int:
             # Wait 10 frames for rumble, quad render, and grounded Wait
             emu.advance(10)
             white0_path, _, _ = emu.screenshot("lag_verify_initial_white")
-            white0_luma = shots.mean_luma(white0_path)
+            white0_m = assert_stage_bg_color(white0_path, True, "initial white")
             emu.h.call("pause")
             tel = read_telemetry(emu)
             rumble_on = emu.h.call("rumble_status")
@@ -192,8 +228,7 @@ def main() -> int:
             )
             assert tel["quad_draws"] >= 1, f"quad did not draw: {tel}"
             assert tel["quad_color"] == 0xFFFFFFFF, f"expected initial white, got {tel['quad_color']:#x}"
-            print(f"[3] Initial white shot: {white0_path} mean_luma={white0_luma:.2f}")
-            assert white0_luma >= 254.0, f"expected pure white (>=254), got {white0_luma:.2f}"
+            print(f"[3] Initial stage-visible white PASS: {white0_path} luma={white0_m}")
 
             # 2. Verify Pause suppression against START / START+B / L+R+A+START on P1 & P2
             for port in (0, 1):
@@ -208,7 +243,7 @@ def main() -> int:
                     )
             print("[4] Pause suppression PASS (P1 & P2 START / START+B / L+R+A+START blocked)")
 
-            # 3. Verify pressing A flips screen to pure black (#000000)
+            # 3. Verify pressing A flips background to pure black (#000000) while keeping stage visible
             emu.press(0, ["A"], frames=3, after=12)
             # Wait for Mario's jab animation to finish and return to grounded Wait (0x00)
             emu.wait_for(
@@ -219,20 +254,19 @@ def main() -> int:
             )
             emu.advance(5)
             black_path, _, _ = emu.screenshot("lag_verify_black_after_a")
-            black_luma = shots.mean_luma(black_path)
+            black_m = assert_stage_bg_color(black_path, False, "black after A")
             emu.h.call("pause")
             tel_a = read_telemetry(emu)
             print(
-                f"[5] Black after A: quad_color={tel_a['quad_color']:#x}, "
-                f"action={read_player_action(emu, 0):#x}, mean_luma={black_luma:.2f}, shot={black_path}"
+                f"[5] Stage-visible black after A PASS: quad_color={tel_a['quad_color']:#x}, "
+                f"action={read_player_action(emu, 0):#x}, luma={black_m}, shot={black_path}"
             )
             assert tel_a["quad_color"] == 0x000000FF, f"expected black, got {tel_a['quad_color']:#x}"
-            assert black_luma <= 1.0, f"expected pure black (<=1), got {black_luma:.2f}"
 
             # 4. CRITICAL 0-FRAME PARITY TEST (strictly paused single-frame stepping):
             # While paused in black state with Mario in Wait (0x00), hold X and step
             # 1 frame at a time without resuming. Because hook_gx_copy_disp updates
-            # STATE_QUAD_COLOR and immediately draws the quad right before GXCopyDisp,
+            # STATE_QUAD_COLOR and immediately draws the background right before GXCopyDisp,
             # STATE_QUAD_COLOR's flip frame is the exact XFB output frame.
             start_gf = nav.game_frame(emu)
             jump_gf = None
@@ -262,19 +296,18 @@ def main() -> int:
             emu.h.call("resume")
             emu.advance(2)
             white_after_x_path, _, _ = emu.screenshot("lag_verify_white_after_x")
-            white_after_x_luma = shots.mean_luma(white_after_x_path)
+            white_after_x_m = assert_stage_bg_color(white_after_x_path, True, "white after X")
             print(
                 f"    PARITY RESULT: jump_gf={jump_gf}, quad_ram_gf={quad_ram_gf}, "
-                f"white_after_x_luma={white_after_x_luma:.2f}"
+                f"luma={white_after_x_m}"
             )
             assert jump_gf is not None, "Mario never entered JumpSquat!"
             assert quad_ram_gf is not None, "quad_color never flipped to white!"
-            assert white_after_x_luma >= 254.0, f"expected white after X, got {white_after_x_luma:.2f}"
             assert quad_ram_gf == jump_gf, (
                 f"quad_color flipped on gf={quad_ram_gf}, Mario JumpSquat on gf={jump_gf} "
                 f"(delta={quad_ram_gf - jump_gf} frames)"
             )
-            print("[6] 0-FRAME PARITY PASS (Mario JumpSquat == quad XFB output frame, delta=0!)")
+            print("[6] 0-FRAME PARITY PASS (Mario JumpSquat == background XFB output frame, delta=0!)")
 
             # 4b. Verify Port 2 (Fox, Human on GC Port 2) toggles black/white AND jumps on X
             emu.press(1, ["A"], frames=3, after=12)
@@ -285,8 +318,7 @@ def main() -> int:
                 every=1,
             )
             p2_black_path, _, _ = emu.screenshot("lag_verify_p2_black")
-            p2_black_luma = shots.mean_luma(p2_black_path)
-            assert p2_black_luma <= 1.0, f"Port 2 A failed to flip black: {p2_black_luma:.2f}"
+            p2_black_m = assert_stage_bg_color(p2_black_path, False, "Port 2 black")
             emu.h.call("pause")
             p2_jump_gf = None
             p2_quad_gf = None
@@ -304,30 +336,45 @@ def main() -> int:
             emu.h.call("resume")
             emu.advance(2)
             p2_white_path, _, _ = emu.screenshot("lag_verify_p2_white")
-            p2_white_luma = shots.mean_luma(p2_white_path)
-            assert p2_white_luma >= 254.0, f"Port 2 X failed to flip white: {p2_white_luma:.2f}"
+            p2_white_m = assert_stage_bg_color(p2_white_path, True, "Port 2 white")
             assert p2_jump_gf is not None and p2_quad_gf == p2_jump_gf, (
                 f"Port 2 parity mismatch: fox_jump_gf={p2_jump_gf}, quad_gf={p2_quad_gf}"
             )
             print(
                 f"[6b] Port 2 (Fox Human) toggle & 0-frame parity PASS "
-                f"(A->luma={p2_black_luma:.2f}, X->luma={p2_white_luma:.2f}, jump_gf={p2_jump_gf})"
+                f"(A->{p2_black_m['left']:.1f}, X->{p2_white_m['left']:.1f}, jump_gf={p2_jump_gf})"
             )
 
-            # 5. Verify boot rumble finishes cleanly at 120 frames and stops incrementing
-            emu.advance(135)
+            # 4c. Verify Ports 3 & 4 also toggle black/white and X takes precedence over A
+            for port_idx in (2, 3):
+                emu.press(port_idx, ["A"], frames=3, after=4)
+                assert emu.u32(STATE_QUAD_COLOR) == 0x000000FF, (
+                    f"Port {port_idx + 1} A failed to flip black"
+                )
+                emu.press(port_idx, ["A", "X"], frames=3, after=4)
+                assert emu.u32(STATE_QUAD_COLOR) == 0xFFFFFFFF, (
+                    f"Port {port_idx + 1} X>A precedence failed to flip white"
+                )
+            print("[6c] Ports 3 & 4 toggle + X>A precedence PASS")
+
+            # 5. Verify boot rumble stopped cleanly early on input (rumble_frames == 601, motors OFF)
+            emu.advance(10)
             emu.h.call("pause")
             tel_end = read_telemetry(emu)
             rumble_off = emu.h.call("rumble_status")
             emu.h.call("resume")
             print(f"[7] Post-rumble telemetry: { {k: hex(v) for k, v in tel_end.items()} }")
             print(f"[7b] Dolphin SI rumble_status (OFF): {rumble_off}")
-            assert tel_end["rumble_pulses"] == 120, f"expected 120 rumble frames, got {tel_end['rumble_pulses']}"
-            assert tel_end["rumble_frames"] == 121, f"expected rumble_frames==121, got {tel_end['rumble_frames']}"
-            assert all((not p["on"]) and p["starts"] >= 1 for p in rumble_off["pads"]), (
-                f"expected SI rumble OFF after 120 frames on all 4 ports, got {rumble_off}"
+            assert 30 <= tel_end["rumble_pulses"] <= 600, (
+                f"expected 30..600 rumble frames before early-stop, got {tel_end['rumble_pulses']}"
             )
-            print("[7] Rumble stop PASS (SI motor ON->OFF cleanly verified on all 4 ports)")
+            assert tel_end["rumble_frames"] == 601, (
+                f"expected rumble_frames==601 after stop, got {tel_end['rumble_frames']}"
+            )
+            assert all((not p["on"]) and p["starts"] >= 1 for p in rumble_off["pads"]), (
+                f"expected SI rumble OFF on all 4 ports, got {rumble_off}"
+            )
+            print("[7] Rumble early-stop PASS (SI motor ON->OFF cleanly verified on all 4 ports)")
 
         print("ALL LIVE PAYLOAD VERIFICATION CHECKS PASSED!")
         return 0

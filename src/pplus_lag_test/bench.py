@@ -2088,8 +2088,24 @@ def run_software_benchmark(
             hwnd, rect = win_info
             _focus_window(hwnd)
             _move_cursor_away(rect)
-            cx = (rect[0] + rect[2]) // 2
-            cy = (rect[1] + rect[3]) // 2
+
+            def _probe_candidates(r: tuple[int, int, int, int]) -> list[tuple[int, int]]:
+                w = max(1, r[2] - r[0])
+                h = max(1, r[3] - r[1])
+                mid_x = (r[0] + r[2]) // 2
+                mid_y = (r[1] + r[3]) // 2
+                return [
+                    # 1. Top unobstructed white/black strip (16:9, 16:10, 21:9, native/pillarboxed 4:3)
+                    (mid_x, r[1] + max(8, (h * 2) // 25)),
+                    # 2. Left unobstructed band at 50% height (covers 16:9 letterboxed on 4:3 / 5:4 / 3:2)
+                    (r[0] + max(16, w // 6), mid_y),
+                    # 3. Lower top strip fallback for tall 5:4 letterboxing (top bar ~14.8%)
+                    (mid_x, r[1] + max(12, (h * 9) // 50)),
+                ]
+
+            cands = _probe_candidates(rect)
+            cand_idx = 0
+            cx, cy = cands[0]
             freq = _qpc_freq()
 
             if cfg.pacing_only:
@@ -2132,8 +2148,8 @@ def run_software_benchmark(
                         wi = _find_process_render_window(proc.pid)
                         if wi is not None:
                             hwnd, rect = wi
-                            cx = (rect[0] + rect[2]) // 2
-                            cy = (rect[1] + rect[3]) // 2
+                            cands = _probe_candidates(rect)
+                        cx, cy = cands[cand_idx % len(cands)]
                         sample = dupl.sample_next_frame(cx, cy, timeout_ms=50)
                         if sample is not None:
                             _, _, (r, g, b) = sample
@@ -2163,8 +2179,10 @@ def run_software_benchmark(
                                         boot_confirmed = True
                                         break
                                     white_streak = 0
+                                    cand_idx = (cand_idx + 1) % len(cands)
                             else:
                                 white_streak = 0
+                                cand_idx = (cand_idx + 1) % len(cands)
                     if not boot_confirmed:
                         raise RuntimeError(
                             f"Timed out after {cfg.boot_timeout_s:.0f}s waiting for responsive solid white lag-test screen."

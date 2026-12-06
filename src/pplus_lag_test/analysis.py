@@ -929,22 +929,19 @@ def load_capture_json(path: Path) -> tuple[AdapterCapture, dict[str, Any]]:
         st = cap["static_data"]
         dyn = cap["dynamic_data"]
         runs = [LagTestRunInfo(**r) for r in cap.get("runs", [])]
-        core0 = [
-            BinaryLogEntry(
+        def _decode_log_entry(e: dict[str, Any]) -> BinaryLogEntry:
+            ts_us_raw = e.get("timestamp_us")
+            ts_us = int(ts_us_raw) if ts_us_raw is not None else None
+            return BinaryLogEntry(
                 log_id=int(e["log_id"]),
                 timestamp_ms=int(e["timestamp_ms"]),
                 args=tuple(int(a) for a in e.get("args", ())),
+                timestamp_us=ts_us,
+                description=str(e.get("description", "")),
             )
-            for e in cap.get("core0_logs", [])
-        ]
-        core1 = [
-            BinaryLogEntry(
-                log_id=int(e["log_id"]),
-                timestamp_ms=int(e["timestamp_ms"]),
-                args=tuple(int(a) for a in e.get("args", ())),
-            )
-            for e in cap.get("core1_logs", [])
-        ]
+
+        core0 = [_decode_log_entry(e) for e in cap.get("core0_logs", [])]
+        core1 = [_decode_log_entry(e) for e in cap.get("core1_logs", [])]
         return (
             AdapterCapture(
                 static_data=StaticLagTesterData(

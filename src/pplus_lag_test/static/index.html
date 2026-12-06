@@ -778,7 +778,7 @@
         </div>
 
         <div class="warn-banner" style="margin-bottom:0;">
-          <strong>How to measure:</strong> Click <em>Start Project+ Lag Test</em> -> wait ~6s after the solid white screen appears for rumble init -> hold the photodiode hole flat against vertical center -> press the adapter button <strong>once</strong> to flash (~25s, look away if photosensitive) -> press <strong>again</strong> to stop -> close the emulator (<code>Alt+F4</code>).
+          <strong>How to measure:</strong> Click <em>Start Project+ Lag Test</em> -> wait ~6s after the match loads with a white background until the adapter LED turns <strong>solid white</strong> -> hold the photodiode hole flat against the white area at the cyan 50% ticks (left, right, or clear center) -> press the adapter button <strong>once</strong> (slower calibration flashes, then fast >10x/s; look away if photosensitive) -> hold ~25s -> press <strong>again</strong> to stop -> close the emulator (<code>Alt+F4</code>).
         </div>
 
         <!-- Per-Run Tuning Overrides Drawer (strictly isolated, never touches real saved config) -->
@@ -1051,13 +1051,13 @@
           </div>
           <div id="flow-s2" class="flow-step">
             <div class="flow-step-num">STEP 2</div>
-            <div class="flow-step-title">Wait for White Screen</div>
-            <div class="flow-step-desc">Match auto-boots to pure white; wait ~6s for boot rumble + init.</div>
+            <div class="flow-step-title">Wait for Stage &amp; White BG</div>
+            <div class="flow-step-desc">Match auto-boots with pure white background; wait ~6s until adapter LED turns solid white.</div>
           </div>
           <div id="flow-s3" class="flow-step">
             <div class="flow-step-num">STEP 3</div>
             <div class="flow-step-title">Hold &amp; Flash (~25s)</div>
-            <div class="flow-step-desc">Hold sensor at center -> press button ONCE -> wait ~25s -> press AGAIN -> close emulator.</div>
+            <div class="flow-step-desc">Hold sensor on white area at cyan 50% ticks -> press button ONCE (slow then fast flashes) -> wait ~25s -> press AGAIN -> close emulator.</div>
           </div>
           <div id="flow-s4" class="flow-step">
             <div class="flow-step-num">STEP 4</div>
@@ -1201,8 +1201,8 @@
       </div>
 
       <div id="res-empty" class="panel empty-state">
-        <h2>No Lag Test Loaded Yet</h2>
-        <p>Run a Project+ lag test, click <strong>Preview with Mock Run</strong>, or import a saved JSON / LAM2 capture to inspect waveforms, quantiles, and online delay projections.</p>
+        <h2 id="res-empty-title">No Lag Test Loaded Yet</h2>
+        <p id="res-empty-msg">Run a Project+ lag test, click <strong>Preview with Mock Run</strong>, or import a saved JSON / LAM2 capture to inspect waveforms, quantiles, and online delay projections.</p>
         <div class="row" style="justify-content:center;margin-top:14px;">
           <button class="btn btn-primary" onclick="switchView('setup')">Go to Setup &amp; Run</button>
           <button class="btn" onclick="startRun(true)">Preview with Mock Run</button>
@@ -1366,8 +1366,8 @@
           <ul style="margin:0;padding-left:18px;color:var(--muted);line-height:1.7;">
             <li>Installed at unused MEM1 <code>0x80003900</code> via conditional Dolphin <code>[OnFrame]</code> patches (<code>RSBE01.ini</code> / <code>ID-&lt;launcher&gt;.ini</code>) or conditional Gecko binary codes appended to an isolated EmissaryRecomp <code>RSBE01.gct</code>.</li>
             <li>Uses a Syringe-safe hook at <code>0x8002D644</code> (compatible with both offline P+ and Brawl Online <code>PPOnline.rel</code>) to auto-boot straight into a 2P Human 99-stock infinite-time Versus match on your chosen stage preset (default: low-variance Battlefield Duel 64 via ASL <code>0x4000</code>, with Training Greenscreen and HD tournament stages selectable).</li>
-            <li>Issues a 120-frame <code>PADControlMotor(0..3, 1)</code> boot-ready rumble pulse on match start, then cleanly turns motors off at frame 121.</li>
-            <li>Draws an edge-to-edge pure white (<code>X</code>) or pure black (<code>A</code>) GX quad right before <code>GXCopyDisp</code> after the full 3D match renders - verified live at exact 0-frame parity with fighter JumpSquat (<code>0x0A</code>) on Brawl Online Dolphin and EmissaryRecomp, and verified live for auto-boot and GX quad output on Brawlback Dolphin <code>49df249</code>.</li>
+            <li>Issues a boot-ready <code>PADControlMotor(0..3, 1)</code> rumble pulse on match start for up to 600 frames (10s, matching Melee), stopping early cleanly as soon as the adapter begins sending inputs after 0.5s.</li>
+            <li>Replaces the stage background with pure white (<code>X</code>) or pure black (<code>A</code>, polling all 4 GC ports) via Z-tested GX passes plus unobstructed left/right photodiode bands and outer-edge cyan 50% vertical-center ticks right before <code>GXCopyDisp</code> so the live 3D stage, fighters, and HUD stay visible - verified live at exact 0-frame parity with fighter JumpSquat (<code>0x0A</code>) on Brawl Online Dolphin and EmissaryRecomp.</li>
           </ul>
         </div>
       </div>
@@ -2450,6 +2450,34 @@ function renderResults() {
   if (!currentReport || !p) {
     document.getElementById("res-empty").style.display = "block";
     document.getElementById("res-body").style.display = "none";
+    const hdrTitle = document.getElementById("res-title");
+    const hdrSub = document.getElementById("res-subtitle");
+    const tEl = document.getElementById("res-empty-title");
+    const mEl = document.getElementById("res-empty-msg");
+    if (currentReport) {
+      if (hdrTitle) hdrTitle.textContent = "Capture Completed with 0 Recorded Runs";
+      if (hdrSub) {
+        const emu = currentReport.target_emulator || "Project+";
+        hdrSub.textContent = currentRunName ? `${emu} | ${currentRunName} | 0 runs recorded` : `${emu} | 0 runs recorded`;
+      }
+      if (tEl && mEl) {
+        tEl.textContent = "Capture Completed with 0 Recorded Runs";
+        const notes = Array.isArray(currentReport.notes) ? currentReport.notes : [];
+        const diagNote = notes.find(n => /^Empty capture diagnosis:/i.test(String(n)));
+        const trimmedDiag = diagNote
+          ? String(diagNote).replace(/^Empty capture diagnosis:\s*/i, "").trim()
+          : "";
+        mEl.textContent = trimmedDiag ||
+          "No lag-test runs were saved in adapter RAM. Wait for the adapter LED to turn solid white, hold the sensor over the white area, press the adapter button ONCE to start flashing, wait 20+ seconds, press AGAIN to stop, then close the emulator.";
+      }
+    } else {
+      if (hdrTitle) hdrTitle.textContent = "Results & Waveform Inspector";
+      if (hdrSub) hdrSub.textContent = "Select a run from Saved Runs, import a capture, or run a Mock Preview.";
+      if (tEl && mEl) {
+        tEl.textContent = "No Lag Test Loaded Yet";
+        mEl.innerHTML = "Run a Project+ lag test, click <strong>Preview with Mock Run</strong>, or import a saved JSON / LAM2 capture to inspect waveforms, quantiles, and online delay projections.";
+      }
+    }
     return;
   }
   document.getElementById("res-empty").style.display = "none";

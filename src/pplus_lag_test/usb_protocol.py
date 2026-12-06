@@ -400,6 +400,62 @@ class DynamicLagTesterData:
         return asdict(self)
 
 
+# Stock LAG_TEST_AUTO_MELEE binary log IDs (Core 0 / Core 1 ring buffer).
+LAG_TEST_LOG_T4_IDS: frozenset[int] = frozenset({
+    2, 3, 4, 5, 6, 9, 10, 11, 12, 13, 15, 16, 17, 18, 19, 20, 22, 23, 24, 25,
+    26, 29, 30, 36, 37, 38, 39, 40, 41, 42, 48,
+})
+
+LAG_TEST_LOG_DESCRIPTIONS: dict[int, str] = {
+    1: "Custom profile present",
+    2: "Lag test mode entry",
+    3: "Photosensor circuit init done",
+    4: "USB init done",
+    5: "Button press",
+    6: "Button release",
+    7: "Awaiting button press to trigger init sequence",
+    8: "Awaiting button press to trigger zoom in",
+    9: "Sending Start lag test command",
+    10: "Sent Start lag test command",
+    11: "Sending Stop lag test command",
+    12: "Sent Stop lag test command",
+    13: "Saving polling rate",
+    14: "Timeout waiting for poll (emulator closed before stopping lag test)",
+    15: "Lag test setup - first poll",
+    16: "Lag test setup - poll 100",
+    17: "Lag test setup - button pressed (boot ready)",
+    18: "Lag test setup - rumble received (boot ready)",
+    19: "Lag test setup - done (LED white, ready for button press)",
+    20: "Core 1 init",
+    21: "Board revision",
+    22: "ADC DMA setup",
+    23: "Command received - Reset lag test run queue",
+    24: "Command received - Start lag test",
+    25: "Command received - Stop lag test",
+    26: "Calibrating measure length",
+    27: "Max ADC average reading index",
+    28: "Half time between measures (us)",
+    29: "Initial chart save on measure",
+    30: "Chart overwrite",
+    31: "Profile - variance reduction disabled",
+    32: "Profile - trigger init sequence with button press",
+    33: "Profile - await button press after match start",
+    34: "Profile - ms wait before init sequence",
+    35: "Calibrated photo config",
+    36: "Vendor control transfer - reboot to config mode",
+    37: "Vendor control transfer - number of lag tests query",
+    38: "Vendor control transfer - lag test run info query",
+    39: "Vendor control transfer - static lag tester data query",
+    40: "Vendor control transfer - dynamic lag tester data query",
+    41: "Vendor control transfer - BEGIN LAG TESTING",
+    42: "STACK CANARIES OVERWRITTEN",
+    43: "Second highest initial measure index",
+    46: "Set HALT endpoint feature",
+    47: "Attempt to HALT non-existent endpoint",
+    48: "Vendor control transfer - received runtime lag test config",
+}
+
+
 @dataclass(frozen=True)
 class BinaryLogEntry:
     """Decoded record from the adapter's RAM binary log ring buffer."""
@@ -407,40 +463,153 @@ class BinaryLogEntry:
     log_id: int
     timestamp_ms: int
     args: tuple[int, ...] = ()
+    timestamp_us: int | None = None
+    description: str = ""
+
+    def format_line(self) -> str:
+        ts = f"[{self.timestamp_us:>11,d} us] " if self.timestamp_us is not None else "                 "
+        desc = self.description or LAG_TEST_LOG_DESCRIPTIONS.get(self.log_id, f"Log#{self.log_id}")
+        if self.log_id == 30 and len(self.args) == 2:
+            return f"{ts}{desc} [Chart {self.args[0]}, measure {self.args[1]}]"
+        if self.args:
+            return f"{ts}{desc}: {', '.join(str(a) for a in self.args)}"
+        return f"{ts}{desc}"
 
 
 def parse_binary_log_ring(buf: bytes, head_index: int) -> list[BinaryLogEntry]:
     """Decode the adapter's backward-linked ring buffer (bRequest=200/201).
 
-    Each record terminates with a trailing ``record_len`` byte at its end;
-    walking backward from ``head_index - 1`` yields records newest-first,
-    which we reverse to chronological order.
+    Each record is stored as ``[payload (b bytes)][u8 b]``, where ``b`` is the
+    payload length (excluding the trailing length byte itself). Walking backward
+    from ``head_index - 1`` yields records newest-first; we reverse to
+    chronological order.
     """
     n = len(buf)
     if n == 0:
         return []
-    pos = (head_index - 1) % n
+    head = head_index % n
     consumed = 0
     entries: list[BinaryLogEntry] = []
 
     while consumed < n:
-        rec_len = buf[pos]
-        if rec_len < 6 or rec_len > 64 or (rec_len - 6) % 4 != 0 or consumed + rec_len > n:
+        len_pos = (head - 1) % n
+        rec_len = buf[len_pos]
+        if rec_len == 0 or rec_len > 64 or consumed + rec_len + 1 > n:
             break
-        start = (pos - rec_len + 1) % n
-        rec = bytes(buf[(start + i) % n] for i in range(rec_len))
-        # Layout: [u8 log_id][u32 timestamp_ms][optional u32 args...][u8 len]
-        log_id = rec[0]
-        ts_ms = struct.unpack_from("<I", rec, 1)[0]
-        arg_bytes = rec[5:-1]
-        arg_count = len(arg_bytes) // 4
-        args = struct.unpack_from(f"<{arg_count}I", arg_bytes, 0) if arg_count else ()
-        entries.append(BinaryLogEntry(log_id=log_id, timestamp_ms=ts_ms, args=args))
-        consumed += rec_len
-        pos = (start - 1) % n
+        start = (head - 1 - rec_len) % n
+        payload = bytes(buf[(start + i) % n] for i in range(rec_len))
+        log_id = payload[0]
+        offset = 1
+        ts_us: int | None = None
+        if log_id in LAG_TEST_LOG_T4_IDS and len(payload) >= 5:
+            ts_us = struct.unpack_from("<I", payload, 1)[0]
+            offset = 5
+        rem = payload[offset:]
+        args: tuple[int, ...] = ()
+        if log_id == 30 and len(rem) >= 4:
+            measure = rem[0] | (rem[1] << 8) | (rem[2] << 16)
+            chart = rem[3]
+            args = (chart, measure)
+        elif 1 <= len(rem) <= 8:
+            val = 0
+            for i, b in enumerate(rem):
+                val |= b << (8 * i)
+            args = (val,)
+        elif len(rem) > 8:
+            cnt = len(rem) // 4
+            args = struct.unpack_from(f"<{cnt}I", rem, 0) if cnt else ()
+        entries.append(
+            BinaryLogEntry(
+                log_id=log_id,
+                timestamp_ms=(ts_us // 1000) if ts_us is not None else 0,
+                args=args,
+                timestamp_us=ts_us,
+                description=LAG_TEST_LOG_DESCRIPTIONS.get(log_id, f"Log#{log_id}"),
+            )
+        )
+        consumed += rec_len + 1
+        head = start
 
     entries.reverse()
     return entries
+
+
+def diagnose_empty_capture(
+    core0_logs: list[BinaryLogEntry], core1_logs: list[BinaryLogEntry]
+) -> str:
+    """Return a plain-English diagnosis when a lag test completes with 0 runs."""
+    # Isolate the most recent lag-test launch when ring buffers span multiple
+    # sessions in the same adapter power cycle.
+    c0_slice = core0_logs
+    start_ts_us: int | None = None
+    for idx in range(len(core0_logs) - 1, -1, -1):
+        if core0_logs[idx].log_id == 41:  # BEGIN LAG TESTING
+            c0_slice = core0_logs[idx:]
+            start_ts_us = core0_logs[idx].timestamp_us
+            break
+
+    c1_slice = core1_logs
+    saw_reset = False
+    for idx in range(len(core1_logs) - 1, -1, -1):
+        if core1_logs[idx].log_id == 23:  # Reset lag test run queue
+            c1_slice = core1_logs[idx:]
+            saw_reset = True
+            break
+    if not saw_reset and start_ts_us is not None:
+        c1_slice = [
+            e
+            for e in core1_logs
+            if e.timestamp_us is None or e.timestamp_us >= start_ts_us
+        ]
+
+    c0_ids = {e.log_id for e in c0_slice}
+    c1_ids = {e.log_id for e in c1_slice}
+    if not c0_ids and not c1_ids:
+        return (
+            "No adapter diagnostic logs were available. Ensure no other Dolphin or LAM2 window "
+            "held the adapter during the run."
+        )
+    if 15 not in c0_ids:
+        return (
+            "The adapter never received USB polls from the emulator. Close any other Dolphin or LAM2 "
+            "instances and verify WinUSB is installed for 057E:0337."
+        )
+    if 18 not in c0_ids and 17 not in c0_ids:
+        return (
+            "The emulator polled the adapter, but boot-ready rumble was not received by the adapter "
+            "(adapter stayed in purple/teal setup wait). Make sure your emulator window reached "
+            "the match and AdapterRumble is enabled."
+        )
+    if 19 not in c0_ids:
+        return (
+            "Boot rumble was received, but the adapter's ~6s setup sequence had not finished "
+            "before the emulator closed (wait until the adapter LED turns solid white)."
+        )
+    if 9 not in c0_ids and 24 not in c1_ids:
+        return (
+            "Adapter setup completed (LED solid white), but the physical button on the Lossless "
+            "Adapter was not pressed to start flashing. Hold the sensor over the white area "
+            "(left, right, or center) and press the adapter button ONCE to start, then AGAIN after 20+ seconds to stop."
+        )
+    if (
+        14 in c0_ids
+        or (9 in c0_ids and 11 not in c0_ids)
+        or (24 in c1_ids and 25 not in c1_ids)
+    ):
+        return (
+            "Flashing started, but the emulator was closed before pressing the adapter button a "
+            "second time to stop and save the run. Press the adapter button AGAIN to stop flashing before closing the emulator."
+        )
+    if 24 in c1_ids and 26 not in c1_ids:
+        return (
+            "Lag test started, but the photodiode did not detect enough black/white contrast "
+            "to calibrate. Make sure the photodiode hole on the back of the adapter is flat "
+            "against the flashing white/black area (not on top of the stage or characters)."
+        )
+    return (
+        "Lag test stopped with 0 valid measures recorded. Hold the sensor steady against the "
+        "flashing white/black area for at least 20 seconds before pressing the button again to stop."
+    )
 
 
 @dataclass
@@ -1254,16 +1423,17 @@ class LibUsbAdapterClient:
         hdr = self._ctrl(BM_REQ_VENDOR_IN, REQ_GET_LOG_HEADER, core_id, 0, 8)
         if len(hdr) < 8:
             return []
-        buf_len, head_idx = struct.unpack("<II", hdr[:8])
-        if buf_len == 0 or buf_len > 65536:
+        head_idx, buf_len = struct.unpack("<II", hdr[:8])
+        if buf_len == 0 or buf_len > 1048576:
             return []
         chunks = bytearray()
         num_chunks = math.ceil(buf_len / 64)
         for chunk_idx in range(num_chunks):
-            part = self._ctrl(BM_REQ_VENDOR_IN, REQ_GET_LOG_CHUNK, core_id, chunk_idx, 64)
-            chunks.extend(part)
-        if len(chunks) < buf_len:
-            return []
+            take = min(64, buf_len - chunk_idx * 64)
+            part = self._ctrl(BM_REQ_VENDOR_IN, REQ_GET_LOG_CHUNK, core_id, chunk_idx, take)
+            if len(part) < take:
+                return []
+            chunks.extend(part[:take])
         return parse_binary_log_ring(bytes(chunks[:buf_len]), head_idx)
 
     def collect_capture(self) -> AdapterCapture:

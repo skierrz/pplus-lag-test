@@ -32,9 +32,13 @@ from pplus_lag_test.runner import (  # noqa: E402
     run_lag_test,
 )
 from pplus_lag_test.usb_protocol import (  # noqa: E402
+    AdapterCapture,
+    BinaryLogEntry,
+    DynamicLagTesterData,
     LagTestRunInfo,
     MockAdapterClient,
     ModeSwitchState,
+    StaticLagTesterData,
 )
 
 
@@ -655,6 +659,44 @@ class AnalysisAndRunnerTests(unittest.TestCase):
             self.assertEqual(rc, 1)
             called_opts = m_run.call_args.args[0]
             self.assertFalse(called_opts.auto_switch_mode)
+
+    def test_empty_capture_logs_core_diagnosis_and_note(self):
+        class EmptyCaptureClient(MockAdapterClient):
+            def collect_capture(self) -> AdapterCapture:
+                return AdapterCapture(
+                    static_data=StaticLagTesterData(0x0207, 0x0308, 0x05020000),
+                    dynamic_data=DynamicLagTesterData(1.0, 0, 1),
+                    runs=[],
+                    measures_by_run=[],
+                    waveforms=[],
+                    core0_logs=[
+                        BinaryLogEntry(15, 11000, (), 11_000_000, "Lag test setup - first poll"),
+                        BinaryLogEntry(18, 16000, (), 16_000_000, "Lag test setup - rumble received (boot ready)"),
+                        BinaryLogEntry(19, 21500, (), 21_500_000, "Lag test setup - done (LED white, ready for button press)"),
+                    ],
+                    core1_logs=[BinaryLogEntry(20, 250, (), 250_000, "Core 1 init")],
+                )
+
+        with tempfile.TemporaryDirectory() as td:
+            logs: list[str] = []
+            report, jpath, hpath = run_lag_test(
+                RunOptions(
+                    output_dir=Path(td),
+                    mock_adapter=False,
+                    skip_dolphin_launch=True,
+                    auto_switch_mode=False,
+                ),
+                client=EmptyCaptureClient(),
+                log=logs.append,
+            )
+            self.assertTrue(jpath.is_file() and hpath.is_file())
+            self.assertEqual(len(report.run_analyses), 0)
+            self.assertTrue(any("0 runs recorded. Diagnosis:" in line for line in logs))
+            self.assertTrue(any("Adapter Core 0 log:" in line for line in logs))
+            self.assertTrue(any("button on the Lossless Adapter was not pressed" in n for n in report.notes))
+            reloaded_cap, _ = load_capture_json(jpath)
+            self.assertEqual(reloaded_cap.core0_logs[1].timestamp_us, 16_000_000)
+            self.assertIn("rumble received", reloaded_cap.core0_logs[1].description)
 
 
 if __name__ == "__main__":

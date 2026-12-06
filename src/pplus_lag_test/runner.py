@@ -77,6 +77,7 @@ from .usb_protocol import (
     LibUsbAdapterClient,
     MockAdapterClient,
     ModeSwitchState,
+    diagnose_empty_capture,
 )
 
 
@@ -805,10 +806,12 @@ def prepare_isolated_user_dir(
             _copy_if_exists(source_user_dir / "Cache", target_user_dir / "Cache", ignore_errors=True)
             _copy_if_exists(source_user_dir / "Shaders", target_user_dir / "Shaders", ignore_errors=True)
         # Copy Wii NAND metadata/SYSCONF but NEVER copy the 2 GB sd.raw image!
+        # Tolerate locked NAND log files (e.g. play_rec.dat) if another Dolphin instance is open.
         _copy_if_exists(
             source_user_dir / "Wii",
             target_user_dir / "Wii",
             ignore_names=("sd.raw", "*.raw"),
+            ignore_errors=True,
         )
         if copy_launcher_dir and (source_user_dir / "Launcher").is_dir():
             _copy_if_exists(source_user_dir / "Launcher", target_user_dir / "Launcher")
@@ -1944,12 +1947,13 @@ def run_lag_test(
                 )
                 log(
                     f"Step 3/4: Launching {emu_name}.{rb_note}\n"
-                    f"  1. Wait {boot_hint} for the solid white screen, then ~6s for the boot-rumble handshake\n"
-                    "     and adapter init sequence to finish (screen may toggle black/white during init).\n"
-                    "  2. Hold the back of the adapter (photodiode hole) against the vertical center of\n"
-                    "     your display.\n"
-                    "  3. Press the adapter button ONCE to start flashing (WARNING: screen flashes >10x/s;\n"
-                    "     look away if photosensitive). Hold steady for 20+ seconds.\n"
+                    f"  1. Wait {boot_hint} for the match to load with a pure white background behind the stage,\n"
+                    "     then ~6s for boot-rumble handshake & init (adapter LED turns solid WHITE when ready;\n"
+                    "     background may briefly toggle black/white during init).\n"
+                    "  2. Hold the back of the adapter (photodiode hole) flat against a white/black flashing\n"
+                    "     area at the cyan 50% vertical-center ticks (left band, right band, or clear center).\n"
+                    "  3. Press the adapter button ONCE to start (starts with slower calibration flashes, then\n"
+                    "     fast >10x/s flashing; look away if photosensitive). Hold steady for 20+ seconds.\n"
                     "  4. Press the adapter button AGAIN to stop flashing and save the run.\n"
                     f"  5. Close {emu_name} to collect results and generate your JSON + HTML report."
                 )
@@ -2251,6 +2255,23 @@ def run_lag_test(
         )
     if opts.mock_adapter:
         extra_notes.append("Mock adapter capture (offline dry-run).")
+    elif not capture.runs:
+        diag_msg = diagnose_empty_capture(capture.core0_logs, capture.core1_logs)
+        extra_notes.append(f"Empty capture diagnosis: {diag_msg}")
+        log(f"  0 runs recorded. Diagnosis: {diag_msg}")
+        if capture.core0_logs:
+            log("  Adapter Core 0 log:")
+            for entry in capture.core0_logs[-20:]:
+                log(f"    {entry.format_line()}")
+        if capture.core1_logs:
+            log("  Adapter Core 1 log:")
+            for entry in capture.core1_logs[-20:]:
+                log(f"    {entry.format_line()}")
+    else:
+        log(
+            f"  Collected {len(capture.runs)} run(s) "
+            f"(Core 0 events: {len(capture.core0_logs)}, Core 1 events: {len(capture.core1_logs)})."
+        )
 
     report = build_report_from_capture(
         capture,
