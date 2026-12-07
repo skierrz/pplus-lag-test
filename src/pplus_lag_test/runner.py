@@ -1508,10 +1508,10 @@ def build_report_from_capture(
             f"monitor waveforms reflect the latest run with saved charts."
         )
     notes.append(
-        "CRT reference baseline defaults to Project+ 3.2.1 Wii + CRT (67.0 ms = 4.02f: 8.34 ms "
-        "quantization + 0.26 ms GCC + 33.37 ms 2-frame Brawl engine pipeline + 16.68 ms VI swap + "
-        "8.34 ms CRT 50% scanout; Melee Console + CRT + PDF is 58.2 ms). Override with "
-        "--crt-reference-ms if you have measured your own Wii + CRT reference."
+        "CRT reference baseline defaults to Project+ 3.2.1 Wii + CRT best pad phase "
+        "(67.2 ms = 4.03f; mean pad phase across random Wii boot offsets is 79.0 ms = 4.73f; "
+        "Melee Console + CRT + PDF is 58.2 ms). Override with --crt-reference-ms if you have "
+        "measured your own Wii + CRT reference."
     )
     return FullLagReport(
         tool_version=__version__,
