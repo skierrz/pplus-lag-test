@@ -45,6 +45,7 @@ HOOK_POST_RENDER_ADDR = PAYLOAD_BASE + 0x0254
 # Patchable instruction word indices in PAYLOAD_WORDS (verified against devkitPPC symbols)
 ASL_MASK_WORD_INDEX = 53    # ori r5, r25, STAGE_ASL_DEFAULT (0x63250000 | asl_mask)
 STAGE_ID_WORD_INDEX = 56    # li  r4, STAGE_DEFAULT          (0x38800000 | stage_id)
+BG_Z_PLANE_WORD_INDEX = 257  # lis r8, BG_Z_PLANE_HI_DEFAULT (0x3D000000 | bg_z_hi16)
 
 GCT_HEADER = b"\x00\xD0\xC0\xDE\x00\xD0\xC0\xDE"
 GCT_FOOTER = b"\xF0\x00\x00\x00\x00\x00\x00\x00"
@@ -60,6 +61,7 @@ class StagePreset:
     stage_id: int
     asl_mask: int
     description: str
+    bg_z_hi16: int = 0xC270  # -60.0f IEEE-754 hi16 (Camera-0 world Z background plane)
 
 
 DEFAULT_STAGE_PRESET = "battlefield_duel_64"
@@ -91,6 +93,7 @@ STAGE_PRESETS: dict[str, StagePreset] = {
         stage_id=0x2D,
         asl_mask=0x4000,  # MR alt -> STGDREAMLAND_MR_DL_64.pac
         description="N64 Dream Land alt in Project+ 3.2.1 (low geometry, includes Whispy animations).",
+        bg_z_hi16=0xC170,  # -15.0f clears Whispy canopy while keeping stage, platforms & fighters on top
     ),
     "fd_64": StagePreset(
         key="fd_64",
@@ -119,6 +122,7 @@ STAGE_PRESETS: dict[str, StagePreset] = {
         stage_id=0x2D,
         asl_mask=0x0000,
         description="Standard HD Project+ Dream Land (heavy shader/animation load).",
+        bg_z_hi16=0xC170,  # -15.0f clears Whispy canopy while keeping stage, platforms & fighters on top
     ),
 }
 
@@ -187,7 +191,7 @@ HOOK_PATCHES: tuple[HookPatch, ...] = (
         address=0x800179B4,
         new_word=encode_ppc_branch(0x800179B4, HOOK_POST_RENDER_ADDR, link=True),
         original_word=0x4801FB29,  # bl fn_800374DC (gfHomeMenu::render) at end of renderNormal
-        description="renderNormal end -> boot rumble + draw frame F full-screen white/black quad into EFB",
+        description="renderNormal end -> boot rumble + draw frame F Z-tested white/black background behind stage",
     ),
 )
 
@@ -195,7 +199,7 @@ HOOK_PATCHES: tuple[HookPatch, ...] = (
 PAYLOAD_WORDS: tuple[int, ...] = (
     0x3D608000, 0x616B3F80, 0x818B0000, 0x2C0C0000, 0x40820044, 0x81830010, 0x2C0C0000, 0x41820038,
     0x818C0000, 0x2C0C0000, 0x4182002C, 0x800C0000, 0x3D807371, 0x618C426F, 0x7C006000, 0x40820018,
-    0x38000001, 0x900B0000, 0x3C808000, 0x60843D54, 0x38A00000, 0x7C0802A6, 0x48029CF0, 0x480496B5,
+    0x38000001, 0x900B0000, 0x3C808000, 0x60843D78, 0x38A00000, 0x7C0802A6, 0x48029CF0, 0x480496B5,
     0x807600E0, 0x80830010, 0x38A00000, 0x98A400B8, 0x9B2400B9, 0x9B2400BD, 0x38A00001, 0x98A400BF,
     0x38A00007, 0x98A40114, 0x9B240115, 0x9B240119, 0x38A00002, 0x98A4011B, 0x8083001C, 0x38A00001,
     0x98A40002, 0x38A00063, 0x98A40004, 0x9B240005, 0x38A0000A, 0x98A40006, 0x9B240008, 0x38A00001,
@@ -213,21 +217,23 @@ PAYLOAD_WORDS: tuple[int, ...] = (
     0x73A00100, 0x41820008, 0x3BC000FF, 0x93DC0008, 0x80610050, 0x83E10060, 0x83C1005C, 0x83A10058,
     0x83810054, 0x80010074, 0x7C0803A6, 0x38210070, 0x4E800020, 0x9421FFD0, 0x7C0802A6, 0x90010034,
     0x93810010, 0x93A10014, 0x93C10018, 0x93E1001C, 0x4803396D, 0x3F808000, 0x639C3F80, 0x4BFFFE79,
-    0x907C0018, 0x2C030000, 0x418201AC, 0x83BC0010, 0x83FC0004, 0x281F0258, 0x41810070, 0x41820048,
+    0x907C0018, 0x2C030000, 0x418201D0, 0x83BC0010, 0x83FC0004, 0x281F0258, 0x41810070, 0x41820048,
     0x281F001E, 0x4180000C, 0x2C1D0000, 0x40820038, 0x381F0001, 0x901C0004, 0x817C0014, 0x396B0001,
     0x917C0014, 0x3BE00000, 0x7FE3FB78, 0x38800001, 0x482126D5, 0x3BFF0001, 0x2C1F0004, 0x4180FFEC,
     0x48000028, 0x38000259, 0x901C0004, 0x3BE00000, 0x7FE3FB78, 0x38800000, 0x482126AD, 0x3BFF0001,
     0x2C1F0004, 0x4180FFEC, 0x83DC0008, 0x2C1E0000, 0x4082000C, 0x3BC0FFFF, 0x93DC0008, 0x817C000C,
     0x396B0001, 0x917C000C, 0x48016999, 0x38600000, 0x38800001, 0x38A00000, 0x38C00000, 0x481F0A91,
-    0x38600001, 0x481F0AD9, 0x38600001, 0x481F0AFD, 0x38600000, 0x481ED719, 0x48016F65, 0x38600000,
-    0x38800000, 0x38A00280, 0x38C00210, 0x481F1895, 0x481EBEA1, 0x38600009, 0x38800001, 0x481EB605,
-    0x3860000B, 0x38800001, 0x481EB5F9, 0x38600001, 0x38800009, 0x38A00001, 0x38C00004, 0x38E00000,
-    0x481EBEA5, 0x38600001, 0x3880000B, 0x38A00001, 0x38C00005, 0x38E00000, 0x481EBE8D, 0x38600000,
-    0x38800007, 0x38A00001, 0x481F0AAD, 0x38600098, 0x38800001, 0x38A00004, 0x481ED3B1, 0x3D80CC00,
-    0x618C8000, 0x38A00000, 0x3CC04420, 0x3CE043F0, 0x3D00C000, 0x90AC0000, 0x90AC0000, 0x910C0000,
-    0x93CC0000, 0x90AC0000, 0x90EC0000, 0x910C0000, 0x93CC0000, 0x90CC0000, 0x90AC0000, 0x910C0000,
-    0x93CC0000, 0x90CC0000, 0x90EC0000, 0x910C0000, 0x93CC0000, 0x83E1001C, 0x83C10018, 0x83A10014,
-    0x83810010, 0x80010034, 0x7C0803A6, 0x38210030, 0x4E800020, 0x73715673, 0x4D656C65, 0x65000000,
+    0x38600001, 0x481F0AD9, 0x38600001, 0x481F0AFD, 0x38600000, 0x481ED719, 0x3C60805A, 0x8063FFC0,
+    0x2C030000, 0x418200E4, 0x4801517D, 0x38600000, 0x38800000, 0x38A00280, 0x38C00210, 0x481F1885,
+    0x481EBE91, 0x38600009, 0x38800001, 0x481EB5F5, 0x3860000B, 0x38800001, 0x481EB5E9, 0x38600001,
+    0x38800009, 0x38A00001, 0x38C00004, 0x38E00000, 0x481EBE95, 0x38600001, 0x3880000B, 0x38A00001,
+    0x38C00005, 0x38E00000, 0x481EBE7D, 0x38600001, 0x38800001, 0x38A00000, 0x481F0A9D, 0x38600098,
+    0x38800001, 0x38A00004, 0x481ED3A1, 0x3D80CC00, 0x618C8000, 0x3CA0C743, 0x60A55000, 0x3CC04743,
+    0x60C65000, 0x3D00C270, 0x90AC0000, 0x90CC0000, 0x910C0000, 0x93CC0000, 0x90AC0000, 0x90AC0000,
+    0x910C0000, 0x93CC0000, 0x90CC0000, 0x90CC0000, 0x910C0000, 0x93CC0000, 0x90CC0000, 0x90AC0000,
+    0x910C0000, 0x93CC0000, 0x38600000, 0x38800007, 0x38A00001, 0x481F0A21, 0x83E1001C, 0x83C10018,
+    0x83A10014, 0x83810010, 0x80010034, 0x7C0803A6, 0x38210030, 0x4E800020, 0x73715673, 0x4D656C65,
+    0x65000000,
 )
 
 
@@ -236,14 +242,16 @@ def payload_words_for_stage(
     *,
     base_words: Iterable[int] = PAYLOAD_WORDS,
 ) -> tuple[int, ...]:
-    """Return payload words patched with the selected stage ID and P+ ASL mask."""
+    """Return payload words patched with the selected stage ID, ASL mask, and Z-plane."""
     preset = resolve_stage_preset(stage_preset)
     if not (0 <= preset.stage_id <= 0x7FFF):
         raise ValueError(f"stage_id out of signed 16-bit range: {preset.stage_id:#x}")
     if not (0 <= preset.asl_mask <= 0xFFFF):
         raise ValueError(f"asl_mask out of unsigned 16-bit range: {preset.asl_mask:#x}")
+    if not (0 <= preset.bg_z_hi16 <= 0xFFFF):
+        raise ValueError(f"bg_z_hi16 out of unsigned 16-bit range: {preset.bg_z_hi16:#x}")
     words = list(base_words)
-    min_len = max(ASL_MASK_WORD_INDEX, STAGE_ID_WORD_INDEX) + 1
+    min_len = max(ASL_MASK_WORD_INDEX, STAGE_ID_WORD_INDEX, BG_Z_PLANE_WORD_INDEX) + 1
     if len(words) < min_len:
         raise ValueError(f"base_words too short ({len(words)} words; expected >= {min_len})")
     if (words[ASL_MASK_WORD_INDEX] & 0xFFFF0000) != 0x63250000:
@@ -256,8 +264,14 @@ def payload_words_for_stage(
             f"Unexpected instruction at STAGE_ID_WORD_INDEX ({STAGE_ID_WORD_INDEX}): "
             f"{words[STAGE_ID_WORD_INDEX]:#010x}"
         )
+    if (words[BG_Z_PLANE_WORD_INDEX] & 0xFFFF0000) != 0x3D000000:
+        raise ValueError(
+            f"Unexpected instruction at BG_Z_PLANE_WORD_INDEX ({BG_Z_PLANE_WORD_INDEX}): "
+            f"{words[BG_Z_PLANE_WORD_INDEX]:#010x}"
+        )
     words[ASL_MASK_WORD_INDEX] = 0x63250000 | (preset.asl_mask & 0xFFFF)
     words[STAGE_ID_WORD_INDEX] = 0x38800000 | (preset.stage_id & 0x7FFF)
+    words[BG_Z_PLANE_WORD_INDEX] = 0x3D000000 | (preset.bg_z_hi16 & 0xFFFF)
     return tuple(words)
 
 

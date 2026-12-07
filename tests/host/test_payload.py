@@ -12,6 +12,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from pplus_lag_test.payload import (  # noqa: E402
     ASL_MASK_WORD_INDEX,
+    BG_Z_PLANE_WORD_INDEX,
     DEFAULT_STAGE_PRESET,
     GCT_FOOTER,
     GCT_HEADER,
@@ -62,6 +63,10 @@ class PayloadTests(unittest.TestCase):
             (syms["patch_stage_id"] - PAYLOAD_BASE) // 4,
             STAGE_ID_WORD_INDEX,
         )
+        self.assertEqual(
+            (syms["bg_z_plane_insn"] - PAYLOAD_BASE) // 4,
+            BG_Z_PLANE_WORD_INDEX,
+        )
 
     def test_branch_encodings(self):
         self.assertEqual(
@@ -92,6 +97,9 @@ class PayloadTests(unittest.TestCase):
         fd = payload_words_for_stage("final_destination")
         self.assertEqual(fd[ASL_MASK_WORD_INDEX], 0x63250000)  # clears ASL mask to 0x0000
         self.assertEqual(fd[STAGE_ID_WORD_INDEX], 0x38800002)
+        self.assertEqual(fd[BG_Z_PLANE_WORD_INDEX], 0x3D00C270)  # -60.0f
+        dl = payload_words_for_stage("dream_land_hd")
+        self.assertEqual(dl[BG_Z_PLANE_WORD_INDEX], 0x3D00C170)  # -15.0f clears Whispy canopy
         for key in STAGE_PRESETS:
             patched = payload_words_for_stage(key)
             self.assertEqual(len(patched), len(PAYLOAD_WORDS))

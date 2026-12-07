@@ -11,12 +11,14 @@
 #     2. renderNormal (0x8001789C) -> fn_80023AE4 (VIWaitForRetrace + GXCopyDisp of PREVIOUS EFB)
 #        -> gfTaskScheduler::render (draws CURRENT frame into EFB) -> gfKeepFrameBuffer::render
 #   Latching button state synchronously right after ipPad::update (0x800176A4)
-#   and painting a full-screen pure white/black quad into the CURRENT frame's EFB
-#   inside renderNormal right after gfKeepFrameBuffer::render (0x800179B4) keeps
-#   100% of normal-FOV 3D stage, fighter, lighting, and VFX GPU draw calls active
-#   while guaranteeing the screen flips on the EXACT SAME XFB copy (delta = 0 frames)
-#   as fighter actions (JumpSquat, Shield, Fox Shine hitbox/VFX, and HUD %) across
-#   offline Dolphin, Brawl Online rollback, EmissaryRecomp, Brawlback, and real Wii.
+#   and drawing a Camera-0 3D Z-tested pure white/black background plane behind
+#   the playable stage at the end of renderNormal (0x800179B4, AFTER all normal-FOV
+#   3D stage, skybox, fighter, lighting, VFX, and HUD draw calls render into EFB)
+#   keeps 100% of normal-FOV GPU draw calls active while rendering the 3D stage,
+#   platforms, fighters, and HUD cleanly ABOVE the pure #FFFFFF / #000000 sky
+#   and guaranteeing exact delta = 0 frame parity with fighter actions (JumpSquat,
+#   Shield, Fox Shine hitbox/VFX, and HUD %) across offline Dolphin, Brawl Online
+#   rollback, EmissaryRecomp, Brawlback, and real Wii.
 #
 # Runtime state block at 0x80003F80 (untouched by [OnFrame], zero-initialized):
 #   +0x00: u32 boot_redirected (0 -> 1 after sqBoot redirects to sqVsMelee)
@@ -38,12 +40,13 @@
 #   4. 0x800176A4 (bl ipPad::update in gfApplication::update, orig 0x48033349):
 #      bl hook_ip_pad_update     - synchronously latch ports 0..3 buttons & quad color for frame F
 #   5. 0x800179B4 (bl fn_800374DC at end of renderNormal, orig 0x4801FB29):
-#      bl hook_post_render       - boot-ready rumble + draw frame F full-screen white/black quad
+#      bl hook_post_render       - boot-ready rumble + draw frame F Z-tested white/black background
 
 .equ PAYLOAD_BASE,          0x80003900
 .equ STATE_BASE,            0x80003F80
 
 # Verified RSBE01 rev 2 global data pointers (function targets in lag_test_payload.ld)
+.equ G_GF_CAMERA_MANAGER,   0x8059FFC0
 .equ G_GF_PAD_SYSTEM,       0x805A0040
 .equ G_GF_SCENE_MANAGER,    0x805A0060
 .equ G_GAME_GLOBAL,         0x805A00E0
@@ -56,6 +59,7 @@
 .equ RUMBLE_MIN_FRAMES,     30         # Minimum 0.5 s rumble before early-stop on button input
 .equ STAGE_DEFAULT,         0x01       # Battlefield (with ASL MR -> Battlefield Duel 64)
 .equ STAGE_ASL_DEFAULT,     0x4000     # MR alt mask -> STGBATTLEFIELD_MR_BF_DUEL.pac
+.equ BG_Z_PLANE_HI_DEFAULT, 0xC270     # -60.0f IEEE-754 hi16 (behind playable stage Z=0)
 .equ CHAR_MARIO,            0x00
 .equ CHAR_FOX,              0x07
 .equ VERSUS_STOCKS,         99         # 99 stocks (matches standard lag-test ruleset)
@@ -400,10 +404,13 @@ hook_post_render:
     addi    r11, r11, 1
     stw     r11, 0x0C(r28)
 
-    # --- Step B: Full-screen pure white/black quad into frame F's EFB ---
-    # All normal-FOV 3D stage, fighter, lighting, and VFX draw calls have already
-    # rendered into EFB above; painting one full-screen opaque quad gives 100% pure
-    # #FFFFFF / #000000 coverage at dead-center (50%, 50%) with zero FOV distortion.
+    # --- Step B: Pure white/black background plane BEHIND the 3D stage & fighters ---
+    # All normal-FOV 3D stage, skybox, fighter, lighting, VFX, and HUD draw calls have
+    # already rendered into EFB. Using Camera 0's unmodified 3D projection & view matrix
+    # (gfCamera::setGX), draw one Z-tested quad (GX_LESS, Z-write OFF) at Z_world behind
+    # the playable stage (default -60.0f; -15.0f on Dream Land to clear Whispy's canopy).
+    # Skyboxes and distant scenery become pure #FFFFFF / #000000 while the 3D stage,
+    # platforms, fighters, and HUD stay rendered cleanly on top with zero FOV distortion.
     bl      FN_DRAW_PRIM_ENV
 
     li      r3, 0                       # GX_BM_NONE (direct overwrite)
@@ -420,7 +427,12 @@ hook_post_render:
     li      r3, 0                       # GX_CULL_NONE
     bl      FN_GX_SET_CULL_MODE
 
-    bl      FN_DRAW_COORD_2D
+    # Load Camera 0 (g_gfCameraManager->m_cameras[0]) unmodified 3D projection & view matrix
+    lis     r3, G_GF_CAMERA_MANAGER@ha
+    lwz     r3, G_GF_CAMERA_MANAGER@l(r3)
+    cmpwi   r3, 0
+    beq     .Lpr_restore_z
+    bl      FN_CAM_SET_GX
 
     li      r3, 0
     li      r4, 0
@@ -450,9 +462,10 @@ hook_post_render:
     li      r7, 0
     bl      FN_GX_SET_VTX_ATTR
 
-    li      r3, 0                       # compare_enable = false
-    li      r4, 7                       # GX_ALWAYS
-    li      r5, 1                       # update_enable = true (keeps next frame's GXCopyDisp clear working)
+    # Z-tested background pass: compare_enable=true, GX_LESS(1), update_enable=false
+    li      r3, 1
+    li      r4, 1
+    li      r5, 0
     bl      FN_GX_SET_Z_MODE
 
     li      r3, 0x98                    # GX_TRIANGLESTRIP
@@ -462,30 +475,44 @@ hook_post_render:
 
     lis     r12, GX_FIFO_HI
     ori     r12, r12, GX_FIFO_LO
-    li      r5, 0                       #   0.0f
-    lis     r6, 0x4420                  # 640.0f
-    lis     r7, 0x43F0                  # 480.0f
-    lis     r8, 0xC000                  #  -2.0f
+    lis     r5, 0xC743                  # -50000.0f (0xC7435000)
+    ori     r5, r5, 0x5000
+    lis     r6, 0x4743                  # +50000.0f (0x47435000)
+    ori     r6, r6, 0x5000
+.globl bg_z_plane_insn
+bg_z_plane_insn:
+    lis     r8, BG_Z_PLANE_HI_DEFAULT   # patched per stage preset (-60.0f / -15.0f)
 
+    # V0: (-50000, +50000, Z_plane)
+    stw     r5, 0(r12)
+    stw     r6, 0(r12)
+    stw     r8, 0(r12)
+    stw     r30, 0(r12)
+
+    # V1: (-50000, -50000, Z_plane)
     stw     r5, 0(r12)
     stw     r5, 0(r12)
     stw     r8, 0(r12)
     stw     r30, 0(r12)
 
-    stw     r5, 0(r12)
-    stw     r7, 0(r12)
+    # V2: (+50000, +50000, Z_plane)
+    stw     r6, 0(r12)
+    stw     r6, 0(r12)
     stw     r8, 0(r12)
     stw     r30, 0(r12)
 
+    # V3: (+50000, -50000, Z_plane)
     stw     r6, 0(r12)
     stw     r5, 0(r12)
     stw     r8, 0(r12)
     stw     r30, 0(r12)
 
-    stw     r6, 0(r12)
-    stw     r7, 0(r12)
-    stw     r8, 0(r12)
-    stw     r30, 0(r12)
+.Lpr_restore_z:
+    # Restore Z-write enabled so next frame's GXCopyDisp EFB Z-clear works cleanly
+    li      r3, 0
+    li      r4, 7                       # GX_ALWAYS
+    li      r5, 1                       # update_enable = true
+    bl      FN_GX_SET_Z_MODE
 
 .Lpr_done:
     lwz     r31, 0x1C(r1)

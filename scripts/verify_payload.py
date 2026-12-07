@@ -60,39 +60,37 @@ STATUS_KIND = 0x34
 STATUS_WAIT = 0x00
 STATUS_JUMPSQUAT = 0x0A  # Brawl/P+ ftStatus::JumpSquat (0x0B is airborne JumpF)
 
-# Normalized ROIs for the full-screen post-render pure white/black quad (640x480 logical coords):
-#   All normal-FOV 3D stage & fighter draw calls run before hook_post_render paints a full-screen
-#   pure #FFFFFF / #000000 quad, so center (50%, 50%) and all sides must be pure white/black.
-ROI_LEFT = (0.02, 0.25, 0.28, 0.75)
-ROI_RIGHT = (0.72, 0.25, 0.98, 0.75)
-ROI_TOP = (0.15, 0.02, 0.85, 0.25)
-ROI_CENTER = (0.38, 0.38, 0.62, 0.62)
+# Normalized ROIs for the Z-tested stage-above pure white/black background:
+#   All normal-FOV 3D stage, skybox, fighter, lighting, VFX, and HUD draw calls render
+#   first; hook_post_render draws a Camera-0 3D Z-plane quad behind the playable stage
+#   so dead-center (50%, 50%) and upper sky are pure #FFFFFF / #000000 while the 3D
+#   stage, platforms, fighters, and HUD stay visibly rendered on top.
+ROI_TOP = (0.15, 0.02, 0.85, 0.22)
+ROI_CENTER = (0.38, 0.46, 0.62, 0.66)
+ROI_STAGE = (0.10, 0.55, 0.90, 0.98)
 ROI_FULL = (0.0, 0.0, 1.0, 1.0)
 
 
 def assert_stage_bg_color(path: Path, expect_white: bool, label: str) -> dict[str, float]:
-    l_left = shots.mean_luma(path, box=ROI_LEFT)
-    l_right = shots.mean_luma(path, box=ROI_RIGHT)
     l_top = shots.mean_luma(path, box=ROI_TOP)
     l_center = shots.mean_luma(path, box=ROI_CENTER)
+    l_stage = shots.mean_luma(path, box=ROI_STAGE)
     l_full = shots.mean_luma(path, box=ROI_FULL)
-    metrics = {"left": l_left, "right": l_right, "top": l_top, "center": l_center, "full": l_full}
+    metrics = {"top": l_top, "center": l_center, "stage": l_stage, "full": l_full}
     if expect_white:
-        assert (
-            l_left >= 254.0
-            and l_right >= 254.0
-            and l_top >= 254.0
-            and l_center >= 254.0
-            and l_full >= 254.0
-        ), f"{label}: expected full-screen pure white (>=254), got {metrics}"
+        assert l_top >= 254.0 and l_center >= 254.0, (
+            f"{label}: expected pure white sky/center (>=254), got {metrics}"
+        )
+        assert l_stage < 252.0 and l_full < 253.0, (
+            f"{label}: expected 3D stage & fighters visible above white background, got {metrics}"
+        )
     else:
-        assert (
-            l_left <= 1.0
-            and l_right <= 1.0
-            and l_top <= 1.0
-            and l_center <= 1.0
-            and l_full <= 1.0
-        ), f"{label}: expected full-screen pure black (<=1), got {metrics}"
+        assert l_top <= 1.0 and l_center <= 1.0, (
+            f"{label}: expected pure black sky/center (<=1), got {metrics}"
+        )
+        assert l_stage > 2.0 and l_full > 1.5, (
+            f"{label}: expected 3D stage & fighters visible above black background, got {metrics}"
+        )
     return metrics
 
 
@@ -368,7 +366,7 @@ def main() -> int:
             )
             print(
                 f"[6b] Port 2 (Fox Human) toggle & 0-frame parity PASS "
-                f"(A->{p2_black_m['left']:.1f}, X->{p2_white_m['left']:.1f}, jump_gf={p2_jump_gf})"
+                f"(A->{p2_black_m['center']:.1f}, X->{p2_white_m['center']:.1f}, jump_gf={p2_jump_gf})"
             )
 
             # 4c. Verify Ports 3 & 4 also toggle black/white and X takes precedence over A
