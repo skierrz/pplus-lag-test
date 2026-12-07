@@ -10,15 +10,16 @@
 #     1. gfApplication::update (0x80017618) -> ipPad::update (0x8004A9EC) -> fighter simulation
 #     2. renderNormal (0x8001789C) -> fn_80023AE4 (VIWaitForRetrace + GXCopyDisp of PREVIOUS EFB)
 #        -> gfTaskScheduler::render (draws CURRENT frame into EFB) -> gfKeepFrameBuffer::render
-#   Latching button state synchronously right after ipPad::update (0x800176A4)
-#   and drawing a Camera-0 3D Z-tested pure white/black background plane behind
-#   the playable stage at the end of renderNormal (0x800179B4, AFTER all normal-FOV
-#   3D stage, skybox, fighter, lighting, VFX, and HUD draw calls render into EFB)
-#   keeps 100% of normal-FOV GPU draw calls active while rendering the 3D stage,
-#   platforms, fighters, and HUD cleanly ABOVE the pure #FFFFFF / #000000 sky
-#   and guaranteeing exact delta = 0 frame parity with fighter actions (JumpSquat,
-#   Shield, Fox Shine hitbox/VFX, and HUD %) across offline Dolphin, Brawl Online
-#   rollback, EmissaryRecomp, Brawlback, and real Wii.
+#   Latching button state synchronously right after ipPad::update (0x800176A4),
+#   pulling Camera 0's eye position back in +Z inside gfCamera::calc (0x80018778,
+#   keeping Camera 0's FOV completely unmodified), and drawing a Camera-0 3D
+#   Z-tested pure white/black background plane behind the playable stage at the
+#   end of renderNormal (0x800179B4, AFTER all 3D stage, skybox, fighter, lighting,
+#   VFX, and HUD draw calls render into EFB) keeps the full un-chopped 3D stage
+#   and fighters visibly rendered at the lower center above pure #FFFFFF / #000000
+#   with dead-center (50%, 50%) and upper sky 100% clear, while guaranteeing exact
+#   delta = 0 frame parity with fighter actions (JumpSquat, Shield, Fox Shine, HUD)
+#   across offline Dolphin, Brawl Online rollback, EmissaryRecomp, Brawlback, and Wii.
 #
 # Runtime state block at 0x80003F80 (untouched by [OnFrame], zero-initialized):
 #   +0x00: u32 boot_redirected (0 -> 1 after sqBoot redirects to sqVsMelee)
@@ -29,7 +30,7 @@
 #   +0x14: u32 rumble_pulses   (count of PADControlMotor on-bursts issued)
 #   +0x18: u32 in_melee_active (1 while in started scMelee, 0 otherwise)
 #
-# Five conditional hook sites (RSBE01 rev 2):
+# Six conditional hook sites (RSBE01 rev 2):
 #   1. 0x8002D644 (gfSceneManager::setNextSequence + 4, orig 0x7C0802A6 mflr r0):
 #      b hook_set_next_seq       - boot straight into sqVsMelee (placed +4 past
 #                                  prologue so Syringe hooks at 0x8002D640 stay intact)
@@ -41,6 +42,8 @@
 #      bl hook_ip_pad_update     - synchronously latch ports 0..3 buttons & quad color for frame F
 #   5. 0x800179B4 (bl fn_800374DC at end of renderNormal, orig 0x4801FB29):
 #      bl hook_post_render       - boot-ready rumble + draw frame F Z-tested white/black background
+#   6. 0x80018778 (gfCamera::calc entry, orig 0x9421FE70 stwu r1, -400(r1)):
+#      b hook_cam_calc           - pull Camera 0 eye back in +Z (normal FOV untouched)
 
 .equ PAYLOAD_BASE,          0x80003900
 .equ STATE_BASE,            0x80003F80
@@ -59,7 +62,9 @@
 .equ RUMBLE_MIN_FRAMES,     30         # Minimum 0.5 s rumble before early-stop on button input
 .equ STAGE_DEFAULT,         0x01       # Battlefield (with ASL MR -> Battlefield Duel 64)
 .equ STAGE_ASL_DEFAULT,     0x4000     # MR alt mask -> STGBATTLEFIELD_MR_BF_DUEL.pac
-.equ BG_Z_PLANE_HI_DEFAULT, 0xC270     # -60.0f IEEE-754 hi16 (behind playable stage Z=0)
+.equ BG_Z_PLANE_HI_DEFAULT, 0xC2F0     # -120.0f IEEE-754 hi16 (behind full stage & Whispy)
+.equ CAM_EYE_Z_HI,          0x4420     # +640.0f IEEE-754 hi16 (debug camera +Z zoom-out)
+.equ CAM_PAN_Y_HI,          0x4320     # +160.0f IEEE-754 hi16 (frames full stage at lower center)
 .equ CHAR_MARIO,            0x00
 .equ CHAR_FOX,              0x07
 .equ VERSUS_STOCKS,         99         # 99 stocks (matches standard lag-test ruleset)
@@ -481,7 +486,7 @@ hook_post_render:
     ori     r6, r6, 0x5000
 .globl bg_z_plane_insn
 bg_z_plane_insn:
-    lis     r8, BG_Z_PLANE_HI_DEFAULT   # patched per stage preset (-60.0f / -15.0f)
+    lis     r8, BG_Z_PLANE_HI_DEFAULT   # -120.0f behind full playable stage & Whispy Woods
 
     # V0: (-50000, +50000, Z_plane)
     stw     r5, 0(r12)
@@ -523,6 +528,49 @@ bg_z_plane_insn:
     mtlr    r0
     addi    r1, r1, 0x30
     blr
+
+# ----------------------------------------------------------------------------
+# Hook 6: gfCamera::calc entry (0x80018778, orig 0x9421FE70 `stwu r1, -400(r1)`)
+# Args: r3 = gfCamera*
+# Pulls Camera 0 eye position back to (0, +160, +640) looking at (0, +160, 0)
+# during active scMelee without modifying FOV (+0xD8). Keeps the full 3D stage
+# and fighters cleanly framed in the lower center above pure white/black sky.
+# ----------------------------------------------------------------------------
+.globl hook_cam_calc
+hook_cam_calc:
+    lis     r11, STATE_BASE@h
+    ori     r11, r11, STATE_BASE@l
+    lwz     r12, 0x18(r11)              # in_melee_active
+    cmpwi   r12, 0
+    beq     .Lcc_orig
+
+    lis     r12, G_GF_CAMERA_MANAGER@ha
+    lwz     r12, G_GF_CAMERA_MANAGER@l(r12)
+    cmpw    r3, r12                     # Camera 0 only
+    bne     .Lcc_orig
+
+    li      r11, 0                      # 0.0f
+    stw     r11, 0x60(r3)               # m_targetPos.x = 0.0f
+    stw     r11, 0x68(r3)               # m_targetPos.z = 0.0f
+    stw     r11, 0x6C(r3)               # m_centerPos.x = 0.0f
+
+    lis     r11, CAM_PAN_Y_HI           # +160.0f
+    stw     r11, 0x64(r3)               # m_targetPos.y = +160.0f
+    stw     r11, 0x70(r3)               # m_centerPos.y = +160.0f (level eye)
+
+    lis     r11, CAM_EYE_Z_HI           # +640.0f
+    stw     r11, 0x74(r3)               # m_centerPos.z = +640.0f (zoomed out)
+
+    # Clear cached-dir (0x04) & rotate (0x20) bits and set target+center (0x03)
+    # so gfCamera::calc computes the exact look-at matrix with unmodified FOV
+    lhz     r11, 0xF8(r3)
+    andi.   r11, r11, 0xFFDB
+    ori     r11, r11, 0x0003
+    sth     r11, 0xF8(r3)
+
+.Lcc_orig:
+    stwu    r1, -400(r1)
+    b       FN_CAM_CALC_CONT
 
 str_sqVsMelee:
     .asciz  "sqVsMelee"

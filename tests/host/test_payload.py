@@ -12,10 +12,10 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from pplus_lag_test.payload import (  # noqa: E402
     ASL_MASK_WORD_INDEX,
-    BG_Z_PLANE_WORD_INDEX,
     DEFAULT_STAGE_PRESET,
     GCT_FOOTER,
     GCT_HEADER,
+    HOOK_CAM_CALC_ADDR,
     HOOK_IP_PAD_UPDATE_ADDR,
     HOOK_PATCHES,
     HOOK_POST_RENDER_ADDR,
@@ -55,6 +55,7 @@ class PayloadTests(unittest.TestCase):
         self.assertEqual(syms["hook_sqvsmelee_state15"], HOOK_SQVSMELEE_STATE15_ADDR)
         self.assertEqual(syms["hook_ip_pad_update"], HOOK_IP_PAD_UPDATE_ADDR)
         self.assertEqual(syms["hook_post_render"], HOOK_POST_RENDER_ADDR)
+        self.assertEqual(syms["hook_cam_calc"], HOOK_CAM_CALC_ADDR)
         self.assertEqual(
             (syms["patch_asl_mask"] - PAYLOAD_BASE) // 4,
             ASL_MASK_WORD_INDEX,
@@ -62,10 +63,6 @@ class PayloadTests(unittest.TestCase):
         self.assertEqual(
             (syms["patch_stage_id"] - PAYLOAD_BASE) // 4,
             STAGE_ID_WORD_INDEX,
-        )
-        self.assertEqual(
-            (syms["bg_z_plane_insn"] - PAYLOAD_BASE) // 4,
-            BG_Z_PLANE_WORD_INDEX,
         )
 
     def test_branch_encodings(self):
@@ -85,7 +82,11 @@ class PayloadTests(unittest.TestCase):
             encode_ppc_branch(0x800179B4, HOOK_POST_RENDER_ADDR, link=True),
             HOOK_PATCHES[5].new_word,
         )
-        self.assertEqual(len(HOOK_PATCHES), 6)
+        self.assertEqual(
+            encode_ppc_branch(0x80018778, HOOK_CAM_CALC_ADDR, link=False),
+            HOOK_PATCHES[6].new_word,
+        )
+        self.assertEqual(len(HOOK_PATCHES), 7)
         with self.assertRaises(ValueError):
             encode_ppc_branch(0x80000000, 0x80000002)
 
@@ -97,9 +98,6 @@ class PayloadTests(unittest.TestCase):
         fd = payload_words_for_stage("final_destination")
         self.assertEqual(fd[ASL_MASK_WORD_INDEX], 0x63250000)  # clears ASL mask to 0x0000
         self.assertEqual(fd[STAGE_ID_WORD_INDEX], 0x38800002)
-        self.assertEqual(fd[BG_Z_PLANE_WORD_INDEX], 0x3D00C270)  # -60.0f
-        dl = payload_words_for_stage("dream_land_hd")
-        self.assertEqual(dl[BG_Z_PLANE_WORD_INDEX], 0x3D00C170)  # -15.0f clears Whispy canopy
         for key in STAGE_PRESETS:
             patched = payload_words_for_stage(key)
             self.assertEqual(len(patched), len(PAYLOAD_WORDS))

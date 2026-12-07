@@ -60,14 +60,14 @@ STATUS_KIND = 0x34
 STATUS_WAIT = 0x00
 STATUS_JUMPSQUAT = 0x0A  # Brawl/P+ ftStatus::JumpSquat (0x0B is airborne JumpF)
 
-# Normalized ROIs for the Z-tested stage-above pure white/black background:
-#   All normal-FOV 3D stage, skybox, fighter, lighting, VFX, and HUD draw calls render
-#   first; hook_post_render draws a Camera-0 3D Z-plane quad behind the playable stage
-#   so dead-center (50%, 50%) and upper sky are pure #FFFFFF / #000000 while the 3D
-#   stage, platforms, fighters, and HUD stay visibly rendered on top.
-ROI_TOP = (0.15, 0.02, 0.85, 0.22)
-ROI_CENTER = (0.38, 0.46, 0.62, 0.66)
-ROI_STAGE = (0.10, 0.55, 0.90, 0.98)
+# Normalized ROIs for the zoomed-out normal-FOV stage-above white/black background:
+#   hook_cam_calc pulls Camera 0's eye back (+Z=640, Y=160, normal FOV untouched) and
+#   hook_post_render draws a Camera-0 Z-plane behind the full stage (Z=-120) so dead-center
+#   (50%, 50%), left, right, and upper sky are pure #FFFFFF / #000000 while the full
+#   un-chopped 3D stage, platforms, and fighters stay visibly rendered at the lower center.
+ROI_TOP = (0.15, 0.02, 0.85, 0.35)
+ROI_CENTER = (0.35, 0.35, 0.65, 0.60)
+ROI_STAGE = (0.25, 0.65, 0.75, 1.00)
 ROI_FULL = (0.0, 0.0, 1.0, 1.0)
 
 
@@ -81,15 +81,15 @@ def assert_stage_bg_color(path: Path, expect_white: bool, label: str) -> dict[st
         assert l_top >= 254.0 and l_center >= 254.0, (
             f"{label}: expected pure white sky/center (>=254), got {metrics}"
         )
-        assert l_stage < 252.0 and l_full < 253.0, (
-            f"{label}: expected 3D stage & fighters visible above white background, got {metrics}"
+        assert l_stage < 252.0 and l_full < 254.0, (
+            f"{label}: expected zoomed-out 3D stage & fighters visible above white background, got {metrics}"
         )
     else:
         assert l_top <= 1.0 and l_center <= 1.0, (
             f"{label}: expected pure black sky/center (<=1), got {metrics}"
         )
-        assert l_stage > 2.0 and l_full > 1.5, (
-            f"{label}: expected 3D stage & fighters visible above black background, got {metrics}"
+        assert l_stage > 2.0 and l_full > 0.8, (
+            f"{label}: expected zoomed-out 3D stage & fighters visible above black background, got {metrics}"
         )
     return metrics
 
