@@ -26,6 +26,7 @@ from typing import Any, Callable
 
 from . import __version__
 from .analysis import (
+    DEFAULT_CRT_REFERENCE_LABEL,
     FRAME_MS,
     PPLUS_CRT_REFERENCE_ESTIMATE_MS,
     FullLagReport,
@@ -1146,7 +1147,7 @@ class RunOptions:
     stage_preset: str = DEFAULT_STAGE_PRESET
     output_dir: Path = Path("lag-test-results")
     crt_reference_ms: float = PPLUS_CRT_REFERENCE_ESTIMATE_MS
-    crt_reference_label: str = "Est. P+ Wii + CRT (58.2 + 1f)"
+    crt_reference_label: str = DEFAULT_CRT_REFERENCE_LABEL
     await_button_press: bool = False
     use_variance_reduction: bool = True
     auto_boot: bool = True
@@ -1301,7 +1302,7 @@ def build_report_from_capture(
     target_emulator: str,
     install_kind: str | None = None,
     crt_reference_ms: float = PPLUS_CRT_REFERENCE_ESTIMATE_MS,
-    crt_reference_label: str = "Est. P+ Wii + CRT (58.2 + 1f)",
+    crt_reference_label: str = DEFAULT_CRT_REFERENCE_LABEL,
     include_online_projections: bool = True,
     stage_label: str = "selected stage",
     present_telemetry: PresentTelemetrySummary | None = None,
@@ -1456,10 +1457,20 @@ def build_report_from_capture(
     if present_telemetry is not None:
         diagnostics.extend(present_telemetry_diagnostics(present_telemetry))
     notes = list(extra_notes or [])
+    if len(analyses) > 1 and primary is not None:
+        summary_parts = [
+            f"Run #{i + 1}: n={a.nb_measures}, {a.average80_ms:.2f} ms"
+            for i, a in enumerate(analyses)
+        ]
+        notes.append(
+            f"Session recorded {len(analyses)} runs ({'; '.join(summary_parts)}). "
+            f"Primary summary shows Run #{primary_idx + 1} (highest sample count); "
+            f"monitor waveforms reflect the latest run with saved charts."
+        )
     notes.append(
-        "CRT reference baseline defaults to Melee CRT (58.2 ms) + 1 frame (~74.9 ms) for Brawl's "
-        "offline async pad queue. Override with --crt-reference-ms if you have measured your own "
-        "Wii + CRT reference."
+        "CRT reference baseline defaults to Console + CRT + PDF (58.2 ms; Project+ 3.2.1 incorporates "
+        "Project M 2.5's input lag fix and measures 0 extra offline pad-queue frames relative to Melee). "
+        "Override with --crt-reference-ms if you have measured your own Wii + CRT reference."
     )
     return FullLagReport(
         tool_version=__version__,

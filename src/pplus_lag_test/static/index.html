@@ -1002,14 +1002,14 @@
               <div class="field">
                 <label for="sel-crt">CRT Comparison Baseline</label>
                 <select id="sel-crt" style="width:100%;" onchange="onCrtSelectChange()">
-                  <option value="pplus_est">Est. Project+ Wii + CRT (74.9 ms = 58.2 + 1f)</option>
-                  <option value="melee_crt">Melee Console + CRT + PDF (58.2 ms)</option>
+                  <option value="pplus_est">Console + CRT + PDF (58.2 ms - P+ / Melee Standard)</option>
+                  <option value="brawl_plus1f">Vanilla Brawl / +1f CRT Ref (74.9 ms = 58.2 + 1f)</option>
                   <option value="custom">Custom Measured Wii + CRT Baseline...</option>
                 </select>
               </div>
               <div id="custom-crt-wrap" class="field" style="display:none">
                 <label for="in-crt-ms">Custom CRT Reference (ms)</label>
-                <input id="in-crt-ms" type="number" step="0.1" value="74.9" />
+                <input id="in-crt-ms" type="number" step="0.1" value="58.2" />
               </div>
               <div style="display:flex;flex-direction:column;gap:8px;margin-top:10px;">
                 <label class="check-row">
@@ -2203,7 +2203,7 @@ async function startRun(isMock) {
     online_user_dir: isEm ? (pathDrafts.emissary_recomp.online_user_dir || "") : "",
     sd_raw: document.getElementById(isEm ? "in-em-sd" : "in-sd").value.trim(),
     crt_preset: crtPreset,
-    crt_reference_ms: Number.isFinite(parsedCrt) ? parsedCrt : 74.9,
+    crt_reference_ms: Number.isFinite(parsedCrt) ? parsedCrt : 58.2,
     auto_boot: document.getElementById("chk-autoboot").checked,
     auto_switch_mode: document.getElementById("chk-autoswitch").checked,
     use_variance_reduction: document.getElementById("chk-varred").checked,
@@ -2553,7 +2553,7 @@ function renderResults() {
     `Median ${fmt(p.median_ms, 2)} ms | 10%-90%: ${fmt(p.quantile10_ms, 1)} to ${fmt(p.quantile90_ms, 1)} ms`;
 
   // KPI 2: vs CRT
-  const crtMs = num(currentReport.crt_reference_ms, 74.9);
+  const crtMs = num(currentReport.crt_reference_ms, 58.2);
   const deltaCrt = avg80 - crtMs;
   const headroomFrames = (crtMs - avg80) / FRAME_MS;
   const kpiCrt = document.getElementById("kpi-crt");
@@ -2578,10 +2578,18 @@ function renderResults() {
   const kpiUn = document.getElementById("kpi-unattr");
   if (bd) {
     const unattr = num(bd.unattributed_system_ms);
-    kpiUn.className = "kpi-val " + (unattr < -1 || unattr > 12 ? "warn" : "good");
+    kpiUn.className = "kpi-val " + (unattr < 1.0 || unattr >= 10.0 ? "warn" : "good");
     kpiUn.innerHTML = `${unattr >= 0 ? "+" : ""}${unattr.toFixed(2)} ms${bdB ? deltaHtml(unattr, bdB.unattributed_system_ms) : ""}`;
+    const dyn = currentReport.capture && currentReport.capture.dynamic_data;
+    const ppm = dyn && Number.isFinite(Number(dyn.milli_per_sof)) && Number(dyn.milli_per_sof) > 0
+      ? Math.round((Number(dyn.milli_per_sof) - 1.0) * 1000000)
+      : null;
+    const ppmStr = ppm !== null ? ` | ${ppm >= 0 ? "+" : ""}${ppm} ppm` : "";
+    const sensStr = dyn && Number.isFinite(Number(dyn.photo_config_id))
+      ? ` | Sens ${Math.trunc(Number(dyn.photo_config_id)) + 1}`
+      : "";
     document.getElementById("kpi-unattr-sub").textContent =
-      `Refresh ${Math.trunc(num(bd.refresh_hz, 60))} Hz | Poll ${fmt(bd.polling_rate_hz, 0)} Hz`;
+      `Refresh ${Math.trunc(num(bd.refresh_hz, 60))} Hz | Poll ${fmt(bd.polling_rate_hz, 0)} Hz${sensStr}${ppmStr}`;
   } else {
     kpiUn.className = "kpi-val";
     kpiUn.textContent = "n/a";

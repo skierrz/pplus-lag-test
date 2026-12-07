@@ -34,16 +34,17 @@ GAME_QUANTIZATION_AVG_MS = FRAME_MS / 2.0  # ~8.342 ms (59.94 Hz uniform phase)
 GCC_POLL_OVERHEAD_MS = 0.26
 OUTLIER_WINDOW_MS = 30.0
 
-# Well-known Melee Console + CRT + Polling Drift Fix reference (50% vertical scanout)
+# Well-known Console + CRT + Polling Drift Fix reference (50% vertical scanout).
+# Project+ 3.2.1 incorporates Project M 2.5's input lag fix and measures 0 extra offline
+# pad-queue frames on Dolphin relative to Melee, so 58.2 ms is the default baseline.
 MELEE_CRT_REFERENCE_MS = 58.2
-# Estimated Brawl / Project+ offline Wii + CRT reference (+1 frame for Brawl's async
-# pad-thread queue relative to Melee on console; configurable via --crt-reference-ms).
-PPLUS_CRT_REFERENCE_ESTIMATE_MS = round(MELEE_CRT_REFERENCE_MS + FRAME_MS, 1)
+PPLUS_CRT_REFERENCE_ESTIMATE_MS = MELEE_CRT_REFERENCE_MS
+BRAWL_VANILLA_CRT_REFERENCE_MS = round(MELEE_CRT_REFERENCE_MS + FRAME_MS, 1)  # 74.9 ms (+1f)
+DEFAULT_CRT_REFERENCE_LABEL = "Console + CRT + PDF (58.2 ms)"
 
-# CRT-parity setup grade bands anchored to a 0f baseline on Melee CRT (58.2 ms).
-# For Project+ (74.9 ms) or custom Wii+CRT references, thresholds shift by
-# (crt_reference_ms - MELEE_CRT_REFERENCE_MS) unless host-decoded online mode
-# already bypassed Brawl's +1f offline async pad queue.
+# Absolute 0-frame setup grade bands matching Lossless Adapter Manager 2's X / SSS..F scale.
+# Grades always evaluate base_0f_ms directly (never shifted by custom CRT targets), while
+# CRT parity and recommended delay compare against the selected crt_reference_ms.
 _GRADE_BANDS: tuple[tuple[float, str, str, str], ...] = (
     (11.0, "X", "#c084fc", "Below physical floor - check sensor placement and refresh calibration."),
     (15.5, "SSS", "#22d3ee", "Approaches theoretical perfection."),
@@ -126,27 +127,12 @@ def compute_setup_grade(
         return None
 
     eff_delay = max(0, min(60, int(measured_delay_frames)))
-    # Normalize back to an equivalent 0f baseline for grading.
+    # Normalize back to an equivalent 0f baseline for grading, matching LAM2's exact formula
+    # (average80 - delay_frames * 16.683 ms). Never artificially shift the physical floor or
+    # grade bands by custom CRT references; CRT baselines only govern delay/parity recommendations.
     base_0f_ms = analysis.average80_ms - (eff_delay * FRAME_MS)
-
-    # Decouple the physical-floor "X" sanity check from arbitrary custom CRT baselines:
-    # offline Project+ includes Brawl's +1f async pad queue (+16.68 ms) unless Brawl Online
-    # host-decoded mode bypassed it during measurement.
-    is_pplus_offline = (
-        not host_decode_active
-        and install_kind in ("brawl_online", "brawlback", "emissary_recomp", "project_plus")
-    )
-    physical_floor_ms = 11.0 + (FRAME_MS if is_pplus_offline else 0.0)
-
-    # Shift SSS..F grade bands relative to the user's chosen CRT baseline.
-    # For host-decoded Brawl Online runs, anchor shift to P+ CRT (74.9 ms) since host-decode
-    # already removes the +1f pad queue while still respecting custom CRT references.
-    crt_shift = (
-        (crt_reference_ms - PPLUS_CRT_REFERENCE_ESTIMATE_MS)
-        if host_decode_active
-        else (crt_reference_ms - MELEE_CRT_REFERENCE_MS)
-    )
-    grade_score_ms = base_0f_ms - crt_shift
+    physical_floor_ms = 11.0
+    grade_score_ms = base_0f_ms
 
     if base_0f_ms < physical_floor_ms:
         _, grade, color, summary = _GRADE_BANDS[0]
@@ -159,7 +145,7 @@ def compute_setup_grade(
                 grade, color, summary = g_label, g_color, g_desc
                 break
 
-    # Compute the integer frame delay that brings this setup closest to Console + CRT.
+    # Compute the continuous analog delay and nearest integer delay to match Console + CRT.
     raw_headroom_frames = (crt_reference_ms - base_0f_ms) / FRAME_MS
     recommended_delay = max(0, int(round(raw_headroom_frames)))
     proj_rec_ms = base_0f_ms + recommended_delay * FRAME_MS
@@ -171,31 +157,26 @@ def compute_setup_grade(
     if grade == "X":
         direction = "check_calibration"
         tips.append(
-            "Measured latency is faster than the physical floor for a center-screen photodiode test. "
+            "Measured latency is faster than the 11.0 ms physical floor for a center-screen photodiode test. "
             "Verify the sensor was held at vertical screen center (not the top edge) and confirm your monitor refresh rate."
         )
     elif delta_2f_ms < -2.5:
         direction = "deoptimize_to_crt"
         tips.append(
             f"At 2f delay ({base_0f_ms + 2.0 * FRAME_MS:.1f} ms), this setup is {-delta_2f_ms:.1f} ms faster than "
-            f"Console + CRT ({crt_reference_ms:.1f} ms). Use {recommended_delay}f delay ({proj_rec_ms:.1f} ms, "
-            f"{delta_rec_ms:+.1f} ms vs CRT) to match console timing."
+            f"Console + CRT ({crt_reference_ms:.1f} ms). Analog CRT-matching delay is {raw_headroom_frames:.2f}f; "
+            f"use {recommended_delay}f ({proj_rec_ms:.1f} ms, {delta_rec_ms:+.1f} ms vs CRT) to match console timing."
         )
         if vsync_enabled is False or spread_10_90 > 19.0:
             tips.append(
                 "To tighten frame-to-frame consistency while moving closer to CRT timing, try turning VSync ON "
                 "(adds ~half a refresh cycle and tightens 10%-90% spread toward ~16.7 ms)."
             )
-        if install_kind in ("brawl_online", "emissary_recomp") and not host_decode_active:
-            tips.append(
-                "Note: Brawl Online's GC PadsHostDecoded saves up to 1 additional frame online, so online matches "
-                "can absorb +1 extra frame of delay (or RollbackPresentPacing ON) while still beating CRT."
-            )
     elif abs(delta_2f_ms) <= 2.5:
         direction = "at_crt_parity"
         tips.append(
             f"At 2f delay ({base_0f_ms + 2.0 * FRAME_MS:.1f} ms), this setup sits right at Console + CRT parity "
-            f"({delta_2f_ms:+.1f} ms vs {crt_reference_ms:.1f} ms)."
+            f"({delta_2f_ms:+.1f} ms vs {crt_reference_ms:.1f} ms; analog CRT-matching delay: {raw_headroom_frames:.2f}f)."
         )
         if vsync_enabled is False and spread_10_90 > 20.0:
             tips.append(
@@ -206,7 +187,8 @@ def compute_setup_grade(
         direction = "optimize_lower"
         tips.append(
             f"At 2f delay ({base_0f_ms + 2.0 * FRAME_MS:.1f} ms), this setup is +{delta_2f_ms:.1f} ms slower than "
-            f"Console + CRT ({crt_reference_ms:.1f} ms). Target {recommended_delay}f delay or reclaim system latency below."
+            f"Console + CRT ({crt_reference_ms:.1f} ms; analog CRT-matching delay: {max(0.0, raw_headroom_frames):.2f}f). "
+            f"Target {recommended_delay}f delay or reclaim system latency below."
         )
         if vsync_enabled is True:
             tips.append("Disable VSync in the emulator (reclaims ~half a display refresh cycle).")
@@ -286,7 +268,11 @@ def convert_waveforms_to_nits(
     photo_config_id: int,
     board_revision_bcd: int,
 ) -> list[list[float]]:
-    """Convert all captured ADC waveforms to calibrated nits series.
+    """Convert all captured adapter ADC waveforms to calibrated nits series.
+
+    Stock Lossless Adapter monitor-response waveforms (``bRequest=29``) store
+    16x oversampled 12-bit ADC sums, so each sample is scaled by ``// 16``
+    before applying the board-revision calibration curve.
 
     Returns an empty list when ``board_revision_bcd <= 0`` (unknown board
     revision), allowing callers to fall back cleanly to raw ADC units.
@@ -294,7 +280,7 @@ def convert_waveforms_to_nits(
     if int(board_revision_bcd) <= 0:
         return []
     return [
-        [round(adc_to_nits(v, photo_config_id, board_revision_bcd), 2) for v in series]
+        [round(adc_to_nits(int(v) // 16, photo_config_id, board_revision_bcd), 2) for v in series]
         for series in waveforms
     ]
 
@@ -356,12 +342,32 @@ def compute_diagnostics(
                 }
             )
 
-    if analysis.nb_measures < 40:
+    if analysis.nb_measures < 15:
         diags.append(
             {
                 "severity": "warn",
-                "title": f"Low sample count (n={analysis.nb_measures})",
-                "detail": "Hold the adapter steady for 20+ seconds (100+ flashes) for tighter quantile accuracy.",
+                "title": f"Too few measures recorded (n={analysis.nb_measures})",
+                "detail": "Fewer than 15 measures were registered; results won't be accurate. Hold the adapter steady for 20+ seconds (100+ flashes).",
+            }
+        )
+    elif analysis.nb_measures < 40:
+        diags.append(
+            {
+                "severity": "info",
+                "title": f"Short run sample count (n={analysis.nb_measures})",
+                "detail": "Hold the adapter steady for 20+ seconds (100+ flashes) for tighter ~1 ms accuracy.",
+            }
+        )
+
+    if analysis.outliers_excluded > (math.sqrt(analysis.nb_measures) / 2.0):
+        diags.append(
+            {
+                "severity": "warn",
+                "title": f"Excessive outliers excluded ({analysis.outliers_excluded} of {analysis.nb_measures + analysis.outliers_excluded})",
+                "detail": (
+                    "Too many outlier measures indicate unstable USB polling or CPU/GPU frame hitches. "
+                    "Plug the adapter directly into a rear motherboard USB port (no hub/extension) and close heavy background apps."
+                ),
             }
         )
 
@@ -437,25 +443,83 @@ def compute_diagnostics(
             )
 
     if breakdown is not None:
-        if breakdown.unattributed_system_ms < -1.0:
+        unattr = breakdown.unattributed_system_ms
+        if unattr < 0.0:
             diags.append(
                 {
                     "severity": "warn",
-                    "title": f"Negative unattributed lag ({breakdown.unattributed_system_ms:+.2f} ms)",
+                    "title": f"Negative unattributed lag ({unattr:+.2f} ms)",
                     "detail": (
-                        "Verify the sensor was held at the vertical center of the display "
-                        "(holding near the top edge measures less than half-scanout latency) "
+                        "A negative remainder is not physically expected. Verify the sensor was held at "
+                        "the vertical center of the display (left or right of the zoomed-out stage, not near the top edge) "
                         "and that monitor refresh rate matches the reported Hz."
                     ),
                 }
             )
-        elif breakdown.unattributed_system_ms > 12.0:
+        elif unattr < 1.0:
             diags.append(
                 {
                     "severity": "warn",
-                    "title": f"High unattributed system lag ({breakdown.unattributed_system_ms:+.2f} ms)",
+                    "title": f"Suspiciously low unattributed lag ({unattr:+.2f} ms)",
                     "detail": (
-                        "Extra latency remains outside quantization, scanout, and pixel response. "
+                        "Exceptionally fast remainder (< 1.0 ms). Confirm the sensor was held at 50% vertical "
+                        "center (left or right of the stage) rather than near the top edge of the monitor."
+                    ),
+                }
+            )
+        elif unattr < 3.0:
+            diags.append(
+                {
+                    "severity": "pass",
+                    "title": f"Excellent unattributed system lag ({unattr:+.2f} ms)",
+                    "detail": "Pipeline performs beyond expectations (minimal CPU/GPU/display processing overhead).",
+                }
+            )
+        elif unattr < 5.5:
+            diags.append(
+                {
+                    "severity": "pass",
+                    "title": f"Very good unattributed system lag ({unattr:+.2f} ms)",
+                    "detail": "No hidden latency issues detected outside game quantization, scanout, and pixel response.",
+                }
+            )
+        elif unattr < 7.5:
+            diags.append(
+                {
+                    "severity": "pass",
+                    "title": f"Good unattributed system lag ({unattr:+.2f} ms)",
+                    "detail": "Healthy system overhead (includes frame compute, GPU render/present, and monitor signal processing).",
+                }
+            )
+        elif unattr < 10.0:
+            diags.append(
+                {
+                    "severity": "info",
+                    "title": f"Moderate unattributed system lag ({unattr:+.2f} ms)",
+                    "detail": (
+                        "Slightly higher than ideal (normal with heavier GPU load, shaders, or monitor processing). "
+                        "Compare Vulkan vs D3D11/D3D12 or check monitor Game / Instant mode in Per-Run Overrides."
+                    ),
+                }
+            )
+        elif unattr < 12.0:
+            diags.append(
+                {
+                    "severity": "warn",
+                    "title": f"Elevated unattributed system lag ({unattr:+.2f} ms)",
+                    "detail": (
+                        "Higher than expected overhead. Check monitor Game / Instant mode, Exclusive Fullscreen, "
+                        "Windows Fullscreen Optimizations, VSync, and graphics backend."
+                    ),
+                }
+            )
+        else:
+            diags.append(
+                {
+                    "severity": "warn",
+                    "title": f"High unattributed system lag ({unattr:+.2f} ms)",
+                    "detail": (
+                        "Significant extra latency remains outside quantization, scanout, and pixel response. "
                         "Check monitor Game/Low-Latency mode, VSync, exclusive fullscreen, and graphics backend."
                     ),
                 }

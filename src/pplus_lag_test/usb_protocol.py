@@ -1613,19 +1613,20 @@ class MockAdapterClient:
             total_length_of_a_steady_state_iteration_in_us=150000,
         )
 
-        # Generate synthetic 600-sample (60 ms @ 100 us) photodiode rise curves
+        # Generate synthetic 600-sample (60 ms @ 100 us) photodiode rise curves.
+        # Matches real firmware's 16x-oversampled 12-bit ADC sums (690*16 .. 2850*16).
         waveforms: list[list[int]] = []
         for shift in (-40, -10, 15, 45):
             rise_start = int(round(self.mean_latency_ms * 10.0)) + shift - 25
             curve: list[int] = []
             for t in range(600):
                 if t < rise_start:
-                    adc = 690
+                    adc = 690 * 16
                 elif t < rise_start + 35:
                     frac = (t - rise_start) / 35.0
-                    adc = int(round(690 + frac * (2850 - 690)))
+                    adc = int(round((690 + frac * (2850 - 690)) * 16))
                 else:
-                    adc = 2850
+                    adc = 2850 * 16
                 curve.append(adc)
             waveforms.append(curve)
 

@@ -21,6 +21,7 @@ from pathlib import Path
 
 from . import __version__
 from .analysis import (
+    DEFAULT_CRT_REFERENCE_LABEL,
     MELEE_CRT_REFERENCE_MS,
     PPLUS_CRT_REFERENCE_ESTIMATE_MS,
     load_capture_json,
@@ -589,8 +590,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="Override target emulator kind (default: infer from saved JSON)",
     )
     s_an.add_argument("--crt-reference-ms", type=float, default=PPLUS_CRT_REFERENCE_ESTIMATE_MS)
-    s_an.add_argument("--crt-reference-label", default="Est. P+ Wii + CRT (58.2 + 1f)")
-    s_an.add_argument("--melee-crt", action="store_true", help="Compare against Melee CRT 58.2 ms")
+    s_an.add_argument("--crt-reference-label", default=DEFAULT_CRT_REFERENCE_LABEL)
+    s_an.add_argument("--melee-crt", action="store_true", help="Compare against Console + CRT 58.2 ms")
 
     s_run = sub.add_parser("run", help="Run an end-to-end lag test with the Lossless Adapter")
     s_run.add_argument("--dolphin", default="", help="Path to Dolphin or EmissaryRecomp (WiiCompiled.exe) executable")
@@ -609,7 +610,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     s_run.add_argument("--out-dir", default="lag-test-results", help="Directory for JSON + HTML reports")
     s_run.add_argument("--crt-reference-ms", type=float, default=PPLUS_CRT_REFERENCE_ESTIMATE_MS)
-    s_run.add_argument("--crt-reference-label", default="Est. P+ Wii + CRT (58.2 + 1f)")
+    s_run.add_argument("--crt-reference-label", default=DEFAULT_CRT_REFERENCE_LABEL)
     s_run.add_argument("--melee-crt", action="store_true")
     s_run.add_argument(
         "--await-button-after-match",

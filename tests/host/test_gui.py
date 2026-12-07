@@ -66,6 +66,13 @@ class NitsAndDiagnosticsTests(unittest.TestCase):
         old_bright = adc_to_nits(2000, photo_config_id=3, board_revision_bcd=0x0301)
         self.assertGreater(old_bright, old_dark)
 
+        # convert_waveforms_to_nits divides 16x-oversampled firmware waveform sums by 16
+        # (e.g. rev 3.8 real hardware capture: 11082 -> ~1.5 nits black, 32845 -> ~205.4 nits white)
+        wf_nits = convert_waveforms_to_nits([[11082, 32845]], photo_config_id=1, board_revision_bcd=0x0308)
+        self.assertEqual(len(wf_nits), 1)
+        self.assertAlmostEqual(wf_nits[0][0], 1.5, places=1)
+        self.assertAlmostEqual(wf_nits[0][1], 205.4, places=1)
+
     def test_compute_diagnostics_flags_headroom_and_negative_unattributed(self):
         # 50 measures around 12.0 ms on a 60 Hz display -> negative unattributed lag
         measures = [120] * 50
@@ -451,7 +458,7 @@ class GuiServerTests(unittest.TestCase):
                 "totalLengthOfASteadyStateIterationInUs": 150000,
             },
             "measures": [310, 315, 320, 325, 330],
-            "monitorResponses": [{"measureIndex": 0, "data": [700, 1200, 2400, 2800]}],
+            "monitorResponses": [{"measureIndex": 0, "data": [11200, 19200, 38400, 44800]}],
         }
         code_i, _, iraw = _http_req(
             self.url + "api/import",

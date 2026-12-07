@@ -110,20 +110,33 @@ class SetupGradeAndDiagnosticsTests(unittest.TestCase):
             self.assertEqual(g.grade, expected, f"Expected {expected} for {ms} ms, got {g.grade}")
 
     def test_pplus_crt_shift_and_host_decode_active_rollback_normalization(self) -> None:
-        # Offline P+ at 32.0 ms -> shift = +16.7 ms -> score = 15.3 ms -> SSS (not falsely low)
+        # Offline P+ at 23.3 ms (real hardware speed) -> direct LAM2 grade S (NEVER false X!)
         g_off = compute_setup_grade(
-            _make_analysis(32.0),
+            _make_analysis(23.3),
             crt_reference_ms=PPLUS_CRT_REFERENCE_ESTIMATE_MS,
             vsync_enabled=False,
             install_kind="brawl_online",
         )
         assert g_off is not None
-        self.assertEqual(g_off.grade, "SSS")
-        self.assertEqual(g_off.tuning_direction, "deoptimize_to_crt")
-        self.assertTrue(any("VSync ON" in t for t in g_off.tuning_tips))
+        self.assertEqual(g_off.grade, "S")
+        self.assertEqual(g_off.grade_score_ms, 23.3)
+        self.assertEqual(g_off.recommended_crt_delay_frames, 2)
+        self.assertEqual(g_off.tuning_direction, "at_crt_parity")
+
+        # Faster offline P+ at 19.0 ms -> S+ and deoptimize_to_crt at 2f delay
+        g_fast = compute_setup_grade(
+            _make_analysis(19.0),
+            crt_reference_ms=PPLUS_CRT_REFERENCE_ESTIMATE_MS,
+            vsync_enabled=False,
+            install_kind="brawl_online",
+        )
+        assert g_fast is not None
+        self.assertEqual(g_fast.grade, "S+")
+        self.assertEqual(g_fast.tuning_direction, "deoptimize_to_crt")
+        self.assertTrue(any("VSync ON" in t for t in g_fast.tuning_tips))
 
         # Active Rollback on Brawl Online (2f delay + host_decode_active=True):
-        # 49.0 ms measured - 33.366 ms (2f) = 15.63 ms 0f host-decoded base -> SS (NOT false X!)
+        # 49.0 ms measured - 33.366 ms (2f) = 15.63 ms 0f base -> SS (NOT false X!)
         g_bo_rb = compute_setup_grade(
             _make_analysis(49.0),
             crt_reference_ms=PPLUS_CRT_REFERENCE_ESTIMATE_MS,
@@ -134,11 +147,11 @@ class SetupGradeAndDiagnosticsTests(unittest.TestCase):
         assert g_bo_rb is not None
         self.assertEqual(g_bo_rb.grade, "SS")
         self.assertAlmostEqual(g_bo_rb.base_0f_ms, 49.0 - 2.0 * FRAME_MS, places=2)
-        self.assertEqual(g_bo_rb.recommended_crt_delay_frames, 4)
+        self.assertEqual(g_bo_rb.recommended_crt_delay_frames, 3)
 
         # High-latency setup triggers optimize_lower tips (VSync, backend, audio, exclusive fullscreen)
         g_slow = compute_setup_grade(
-            _make_analysis(60.0),
+            _make_analysis(45.0),
             crt_reference_ms=PPLUS_CRT_REFERENCE_ESTIMATE_MS,
             vsync_enabled=True,
             gfx_backend="OGL",
@@ -148,6 +161,7 @@ class SetupGradeAndDiagnosticsTests(unittest.TestCase):
             install_kind="brawl_online",
         )
         assert g_slow is not None
+        self.assertEqual(g_slow.grade, "C")
         self.assertEqual(g_slow.tuning_direction, "optimize_lower")
         joined = " ".join(g_slow.tuning_tips)
         self.assertIn("Disable VSync", joined)
@@ -155,18 +169,19 @@ class SetupGradeAndDiagnosticsTests(unittest.TestCase):
         self.assertIn("Vulkan", joined)
         self.assertIn("WASAPI", joined)
 
-        # Custom high CRT ref (85 ms) must NOT trigger false Grade X on a 35 ms offline P+ run
+        # Custom CRT ref (85 ms) only changes delay recommendations, never shifts absolute grade
         g_custom = compute_setup_grade(
-            _make_analysis(35.0),
+            _make_analysis(23.5),
             crt_reference_ms=85.0,
             install_kind="brawl_online",
         )
         assert g_custom is not None
-        self.assertEqual(g_custom.grade, "SSS")
+        self.assertEqual(g_custom.grade, "S")
+        self.assertEqual(g_custom.recommended_crt_delay_frames, 4)
 
         # EmissaryRecomp "Vulkan (Auto)" must NOT trigger "test Vulkan" tip
         g_em = compute_setup_grade(
-            _make_analysis(60.0),
+            _make_analysis(45.0),
             crt_reference_ms=PPLUS_CRT_REFERENCE_ESTIMATE_MS,
             gfx_backend="Vulkan (Auto)",
             install_kind="emissary_recomp",

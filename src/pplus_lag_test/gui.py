@@ -36,6 +36,8 @@ from typing import Any, Callable
 
 from . import __version__
 from .analysis import (
+    BRAWL_VANILLA_CRT_REFERENCE_MS,
+    DEFAULT_CRT_REFERENCE_LABEL,
     MELEE_CRT_REFERENCE_MS,
     PPLUS_CRT_REFERENCE_ESTIMATE_MS,
     FullLagReport,
@@ -594,7 +596,10 @@ class GuiAppState:
         crt_preset = str(payload.get("crt_preset") or "pplus_est")
         if crt_preset == "melee_crt":
             crt_ms = MELEE_CRT_REFERENCE_MS
-            crt_label = "Melee Console + CRT + PDF"
+            crt_label = DEFAULT_CRT_REFERENCE_LABEL
+        elif crt_preset == "brawl_plus1f":
+            crt_ms = BRAWL_VANILLA_CRT_REFERENCE_MS
+            crt_label = "Vanilla Brawl / +1f CRT Ref (74.9 ms)"
         elif crt_preset == "custom":
             raw_crt = payload.get("crt_reference_ms", PPLUS_CRT_REFERENCE_ESTIMATE_MS)
             try:
@@ -606,7 +611,7 @@ class GuiAppState:
             crt_label = str(payload.get("crt_reference_label") or f"Custom CRT ({crt_ms:.1f} ms)")
         else:
             crt_ms = PPLUS_CRT_REFERENCE_ESTIMATE_MS
-            crt_label = "Est. P+ Wii + CRT (58.2 + 1f)"
+            crt_label = DEFAULT_CRT_REFERENCE_LABEL
 
         rollback_mode = str(payload.get("rollback_mode") or "offline").strip().lower()
         if rollback_mode not in VALID_ROLLBACK_MODES:
@@ -745,7 +750,7 @@ class GuiAppState:
         *,
         source_name: str = "imported.json",
         crt_reference_ms: float = PPLUS_CRT_REFERENCE_ESTIMATE_MS,
-        crt_reference_label: str = "Est. P+ Wii + CRT (58.2 + 1f)",
+        crt_reference_label: str = DEFAULT_CRT_REFERENCE_LABEL,
     ) -> tuple[FullLagReport, Path]:
         """Parse uploaded pplus-lag-test or LAM2 v5 JSON text and save normalized report."""
         with tempfile.TemporaryDirectory() as td:
@@ -1005,11 +1010,15 @@ def _make_handler(state: GuiAppState, port: int) -> type[BaseHTTPRequestHandler]
                         "crt_presets": {
                             "pplus_est": {
                                 "ms": PPLUS_CRT_REFERENCE_ESTIMATE_MS,
-                                "label": "Est. P+ Wii + CRT (58.2 + 1f)",
+                                "label": DEFAULT_CRT_REFERENCE_LABEL,
+                            },
+                            "brawl_plus1f": {
+                                "ms": BRAWL_VANILLA_CRT_REFERENCE_MS,
+                                "label": "Vanilla Brawl / +1f CRT Ref (74.9 ms)",
                             },
                             "melee_crt": {
                                 "ms": MELEE_CRT_REFERENCE_MS,
-                                "label": "Melee Console + CRT + PDF",
+                                "label": DEFAULT_CRT_REFERENCE_LABEL,
                             },
                         },
                         "brawl_online": {
