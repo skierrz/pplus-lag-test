@@ -91,13 +91,83 @@ class AnalysisAndRunnerTests(unittest.TestCase):
         )
         self.assertEqual(len(rows), 4)
         self.assertEqual(rows[0].delay_frames, 0)
-        # Low ping (40 ms) Normal Auto -> 1f; with Host Decode (-1f) == offline 40.0 ms
+        # Low ping (40 ms) Normal Auto -> 1f:
+        #   with Host Decode: 1f EFB + 1f delay = offline + 1f
+        #   no Host Decode:   2f (pad thread + EFB) + 1f delay = offline + 2f
         self.assertEqual(rows[1].delay_frames, 1)
-        self.assertAlmostEqual(rows[1].projected_no_host_decode_ms, 40.0 + FRAME_MS, places=2)
-        self.assertAlmostEqual(rows[1].projected_with_host_decode_ms, 40.0, places=2)
-        # Mid ping (90 ms) Normal Auto -> 2f; with Host Decode (-1f) == 40.0 + 1f
+        self.assertAlmostEqual(rows[1].projected_with_host_decode_ms, 40.0 + FRAME_MS, places=2)
+        self.assertAlmostEqual(rows[1].projected_no_host_decode_ms, 40.0 + 2.0 * FRAME_MS, places=2)
+        # Mid ping (90 ms) Normal Auto -> 2f: with Host Decode == offline + 2f
         self.assertEqual(rows[2].delay_frames, 2)
-        self.assertAlmostEqual(rows[2].projected_with_host_decode_ms, 40.0 + FRAME_MS, places=2)
+        self.assertAlmostEqual(rows[2].projected_with_host_decode_ms, 40.0 + 2.0 * FRAME_MS, places=2)
+        self.assertAlmostEqual(rows[2].projected_no_host_decode_ms, 40.0 + 3.0 * FRAME_MS, places=2)
+
+    def test_rev2_irradiance_nits_sensitivity_and_phase_sweep(self):
+        from pplus_lag_test.analysis import (
+            adc_to_nits,
+            compute_phase_sweep,
+            eager_sweep_phases_ms,
+            max_sensitivity_level,
+        )
+
+        # Max sensitivity levels across board revisions
+        self.assertEqual(max_sensitivity_level(0), 0)
+        self.assertEqual(max_sensitivity_level(0x0100), 1)
+        self.assertEqual(max_sensitivity_level(0x0201), 4)
+        self.assertEqual(max_sensitivity_level(0x0301), 4)
+        self.assertEqual(max_sensitivity_level(0x0302), 2)
+        self.assertEqual(max_sensitivity_level(0x0308), 2)
+
+        # Rev 2.x (0x0201 = 513) & Rev 3.0 (0x0300 = 768) piecewise irradiance calibration
+        nits_rev2_quad = adc_to_nits(4020, 0, 513)  # inv=75 <= 105-16 (quadratic region)
+        nits_rev2_blend = adc_to_nits(3990, 0, 513)  # inv=105 (exact blend midpoint)
+        nits_rev2_aff = adc_to_nits(3500, 0, 513)  # inv=595 >= 105+16 (affine region)
+        nits_rev30 = adc_to_nits(3500, 0, 768)
+        self.assertGreater(nits_rev2_quad, 0.0)
+        self.assertGreater(nits_rev2_blend, nits_rev2_quad)
+        self.assertGreater(nits_rev2_aff, nits_rev2_blend)
+        # Rev 3.0 factor / Rev 2.x factor (excluding 55/54) > 1.3
+        self.assertGreater(nits_rev30, nits_rev2_aff)
+        # High-sensitivity cfg >= 4 uses affine branch directly
+        self.assertGreater(adc_to_nits(3000, 4, 513), 0.0)
+
+        # Phase sweep L0.5 auto-fit collapses synthetic 16.683 ms quantization sawtooth
+        true_lag = 42.0
+        dl_true = 6.5
+        n = 64
+        phases = eager_sweep_phases_ms(n, period_us=16683)
+        ticks = []
+        for i in range(n):
+            neg_p = ((phases[i] % FRAME_MS) - FRAME_MS) % FRAME_MS
+            # Exact truncated neg_mod:
+            import math
+            np_ = math.fmod(math.fmod(phases[i], FRAME_MS) - FRAME_MS, FRAME_MS)
+            off = math.fmod(math.fmod(np_ - dl_true, FRAME_MS) - FRAME_MS, FRAME_MS)
+            y = true_lag - off - FRAME_MS / 2.0
+            ticks.append(int(round(y * 10.0)))
+        run_info = LagTestRunInfo(
+            start_index=0,
+            end_index=n,
+            delta10=-20 * n,
+            delta60=-6 * n,
+            delta90=5 * n,
+            delta_count=n,
+            polling_rate=1000.0,
+            index_chart1=1,
+            index_chart2=2,
+            index_chart3=3,
+            index_chart4=4,
+            microseconds_between_adc_reads=100,
+            number_of_initial_iterations=4,
+            black_to_white=1,
+            total_length_of_an_initial_iteration_in_us=216883,
+            total_length_of_a_steady_state_iteration_in_us=183516,
+        )
+        ps = compute_phase_sweep(run_info, ticks, milli_per_sof=1.0)
+        self.assertIsNotNone(ps)
+        assert ps is not None
+        self.assertLess(ps["projected_spread_10_90_ms"], 0.5)
+        self.assertAlmostEqual(ps["projected_median_ms"], true_lag, delta=0.4)
 
     def test_prepare_isolated_user_dir_skips_sd_raw_and_sets_readonly(self):
         with tempfile.TemporaryDirectory() as td:

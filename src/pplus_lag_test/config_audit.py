@@ -333,8 +333,9 @@ class MonitorInfo:
     is_primary: bool
     width: int
     height: int
-    refresh_hz: int
-    max_refresh_hz: int
+    refresh_hz: float
+    max_refresh_hz: float
+    higher_hz_alt_modes: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -405,14 +406,14 @@ class AuditReport:
     brawlback_gpu_determinism: str = ""
 
     @property
-    def primary_refresh_hz(self) -> int:
+    def primary_refresh_hz(self) -> float:
         for m in self.monitors:
             if m.is_primary and m.refresh_hz > 0:
-                return m.refresh_hz
+                return float(m.refresh_hz)
         for m in self.monitors:
             if m.refresh_hz > 0:
-                return m.refresh_hz
-        return 60
+                return float(m.refresh_hz)
+        return 60.0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -460,6 +461,16 @@ class AuditReport:
                 if not isinstance(m, dict):
                     continue
                 try:
+                    raw_rhz = m.get("refresh_hz", 0)
+                    raw_mhz = m.get("max_refresh_hz", 0)
+                    rhz = float(raw_rhz) if not isinstance(raw_rhz, bool) else 0.0
+                    mhz = float(raw_mhz) if not isinstance(raw_mhz, bool) else 0.0
+                    if not math.isfinite(rhz):
+                        rhz = 0.0
+                    if not math.isfinite(mhz):
+                        mhz = 0.0
+                    raw_alts = m.get("higher_hz_alt_modes")
+                    alts = [str(x) for x in raw_alts] if isinstance(raw_alts, list) else []
                     monitors.append(
                         MonitorInfo(
                             device_name=str(m.get("device_name") or ""),
@@ -467,8 +478,9 @@ class AuditReport:
                             is_primary=bool(m.get("is_primary", False)),
                             width=int(m.get("width", 0)) if not isinstance(m.get("width"), bool) else 0,
                             height=int(m.get("height", 0)) if not isinstance(m.get("height"), bool) else 0,
-                            refresh_hz=int(m.get("refresh_hz", 0)) if not isinstance(m.get("refresh_hz"), bool) else 0,
-                            max_refresh_hz=int(m.get("max_refresh_hz", 0)) if not isinstance(m.get("max_refresh_hz"), bool) else 0,
+                            refresh_hz=rhz,
+                            max_refresh_hz=mhz,
+                            higher_hz_alt_modes=alts,
                         )
                     )
                 except (TypeError, ValueError):
@@ -526,8 +538,138 @@ class AuditReport:
         )
 
 
+def _query_ccd_display_map() -> dict[str, tuple[str, float]]:
+    """Query Windows CCD (QueryDisplayConfig) for GDI device -> (EDID name, exact Hz).
+
+    Returns exact fractional refresh rates (e.g. 59.940 Hz instead of Win32 DEVMODE's
+    truncated integer 59) and true EDID monitor model names instead of 'Generic PnP Monitor'.
+    """
+    if os.name != "nt":
+        return {}
+
+    class LUID(ctypes.Structure):
+        _fields_ = [("LowPart", ctypes.c_uint32), ("HighPart", ctypes.c_int32)]
+
+    class DISPLAYCONFIG_RATIONAL(ctypes.Structure):
+        _fields_ = [("Numerator", ctypes.c_uint32), ("Denominator", ctypes.c_uint32)]
+
+    class DISPLAYCONFIG_PATH_SOURCE_INFO(ctypes.Structure):
+        _fields_ = [
+            ("adapterId", LUID),
+            ("id", ctypes.c_uint32),
+            ("modeInfoIdx", ctypes.c_uint32),
+            ("statusFlags", ctypes.c_uint32),
+        ]
+
+    class DISPLAYCONFIG_PATH_TARGET_INFO(ctypes.Structure):
+        _fields_ = [
+            ("adapterId", LUID),
+            ("id", ctypes.c_uint32),
+            ("modeInfoIdx", ctypes.c_uint32),
+            ("outputTechnology", ctypes.c_uint32),
+            ("rotation", ctypes.c_uint32),
+            ("scaling", ctypes.c_uint32),
+            ("refreshRate", DISPLAYCONFIG_RATIONAL),
+            ("scanLineOrdering", ctypes.c_uint32),
+            ("targetAvailable", ctypes.c_int32),
+            ("statusFlags", ctypes.c_uint32),
+        ]
+
+    class DISPLAYCONFIG_PATH_INFO(ctypes.Structure):
+        _fields_ = [
+            ("sourceInfo", DISPLAYCONFIG_PATH_SOURCE_INFO),
+            ("targetInfo", DISPLAYCONFIG_PATH_TARGET_INFO),
+            ("flags", ctypes.c_uint32),
+        ]
+
+    class DISPLAYCONFIG_MODE_INFO(ctypes.Structure):
+        _fields_ = [("raw", ctypes.c_ubyte * 64)]
+
+    class DISPLAYCONFIG_DEVICE_INFO_HEADER(ctypes.Structure):
+        _fields_ = [
+            ("type", ctypes.c_uint32),
+            ("size", ctypes.c_uint32),
+            ("adapterId", LUID),
+            ("id", ctypes.c_uint32),
+        ]
+
+    class DISPLAYCONFIG_SOURCE_DEVICE_NAME(ctypes.Structure):
+        _fields_ = [
+            ("header", DISPLAYCONFIG_DEVICE_INFO_HEADER),
+            ("viewGdiDeviceName", ctypes.c_wchar * 32),
+        ]
+
+    class DISPLAYCONFIG_TARGET_DEVICE_NAME(ctypes.Structure):
+        _fields_ = [
+            ("header", DISPLAYCONFIG_DEVICE_INFO_HEADER),
+            ("flags", ctypes.c_uint32),
+            ("outputTechnology", ctypes.c_uint32),
+            ("edidManufactureId", ctypes.c_uint16),
+            ("edidProductCodeId", ctypes.c_uint16),
+            ("connectorInstance", ctypes.c_uint32),
+            ("monitorFriendlyDeviceName", ctypes.c_wchar * 64),
+            ("monitorDevicePath", ctypes.c_wchar * 128),
+        ]
+
+    QDC_ONLY_ACTIVE_PATHS = 2
+    DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME = 1
+    DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME = 2
+    user32 = ctypes.windll.user32
+
+    try:
+        num_paths = ctypes.c_uint32(0)
+        num_modes = ctypes.c_uint32(0)
+        rc = user32.GetDisplayConfigBufferSizes(
+            QDC_ONLY_ACTIVE_PATHS, ctypes.byref(num_paths), ctypes.byref(num_modes)
+        )
+        if rc != 0 or num_paths.value == 0:
+            return {}
+        paths = (DISPLAYCONFIG_PATH_INFO * num_paths.value)()
+        modes = (DISPLAYCONFIG_MODE_INFO * max(num_modes.value, 1))()
+        rc = user32.QueryDisplayConfig(
+            QDC_ONLY_ACTIVE_PATHS,
+            ctypes.byref(num_paths),
+            paths,
+            ctypes.byref(num_modes),
+            modes,
+            None,
+        )
+        if rc != 0:
+            return {}
+        result: dict[str, tuple[str, float]] = {}
+        for i in range(num_paths.value):
+            p = paths[i]
+            src = DISPLAYCONFIG_SOURCE_DEVICE_NAME()
+            src.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME
+            src.header.size = ctypes.sizeof(DISPLAYCONFIG_SOURCE_DEVICE_NAME)
+            src.header.adapterId = p.sourceInfo.adapterId
+            src.header.id = p.sourceInfo.id
+            if user32.DisplayConfigGetDeviceInfo(ctypes.byref(src)) != 0:
+                continue
+            gdi_name = src.viewGdiDeviceName.strip()
+            if not gdi_name:
+                continue
+
+            friendly = ""
+            tgt = DISPLAYCONFIG_TARGET_DEVICE_NAME()
+            tgt.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME
+            tgt.header.size = ctypes.sizeof(DISPLAYCONFIG_TARGET_DEVICE_NAME)
+            tgt.header.adapterId = p.targetInfo.adapterId
+            tgt.header.id = p.targetInfo.id
+            if user32.DisplayConfigGetDeviceInfo(ctypes.byref(tgt)) == 0:
+                friendly = tgt.monitorFriendlyDeviceName.strip()
+
+            num = p.targetInfo.refreshRate.Numerator
+            den = p.targetInfo.refreshRate.Denominator
+            exact_hz = round(float(num) / float(den), 3) if den > 0 and num > 0 else 0.0
+            result[gdi_name] = (friendly, exact_hz)
+        return result
+    except Exception:
+        return {}
+
+
 def detect_monitors() -> list[MonitorInfo]:
-    """Enumerate active displays and their current/max refresh rates on Windows."""
+    """Enumerate active displays and their exact fractional/max refresh rates on Windows."""
     if os.name != "nt":
         return []
 
@@ -579,6 +721,7 @@ def detect_monitors() -> list[MonitorInfo]:
     DISPLAY_DEVICE_ACTIVE = 0x1
     DISPLAY_DEVICE_PRIMARY_DEVICE = 0x4
     user32 = ctypes.windll.user32
+    ccd_map = _query_ccd_display_map()
 
     monitors: list[MonitorInfo] = []
     idx = 0
@@ -596,14 +739,23 @@ def detect_monitors() -> list[MonitorInfo]:
         if not user32.EnumDisplaySettingsW(dd.DeviceName, ENUM_CURRENT_SETTINGS, ctypes.byref(cur)):
             continue
 
-        # Query friendly monitor string
+        # Prefer EDID friendly name + exact fractional refresh rate from CCD when available
         mon_dd = DISPLAY_DEVICEW()
         mon_dd.cb = ctypes.sizeof(DISPLAY_DEVICEW)
         friendly = dd.DeviceString
         if user32.EnumDisplayDevicesW(dd.DeviceName, 0, ctypes.byref(mon_dd), 0) and mon_dd.DeviceString:
             friendly = mon_dd.DeviceString
+        cur_hz: float = float(cur.dmDisplayFrequency)
+        ccd_entry = ccd_map.get(dd.DeviceName)
+        if ccd_entry is not None:
+            ccd_name, ccd_hz = ccd_entry
+            if ccd_name:
+                friendly = ccd_name
+            if ccd_hz > 1.0:
+                cur_hz = ccd_hz
 
-        max_hz = int(cur.dmDisplayFrequency)
+        max_hz: float = cur_hz
+        best_hz_by_res: dict[tuple[int, int], int] = {}
         mode_idx = 0
         while True:
             dm = DEVMODEW()
@@ -611,9 +763,30 @@ def detect_monitors() -> list[MonitorInfo]:
             if not user32.EnumDisplaySettingsW(dd.DeviceName, mode_idx, ctypes.byref(dm), 0):
                 break
             mode_idx += 1
+            res_key = (int(dm.dmPelsWidth), int(dm.dmPelsHeight))
+            hz_val = int(dm.dmDisplayFrequency)
+            if hz_val > best_hz_by_res.get(res_key, 0):
+                best_hz_by_res[res_key] = hz_val
             if dm.dmPelsWidth == cur.dmPelsWidth and dm.dmPelsHeight == cur.dmPelsHeight:
-                if int(dm.dmDisplayFrequency) > max_hz:
-                    max_hz = int(dm.dmDisplayFrequency)
+                if float(hz_val) > max_hz + 0.5:
+                    max_hz = float(hz_val)
+
+        # Find lower resolutions that unlock a genuinely higher refresh rate (> max_hz + 1.5 Hz)
+        higher_alt: list[str] = []
+        cur_pixels = int(cur.dmPelsWidth) * int(cur.dmPelsHeight)
+        higher_candidates = [
+            (res, hz)
+            for res, hz in best_hz_by_res.items()
+            if hz > max_hz + 1.5 and (res[0] * res[1]) < cur_pixels
+        ]
+        higher_candidates.sort(key=lambda item: (-item[1], -(item[0][0] * item[0][1])))
+        seen_hz: set[int] = set()
+        for (rw, rh), hz in higher_candidates:
+            if hz not in seen_hz:
+                seen_hz.add(hz)
+                higher_alt.append(f"{rw}x{rh} @ {hz} Hz")
+            if len(higher_alt) >= 3:
+                break
 
         monitors.append(
             MonitorInfo(
@@ -622,11 +795,76 @@ def detect_monitors() -> list[MonitorInfo]:
                 is_primary=bool(dd.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE),
                 width=int(cur.dmPelsWidth),
                 height=int(cur.dmPelsHeight),
-                refresh_hz=int(cur.dmDisplayFrequency),
+                refresh_hz=cur_hz,
                 max_refresh_hz=max_hz,
+                higher_hz_alt_modes=higher_alt,
             )
         )
+    monitors.sort(key=lambda m: (not m.is_primary, m.device_name))
     return monitors
+
+
+_CONFLICTING_ADAPTER_PROCESSES: tuple[tuple[str, str], ...] = (
+    ("dolphin", "Dolphin"),
+    ("brawlback-dolphin", "Brawlback Dolphin"),
+    ("emissaryrecomp", "EmissaryRecomp"),
+    ("losslessadaptermanager", "Lossless Adapter Manager"),
+)
+
+
+def detect_running_emulators() -> list[str]:
+    """Return human-readable names of running emulators/tools that may hold the USB adapter."""
+    if os.name != "nt":
+        return []
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", ctypes.c_uint32),
+            ("cntUsage", ctypes.c_uint32),
+            ("th32ProcessID", ctypes.c_uint32),
+            ("th32DefaultHeapID", ctypes.c_size_t),
+            ("th32ModuleID", ctypes.c_uint32),
+            ("cntThreads", ctypes.c_uint32),
+            ("th32ParentProcessID", ctypes.c_uint32),
+            ("pcPriClassBase", ctypes.c_long),
+            ("dwFlags", ctypes.c_uint32),
+            ("szExeFile", ctypes.c_wchar * 260),
+        ]
+
+    TH32CS_SNAPPROCESS = 0x00000002
+    INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+    kernel32 = ctypes.windll.kernel32
+    kernel32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+    snap = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if not snap or snap == INVALID_HANDLE_VALUE:
+        return []
+
+    my_pid = os.getpid()
+    found: list[str] = []
+    seen_lower: set[str] = set()
+    try:
+        pe = PROCESSENTRY32W()
+        pe.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+        ok = kernel32.Process32FirstW(ctypes.c_void_p(snap), ctypes.byref(pe))
+        while ok:
+            if pe.th32ProcessID != my_pid:
+                exe = pe.szExeFile.strip()
+                exe_low = exe.lower()
+                if "notificationdaemon" in exe_low:
+                    ok = kernel32.Process32NextW(ctypes.c_void_p(snap), ctypes.byref(pe))
+                    continue
+                if exe_low not in seen_lower:
+                    for needle, label in _CONFLICTING_ADAPTER_PROCESSES:
+                        if needle in exe_low:
+                            seen_lower.add(exe_low)
+                            found.append(f"{label} ({exe})")
+                            break
+            ok = kernel32.Process32NextW(ctypes.c_void_p(snap), ctypes.byref(pe))
+    except Exception:
+        return []
+    finally:
+        kernel32.CloseHandle(ctypes.c_void_p(snap))
+    return found
 
 
 def _brawl_online_root_candidates(appdata_dir: Path | None = None) -> list[Path]:
@@ -1203,20 +1441,22 @@ def _audit_monitors(monitors: list[MonitorInfo], findings: list[AuditFinding]) -
                 )
             )
             continue
-        actual = f"{mon.width}x{mon.height} @ {mon.refresh_hz} Hz (max {mon.max_refresh_hz} Hz)"
-        if mon.max_refresh_hz > mon.refresh_hz:
+        hz_fmt = f"{mon.refresh_hz:.2f}".rstrip("0").rstrip(".")
+        max_fmt = f"{mon.max_refresh_hz:.2f}".rstrip("0").rstrip(".")
+        actual = f"{mon.width}x{mon.height} @ {hz_fmt} Hz (max {max_fmt} Hz)"
+        if mon.max_refresh_hz > mon.refresh_hz + 0.5:
             findings.append(
                 AuditFinding(
                     "fail" if mon.is_primary else "warn",
                     "Monitor",
                     f"{tag}: {mon.friendly_name}",
                     actual,
-                    f"{mon.max_refresh_hz} Hz",
-                    f"Display is running at {mon.refresh_hz} Hz but supports {mon.max_refresh_hz} Hz! "
+                    f"{max_fmt} Hz",
+                    f"Display is running at {hz_fmt} Hz but supports {max_fmt} Hz! "
                     f"Switching saves ~{(500.0 / mon.refresh_hz) - (500.0 / mon.max_refresh_hz):.1f} ms average scanout lag.",
                 )
             )
-        elif mon.refresh_hz < 120:
+        elif mon.refresh_hz < 120.0:
             findings.append(
                 AuditFinding(
                     "info",
@@ -1224,7 +1464,7 @@ def _audit_monitors(monitors: list[MonitorInfo], findings: list[AuditFinding]) -
                     f"{tag}: {mon.friendly_name}",
                     actual,
                     "120+ Hz",
-                    f"{mon.refresh_hz} Hz displays add ~{500.0 / mon.refresh_hz:.1f} ms average scanout latency "
+                    f"{hz_fmt} Hz displays add ~{500.0 / mon.refresh_hz:.1f} ms average scanout latency "
                     f"vs ~2.1 ms on a 240 Hz display.",
                 )
             )
@@ -1235,8 +1475,21 @@ def _audit_monitors(monitors: list[MonitorInfo], findings: list[AuditFinding]) -
                     "Monitor",
                     f"{tag}: {mon.friendly_name}",
                     actual,
-                    f"{mon.max_refresh_hz} Hz",
-                    f"Running at maximum refresh rate ({mon.refresh_hz} Hz).",
+                    f"{max_fmt} Hz",
+                    f"Running at maximum refresh rate ({hz_fmt} Hz).",
+                )
+            )
+        if mon.higher_hz_alt_modes:
+            findings.append(
+                AuditFinding(
+                    "info",
+                    "Monitor",
+                    f"{tag} Higher-Hz Modes",
+                    ", ".join(mon.higher_hz_alt_modes),
+                    "Optional lower resolution for higher Hz",
+                    f"{mon.friendly_name} supports higher refresh rates at lower resolutions: "
+                    + ", ".join(mon.higher_hz_alt_modes)
+                    + ".",
                 )
             )
 
@@ -1483,6 +1736,7 @@ def audit_emissary_setup(
             ),
         )
     else:
+        dvd_root_val = paths_sec.get("dvd_root", "")
         add(
             "fail",
             "Core",
@@ -1566,8 +1820,8 @@ def audit_dolphin_setup(
     immediate_xfb = _ini_bool(gfx_ini, "Hacks", "ImmediateXFBEnable", True)
     early_xfb = _ini_bool(gfx_ini, "Hacks", "EarlyXFBOutput", True)
     cap_immediate_xfb = _ini_bool(gfx_ini, "Hacks", "CapImmediateXFB", False)
-    rush_present = False if is_brawlback else _ini_bool(dolphin_ini, "Core", "RushFramePresentation", True)
-    smooth_early = False if is_brawlback else _ini_bool(dolphin_ini, "Core", "SmoothEarlyPresentation", False)
+    rush_present = _ini_bool(dolphin_ini, "Core", "RushFramePresentation", True)
+    smooth_early = _ini_bool(dolphin_ini, "Core", "SmoothEarlyPresentation", False)
     precision_timing = _ini_bool(dolphin_ini, "Core", "PrecisionFrameTiming", True)
     rollback_pacing = False if is_brawlback else _ini_bool(dolphin_ini, "Core", "RollbackPresentPacing", True)
     sync_gpu = _ini_bool(dolphin_ini, "Core", "SyncGPU", False)
@@ -1739,32 +1993,32 @@ def audit_dolphin_setup(
             f"{gfx_backend} typically exhibits higher frame presentation latency than D3D11/D3D12/Vulkan.",
         )
 
-    # 6. Modern Dolphin / Brawl Online / Brawlback pipeline checks
+    # 6. Modern Dolphin frame-presentation timing checks (shared by Brawl Online, Project+ Dolphin, and Brawlback)
+    if not rush_present:
+        add(
+            "warn", "Timing", "Dolphin.ini [Core] RushFramePresentation", "False", "True",
+            "Enabling Rush Frame Presentation allows Dolphin to fast-forward idle VI waits and cuts ~1 frame of lag.",
+        )
+    else:
+        add("pass", "Timing", "Dolphin.ini [Core] RushFramePresentation", "True", "True",
+            "Rush Frame Presentation is enabled.")
+
+    if smooth_early:
+        add(
+            "fail", "Timing", "Dolphin.ini [Core] SmoothEarlyPresentation", "True", "False",
+            "Smooth Early Presentation intentionally holds frames and increases total input lag.",
+        )
+    else:
+        add("pass", "Timing", "Dolphin.ini [Core] SmoothEarlyPresentation", "False", "False",
+            "Smooth Early Presentation is disabled.")
+
+    if not precision_timing:
+        add(
+            "info", "Timing", "Dolphin.ini [Core] PrecisionFrameTiming", "False", "True",
+            "Precision Frame Timing reduces host frame pacing jitter.",
+        )
+
     if install_kind == "brawl_online":
-        if not rush_present:
-            add(
-                "warn", "Timing", "Dolphin.ini [Core] RushFramePresentation", "False", "True",
-                "Enabling Rush Frame Presentation reduces frame pacing latency in Brawl Online.",
-            )
-        else:
-            add("pass", "Timing", "Dolphin.ini [Core] RushFramePresentation", "True", "True",
-                "Rush Frame Presentation is enabled.")
-
-        if smooth_early:
-            add(
-                "fail", "Timing", "Dolphin.ini [Core] SmoothEarlyPresentation", "True", "False",
-                "Smooth Early Presentation intentionally holds frames and increases total input lag.",
-            )
-        else:
-            add("pass", "Timing", "Dolphin.ini [Core] SmoothEarlyPresentation", "False", "False",
-                "Smooth Early Presentation is disabled.")
-
-        if not precision_timing:
-            add(
-                "info", "Timing", "Dolphin.ini [Core] PrecisionFrameTiming", "False", "True",
-                "Precision Frame Timing reduces host frame pacing jitter.",
-            )
-
         if rollback_pacing:
             add(
                 "info", "Online", "Dolphin.ini [Core] RollbackPresentPacing", "True", "True (or False for min lag)",

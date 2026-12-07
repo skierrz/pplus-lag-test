@@ -602,7 +602,37 @@ class ConfigAuditTests(unittest.TestCase):
             self.assertEqual(rehydrated.install_kind, "brawlback")
             self.assertEqual(rehydrated.brawlback_override_delay, 2)
             self.assertEqual(rehydrated.brawlback_override_rollback, 4)
-            self.assertEqual(rehydrated.primary_refresh_hz, 240)
+            self.assertEqual(rehydrated.primary_refresh_hz, 240.0)
+
+    def test_emissary_missing_dvd_root_and_brawlback_rush_audit_and_fractional_hz(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # EmissaryRecomp with missing dvd_root must not raise NameError
+            em_user = root / "Emissary" / "UserData"
+            em_user.mkdir(parents=True)
+            (em_user / "Config.toml").write_text('[video]\ndisplay_mode = "exclusive"\n', encoding="utf-8")
+            mon_5994 = MonitorInfo("\\\\.\\DISPLAY1", "ZOWIE XL", True, 1920, 1080, 59.94, 59.94)
+            rep_em = audit_emissary_setup(em_user, monitors=[mon_5994])
+            self.assertAlmostEqual(rep_em.primary_refresh_hz, 59.94, places=2)
+            dvd_findings = [f for f in rep_em.findings if "dvd_root" in f.setting]
+            self.assertEqual(len(dvd_findings), 1)
+            self.assertEqual(dvd_findings[0].severity, "fail")
+
+            # Brawlback and Project+ Dolphin both audit RushFramePresentation & SmoothEarlyPresentation
+            bb_user = root / "Brawlback" / "User"
+            (bb_user / "Config").mkdir(parents=True)
+            (bb_user / "Config" / "Dolphin.ini").write_text(
+                "[Core]\nRushFramePresentation = False\nSmoothEarlyPresentation = True\n",
+                encoding="utf-8",
+            )
+            (bb_user / "Config" / "GFX.ini").write_text("[Hardware]\nVSync = False\n", encoding="utf-8")
+            for kind in ("brawlback", "project_plus"):
+                rep_d = audit_dolphin_setup(bb_user, install_kind=kind, monitors=[mon_5994])
+                self.assertFalse(rep_d.rush_frame_presentation)
+                self.assertTrue(rep_d.smooth_early_presentation)
+                by_set = {f.setting: f for f in rep_d.findings}
+                self.assertEqual(by_set["Dolphin.ini [Core] RushFramePresentation"].severity, "warn")
+                self.assertEqual(by_set["Dolphin.ini [Core] SmoothEarlyPresentation"].severity, "fail")
 
 
 if __name__ == "__main__":

@@ -588,8 +588,8 @@ def diagnose_empty_capture(
     if 9 not in c0_ids and 24 not in c1_ids:
         return (
             "Adapter setup completed (LED solid white), but the physical button on the Lossless "
-            "Adapter was not pressed to start flashing. Hold the sensor over the white area "
-            "(left, right, or center) and press the adapter button ONCE to start, then AGAIN after 20+ seconds to stop."
+            "Adapter was not pressed to start flashing. Hold the sensor flat against the center "
+            "of the flashing white/black screen and press the adapter button ONCE to start, then AGAIN after 20+ seconds to stop."
         )
     if (
         14 in c0_ids
@@ -604,7 +604,7 @@ def diagnose_empty_capture(
         return (
             "Lag test started, but the photodiode did not detect enough black/white contrast "
             "to calibrate. Make sure the photodiode hole on the back of the adapter is flat "
-            "against the flashing white/black area (not on top of the stage or characters)."
+            "against the flashing white/black screen with minimal ambient light leak."
         )
     return (
         "Lag test stopped with 0 valid measures recorded. Hold the sensor steady against the "
@@ -621,6 +621,8 @@ class AdapterCapture:
     runs: list[LagTestRunInfo]
     measures_by_run: list[list[int]]
     waveforms: list[list[int]] = field(default_factory=list)
+    waveform_measure_indices: list[int] = field(default_factory=list)
+    dynamic_data_by_run: list[DynamicLagTesterData] = field(default_factory=list)
     core0_logs: list[BinaryLogEntry] = field(default_factory=list)
     core1_logs: list[BinaryLogEntry] = field(default_factory=list)
 
@@ -628,9 +630,11 @@ class AdapterCapture:
         return {
             "static_data": self.static_data.to_dict(),
             "dynamic_data": self.dynamic_data.to_dict(),
+            "dynamic_data_by_run": [d.to_dict() for d in self.dynamic_data_by_run],
             "runs": [r.to_dict() for r in self.runs],
             "measures_by_run": self.measures_by_run,
             "waveforms": self.waveforms,
+            "waveform_measure_indices": self.waveform_measure_indices,
             "core0_logs": [asdict(e) for e in self.core0_logs],
             "core1_logs": [asdict(e) for e in self.core1_logs],
         }
@@ -1445,6 +1449,7 @@ class LibUsbAdapterClient:
 
         runs: list[LagTestRunInfo] = []
         measures_by_run: list[list[int]] = []
+        dynamic_data_by_run: list[DynamicLagTesterData] = []
         dynamic_data = DynamicLagTesterData(milli_per_sof=1.0, max_index=0, photo_config_id=0)
 
         for _ in range(run_count):
@@ -1479,18 +1484,38 @@ class LibUsbAdapterClient:
             if info.is_valid():
                 runs.append(info)
                 measures_by_run.append(measures)
+                dynamic_data_by_run.append(dynamic_data)
 
         waveforms: list[list[int]] = []
+        waveform_measure_indices: list[int] = []
         if dynamic_data.max_index > 0:
+            last_run = runs[-1] if runs else None
+            chart_indices = (
+                [
+                    last_run.index_chart1,
+                    last_run.index_chart2,
+                    last_run.index_chart3,
+                    last_run.index_chart4,
+                ]
+                if last_run is not None
+                else [0, 1, 2, 3]
+            )
             chunks_per_chart = math.ceil(dynamic_data.max_index / 32)
+            paired: list[tuple[int, list[int]]] = []
             for chart_id in range(4):
+                m_idx = chart_indices[chart_id]
+                if last_run is not None and (m_idx == 0xFFFF or m_idx < 0):
+                    continue
                 samples: list[int] = []
                 for chunk_idx in range(chunks_per_chart):
                     raw = self._ctrl(
                         BM_REQ_VENDOR_IN, REQ_GET_MONITOR_CHUNK, chart_id, chunk_idx, 64
                     )
                     samples.extend(struct.unpack_from(f"<{len(raw) // 2}H", raw, 0))
-                waveforms.append(samples[: dynamic_data.max_index])
+                paired.append((int(m_idx), samples[: dynamic_data.max_index]))
+            paired.sort(key=lambda item: item[0])
+            waveform_measure_indices = [item[0] for item in paired]
+            waveforms = [item[1] for item in paired]
 
         core0_logs = self._read_core_logs(0)
         core1_logs = self._read_core_logs(1)
@@ -1498,9 +1523,11 @@ class LibUsbAdapterClient:
         return AdapterCapture(
             static_data=static_data,
             dynamic_data=dynamic_data,
+            dynamic_data_by_run=dynamic_data_by_run,
             runs=runs,
             measures_by_run=measures_by_run,
             waveforms=waveforms,
+            waveform_measure_indices=waveform_measure_indices,
             core0_logs=core0_logs,
             core1_logs=core1_logs,
         )
@@ -1632,16 +1659,24 @@ class MockAdapterClient:
                 curve.append(adc)
             waveforms.append(curve)
 
+        dyn = DynamicLagTesterData(
+            milli_per_sof=1.0,
+            max_index=wf_len,
+            photo_config_id=1,
+        )
         return AdapterCapture(
             static_data=self.get_static_data(),
-            dynamic_data=DynamicLagTesterData(
-                milli_per_sof=1.0,
-                max_index=600,
-                photo_config_id=1,
-            ),
+            dynamic_data=dyn,
+            dynamic_data_by_run=[dyn],
             runs=[run],
             measures_by_run=[measures],
             waveforms=waveforms,
+            waveform_measure_indices=[
+                run.index_chart1,
+                run.index_chart2,
+                run.index_chart3,
+                run.index_chart4,
+            ],
             core0_logs=[
                 BinaryLogEntry(log_id=1, timestamp_ms=3100, args=()),
                 BinaryLogEntry(log_id=2, timestamp_ms=8700, args=()),

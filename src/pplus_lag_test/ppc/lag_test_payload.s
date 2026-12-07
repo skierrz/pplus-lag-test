@@ -11,11 +11,12 @@
 #     2. renderNormal (0x8001789C) -> fn_80023AE4 (VIWaitForRetrace + GXCopyDisp of PREVIOUS EFB)
 #        -> gfTaskScheduler::render (draws CURRENT frame into EFB) -> gfKeepFrameBuffer::render
 #   Latching button state synchronously right after ipPad::update (0x800176A4)
-#   and drawing our Z-tested white/black background into the CURRENT frame's EFB
-#   inside renderNormal right after gfKeepFrameBuffer::render (0x800179A8) guarantees
-#   the background flips on the EXACT SAME XFB copy (delta = 0 frames) as fighter
-#   actions (JumpSquat, Shield, Fox Shine hitbox/VFX, and HUD %) across offline
-#   Dolphin, Brawl Online rollback, EmissaryRecomp, Brawlback, and real Wii hardware.
+#   and painting a full-screen pure white/black quad into the CURRENT frame's EFB
+#   inside renderNormal right after gfKeepFrameBuffer::render (0x800179B4) keeps
+#   100% of normal-FOV 3D stage, fighter, lighting, and VFX GPU draw calls active
+#   while guaranteeing the screen flips on the EXACT SAME XFB copy (delta = 0 frames)
+#   as fighter actions (JumpSquat, Shield, Fox Shine hitbox/VFX, and HUD %) across
+#   offline Dolphin, Brawl Online rollback, EmissaryRecomp, Brawlback, and real Wii.
 #
 # Runtime state block at 0x80003F80 (untouched by [OnFrame], zero-initialized):
 #   +0x00: u32 boot_redirected (0 -> 1 after sqBoot redirects to sqVsMelee)
@@ -25,9 +26,8 @@
 #   +0x10: u32 last_buttons    (last ports 0..3 gfPadStatus button mask latched at ipPad)
 #   +0x14: u32 rumble_pulses   (count of PADControlMotor on-bursts issued)
 #   +0x18: u32 in_melee_active (1 while in started scMelee, 0 otherwise)
-#   +0x1C: f32 cam_fov_scratch (scratch float slot for camera FOV override)
 #
-# Seven conditional hook sites (RSBE01 rev 2):
+# Five conditional hook sites (RSBE01 rev 2):
 #   1. 0x8002D644 (gfSceneManager::setNextSequence + 4, orig 0x7C0802A6 mflr r0):
 #      b hook_set_next_seq       - boot straight into sqVsMelee (placed +4 past
 #                                  prologue so Syringe hooks at 0x8002D640 stay intact)
@@ -38,17 +38,12 @@
 #   4. 0x800176A4 (bl ipPad::update in gfApplication::update, orig 0x48033349):
 #      bl hook_ip_pad_update     - synchronously latch ports 0..3 buttons & quad color for frame F
 #   5. 0x800179B4 (bl fn_800374DC at end of renderNormal, orig 0x4801FB29):
-#      bl hook_post_render       - boot-ready rumble + draw frame F's white/black background into EFB
-#   6. 0x80019438 (gfCamera::setG3DCamera, orig 0xEC200072 fmuls f1,f0,f1):
-#      b hook_cam_g3d_fov        - zoom out 3D stage camera (80 deg) keeping all draw calls
-#   7. 0x80018E80 (gfCamera::setGX, orig 0xEC210032 fmuls f1,f1,f0):
-#      b hook_cam_gx_fov         - keep direct-GX 3D camera aligned with zoomed-out stage
+#      bl hook_post_render       - boot-ready rumble + draw frame F full-screen white/black quad
 
 .equ PAYLOAD_BASE,          0x80003900
 .equ STATE_BASE,            0x80003F80
 
 # Verified RSBE01 rev 2 global data pointers (function targets in lag_test_payload.ld)
-.equ G_GF_CAMERA_MANAGER,   0x8059FFC0
 .equ G_GF_PAD_SYSTEM,       0x805A0040
 .equ G_GF_SCENE_MANAGER,    0x805A0060
 .equ G_GAME_GLOBAL,         0x805A00E0
@@ -405,7 +400,10 @@ hook_post_render:
     addi    r11, r11, 1
     stw     r11, 0x0C(r28)
 
-    # --- Step B: Zoomed-out stage-visible pure white/black background into frame F's EFB ---
+    # --- Step B: Full-screen pure white/black quad into frame F's EFB ---
+    # All normal-FOV 3D stage, fighter, lighting, and VFX draw calls have already
+    # rendered into EFB above; painting one full-screen opaque quad gives 100% pure
+    # #FFFFFF / #000000 coverage at dead-center (50%, 50%) with zero FOV distortion.
     bl      FN_DRAW_PRIM_ENV
 
     li      r3, 0                       # GX_BM_NONE (direct overwrite)
@@ -452,13 +450,9 @@ hook_post_render:
     li      r7, 0
     bl      FN_GX_SET_VTX_ATTR
 
-    # Pass 1: Z-tested full-screen sky replacement (GX_TRUE, GX_LESS=1, update=false)
-    # In gfDrawCoord2D (ortho 0..640 x 0..480, near=1, far=60000), z=-59800.0f maps to
-    # z_ndc ~= 0.99667, painting the skybox pure white/black while keeping the 3D stage,
-    # platforms, fighters, and HUD completely drawn on top.
-    li      r3, 1                       # compare_enable = true
-    li      r4, 1                       # GX_LESS
-    li      r5, 0                       # update_enable = false
+    li      r3, 0                       # compare_enable = false
+    li      r4, 7                       # GX_ALWAYS
+    li      r5, 1                       # update_enable = true (keeps next frame's GXCopyDisp clear working)
     bl      FN_GX_SET_Z_MODE
 
     li      r3, 0x98                    # GX_TRIANGLESTRIP
@@ -468,127 +462,27 @@ hook_post_render:
 
     lis     r12, GX_FIFO_HI
     ori     r12, r12, GX_FIFO_LO
-    li      r5, 0                       #    0.0f
-    lis     r6, 0x4420                  #  640.0f
-    lis     r7, 0x43F0                  #  480.0f
-    lis     r8, 0xC769                  # -59800.0f (0xC7699800)
-    ori     r8, r8, 0x9800
-
-    stw     r5, 0(r12)
-    stw     r5, 0(r12)
-    stw     r8, 0(r12)
-    stw     r30, 0(r12)
-
-    stw     r5, 0(r12)
-    stw     r7, 0(r12)
-    stw     r8, 0(r12)
-    stw     r30, 0(r12)
-
-    stw     r6, 0(r12)
-    stw     r5, 0(r12)
-    stw     r8, 0(r12)
-    stw     r30, 0(r12)
-
-    stw     r6, 0(r12)
-    stw     r7, 0(r12)
-    stw     r8, 0(r12)
-    stw     r30, 0(r12)
-
-    # Pass 2: Pure white/black outer perimeter cleanup (Left 0..150, Right 490..640,
-    # Top 0..136, Bottom 424..480) to erase wide-FOV skybox dome rims with ZERO colored
-    # overlays or contamination while keeping the zoomed-out 3D stage & fighters intact.
-    li      r3, 0                       # compare_enable = false
-    li      r4, 7                       # GX_ALWAYS
-    li      r5, 1                       # update_enable = true (keeps next frame's GXCopyDisp clear working)
-    bl      FN_GX_SET_Z_MODE
-
-    li      r3, 0x80                    # GX_QUADS
-    li      r4, 1                       # GX_VTXFMT1
-    li      r5, 16                      # 4 quads * 4 vertices
-    bl      FN_GX_BEGIN
-
-    lis     r12, GX_FIFO_HI
-    ori     r12, r12, GX_FIFO_LO
-    lis     r8, 0xC000                  # -2.0f
-    li      r9, 0                       #  0.0f
-
-    # Quad 1: Left border (0..150, 0..480)
-    lis     r6, 0x4316                  # 150.0f
-    lis     r7, 0x43F0                  # 480.0f
-    stw     r9, 0(r12)
-    stw     r9, 0(r12)
-    stw     r8, 0(r12)
-    stw     r30, 0(r12)
-    stw     r6, 0(r12)
-    stw     r9, 0(r12)
-    stw     r8, 0(r12)
-    stw     r30, 0(r12)
-    stw     r6, 0(r12)
-    stw     r7, 0(r12)
-    stw     r8, 0(r12)
-    stw     r30, 0(r12)
-    stw     r9, 0(r12)
-    stw     r7, 0(r12)
-    stw     r8, 0(r12)
-    stw     r30, 0(r12)
-
-    # Quad 2: Right border (490..640, 0..480)
-    lis     r5, 0x43F5                  # 490.0f
+    li      r5, 0                       #   0.0f
     lis     r6, 0x4420                  # 640.0f
-    stw     r5, 0(r12)
-    stw     r9, 0(r12)
-    stw     r8, 0(r12)
-    stw     r30, 0(r12)
-    stw     r6, 0(r12)
-    stw     r9, 0(r12)
-    stw     r8, 0(r12)
-    stw     r30, 0(r12)
-    stw     r6, 0(r12)
-    stw     r7, 0(r12)
-    stw     r8, 0(r12)
-    stw     r30, 0(r12)
-    stw     r5, 0(r12)
-    stw     r7, 0(r12)
-    stw     r8, 0(r12)
-    stw     r30, 0(r12)
-
-    # Quad 3: Top border (150..490, 0..136)
-    lis     r5, 0x4316                  # 150.0f
-    lis     r6, 0x43F5                  # 490.0f
-    lis     r7, 0x4308                  # 136.0f
-    stw     r5, 0(r12)
-    stw     r9, 0(r12)
-    stw     r8, 0(r12)
-    stw     r30, 0(r12)
-    stw     r6, 0(r12)
-    stw     r9, 0(r12)
-    stw     r8, 0(r12)
-    stw     r30, 0(r12)
-    stw     r6, 0(r12)
-    stw     r7, 0(r12)
-    stw     r8, 0(r12)
-    stw     r30, 0(r12)
-    stw     r5, 0(r12)
-    stw     r7, 0(r12)
-    stw     r8, 0(r12)
-    stw     r30, 0(r12)
-
-    # Quad 4: Bottom border (150..490, 424..480)
-    lis     r9, 0x43D4                  # 424.0f
     lis     r7, 0x43F0                  # 480.0f
+    lis     r8, 0xC000                  #  -2.0f
+
     stw     r5, 0(r12)
-    stw     r9, 0(r12)
+    stw     r5, 0(r12)
     stw     r8, 0(r12)
     stw     r30, 0(r12)
-    stw     r6, 0(r12)
-    stw     r9, 0(r12)
-    stw     r8, 0(r12)
-    stw     r30, 0(r12)
-    stw     r6, 0(r12)
+
+    stw     r5, 0(r12)
     stw     r7, 0(r12)
     stw     r8, 0(r12)
     stw     r30, 0(r12)
+
+    stw     r6, 0(r12)
     stw     r5, 0(r12)
+    stw     r8, 0(r12)
+    stw     r30, 0(r12)
+
+    stw     r6, 0(r12)
     stw     r7, 0(r12)
     stw     r8, 0(r12)
     stw     r30, 0(r12)
@@ -602,52 +496,6 @@ hook_post_render:
     mtlr    r0
     addi    r1, r1, 0x30
     blr
-
-# ----------------------------------------------------------------------------
-# Hook 6: gfCamera::setG3DCamera perspective FOV multiply (0x80019438, orig 0xEC200072)
-# r30 = stack copy of gfCamera; Camera 0 uses far >= 100000.0f (300000.0f on stages,
-# vs 60000.0f on secondary cameras). Widens vertical FOV to 80 deg while keeping all
-# 3D stage & fighter draw calls running normally.
-# ----------------------------------------------------------------------------
-.globl hook_cam_g3d_fov
-hook_cam_g3d_fov:
-    fmuls   f1, f0, f1                  # displaced original instruction
-    lis     r11, STATE_BASE@h
-    ori     r11, r11, STATE_BASE@l
-    lwz     r0, 0x18(r11)               # in_melee_active
-    cmpwi   r0, 0
-    beq     .Lg3d_fov_done
-    lwz     r0, 0xE0(r30)               # cam->far float bits
-    lis     r12, 0x47C3                 # ~100000.0f
-    cmplw   r0, r12
-    blt     .Lg3d_fov_done
-    lis     r0, 0x42A0                  # 80.0f vertical FOV
-    stw     r0, 0x1C(r11)
-    lfs     f1, 0x1C(r11)
-.Lg3d_fov_done:
-    b       FN_CAM_G3D_CONT
-
-# ----------------------------------------------------------------------------
-# Hook 7: gfCamera::setGX perspective FOV multiply (0x80018E80, orig 0xEC210032)
-# Keeps direct-GX 3D elements aligned with zoomed-out Camera 0.
-# ----------------------------------------------------------------------------
-.globl hook_cam_gx_fov
-hook_cam_gx_fov:
-    fmuls   f1, f1, f0                  # displaced original instruction
-    lis     r11, STATE_BASE@h
-    ori     r11, r11, STATE_BASE@l
-    lwz     r0, 0x18(r11)               # in_melee_active
-    cmpwi   r0, 0
-    beq     .Lgx_fov_done
-    lis     r12, G_GF_CAMERA_MANAGER@ha
-    lwz     r12, G_GF_CAMERA_MANAGER@l(r12)
-    cmpw    r31, r12                    # Camera 0 only
-    bne     .Lgx_fov_done
-    lis     r0, 0x42A0                  # 80.0f vertical FOV
-    stw     r0, 0x1C(r11)
-    lfs     f1, 0x1C(r11)
-.Lgx_fov_done:
-    b       FN_CAM_GX_CONT
 
 str_sqVsMelee:
     .asciz  "sqVsMelee"

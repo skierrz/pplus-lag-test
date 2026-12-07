@@ -39,6 +39,7 @@ from .analysis import (
     BRAWL_VANILLA_CRT_REFERENCE_MS,
     DEFAULT_CRT_REFERENCE_LABEL,
     MELEE_CRT_REFERENCE_MS,
+    PPLUS_CRT_MEAN_PHASE_REFERENCE_MS,
     PPLUS_CRT_REFERENCE_ESTIMATE_MS,
     FullLagReport,
     load_capture_json,
@@ -57,6 +58,7 @@ from .config_audit import (
     detect_brawl_online_install,
     detect_brawlback_install,
     detect_emissary_recomp_install,
+    detect_running_emulators,
     resolve_brawlback_metadata,
     resolve_emissary_metadata,
 )
@@ -454,6 +456,24 @@ class GuiAppState:
             raise FileNotFoundError(filename)
         return path
 
+    def delete_run(self, filename: str) -> None:
+        """Delete a saved lag-test JSON report and its companion HTML file safely."""
+        if filename.startswith("pplus-bench-"):
+            raise FileNotFoundError(filename)
+        json_path = self.load_run_path(filename)
+        html_sibling = json_path.with_suffix(".html")
+        json_path.unlink()
+        try:
+            if (
+                html_sibling.exists()
+                and not html_sibling.is_symlink()
+                and html_sibling.resolve().parent == self.output_dir
+                and html_sibling.is_file()
+            ):
+                html_sibling.unlink()
+        except OSError:
+            pass
+
     def start_bench_job(self, payload: dict[str, Any]) -> tuple[HTTPStatus, str]:
         """Validate options and launch a software benchmark matrix on a worker thread."""
         is_mock = bool(payload.get("mock", False))
@@ -597,9 +617,12 @@ class GuiAppState:
         if crt_preset == "melee_crt":
             crt_ms = MELEE_CRT_REFERENCE_MS
             crt_label = "Melee Console + CRT + PDF (58.2 ms)"
+        elif crt_preset == "pplus_mean":
+            crt_ms = PPLUS_CRT_MEAN_PHASE_REFERENCE_MS
+            crt_label = "Project+ 3.2.1 Wii + CRT Mean Phase (79.0 ms)"
         elif crt_preset == "brawl_plus1f":
             crt_ms = BRAWL_VANILLA_CRT_REFERENCE_MS
-            crt_label = "Vanilla Brawl Wii + CRT (83.7 ms)"
+            crt_label = "Vanilla Brawl Wii + CRT (83.9 ms)"
         elif crt_preset == "custom":
             raw_crt = payload.get("crt_reference_ms", PPLUS_CRT_REFERENCE_ESTIMATE_MS)
             try:
@@ -1000,6 +1023,7 @@ def _make_handler(state: GuiAppState, port: int) -> type[BaseHTTPRequestHandler]
                     {
                         "version": __version__,
                         "output_dir": str(state.output_dir),
+                        "running_emulators": detect_running_emulators(),
                         "presentmon": {
                             "detected": pm_exe is not None,
                             "path": str(pm_exe) if pm_exe else "",
@@ -1020,13 +1044,17 @@ def _make_handler(state: GuiAppState, port: int) -> type[BaseHTTPRequestHandler]
                                 "ms": PPLUS_CRT_REFERENCE_ESTIMATE_MS,
                                 "label": DEFAULT_CRT_REFERENCE_LABEL,
                             },
+                            "pplus_mean": {
+                                "ms": PPLUS_CRT_MEAN_PHASE_REFERENCE_MS,
+                                "label": "Project+ 3.2.1 Wii + CRT Mean Phase (79.0 ms)",
+                            },
                             "melee_crt": {
                                 "ms": MELEE_CRT_REFERENCE_MS,
                                 "label": "Melee Console + CRT + PDF (58.2 ms)",
                             },
                             "brawl_plus1f": {
                                 "ms": BRAWL_VANILLA_CRT_REFERENCE_MS,
-                                "label": "Vanilla Brawl Wii + CRT (83.7 ms)",
+                                "label": "Vanilla Brawl Wii + CRT (83.9 ms)",
                             },
                         },
                         "brawl_online": {
@@ -1062,6 +1090,11 @@ def _make_handler(state: GuiAppState, port: int) -> type[BaseHTTPRequestHandler]
                         },
                     }
                 )
+                return
+
+            if path == "/api/running-emulators":
+                state.record_heartbeat()
+                self._send_json({"running_emulators": detect_running_emulators()})
                 return
 
             if path == "/api/job":
@@ -1382,6 +1415,31 @@ def _make_handler(state: GuiAppState, port: int) -> type[BaseHTTPRequestHandler]
                 threading.Thread(target=self.server.shutdown, daemon=True).start()
                 return
 
+            self._send_json({"error": "Not found"}, HTTPStatus.NOT_FOUND)
+
+        def do_DELETE(self) -> None:  # noqa: N802
+            if not self._check_local_headers(require_csrf=True):
+                return
+            parsed = urllib.parse.urlsplit(self.path)
+            path = parsed.path
+            if path.startswith("/api/runs/"):
+                fname = urllib.parse.unquote(path[len("/api/runs/") :])
+                if "/" in fname or "\\" in fname or not fname:
+                    self._send_json({"error": "Invalid run filename"}, HTTPStatus.BAD_REQUEST)
+                    return
+                try:
+                    state.delete_run(fname)
+                except ValueError:
+                    self._send_json({"error": "Invalid run filename"}, HTTPStatus.BAD_REQUEST)
+                    return
+                except FileNotFoundError:
+                    self._send_json({"error": "Run not found"}, HTTPStatus.NOT_FOUND)
+                    return
+                except OSError as exc:
+                    self._send_json({"error": f"Failed to delete run: {exc}"}, HTTPStatus.INTERNAL_SERVER_ERROR)
+                    return
+                self._send_json({"deleted": fname})
+                return
             self._send_json({"error": "Not found"}, HTTPStatus.NOT_FOUND)
 
     return Handler

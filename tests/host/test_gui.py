@@ -729,6 +729,42 @@ class GuiServerTests(unittest.TestCase):
             t3.join(timeout=3)
         self.assertEqual(restore_result.get("code"), 200)
 
+    def test_delete_run_and_running_emulators_endpoint(self):
+        # Running emulators endpoint works cleanly
+        code_e, _, raw_e = _http_req(self.url + "api/running-emulators")
+        self.assertEqual(code_e, 200)
+        self.assertIsInstance(json.loads(raw_e.decode("utf-8")).get("running_emulators"), list)
+
+        # Create dummy run JSON + HTML sibling and a bench JSON
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+        run_json = self.out_dir / "test-del-run.json"
+        run_html = self.out_dir / "test-del-run.html"
+        bench_json = self.out_dir / "pplus-bench-2026.json"
+        run_json.write_text('{"run_analyses": []}', encoding="utf-8")
+        run_html.write_text("<html></html>", encoding="utf-8")
+        bench_json.write_text('{"entries": []}', encoding="utf-8")
+
+        # Missing CSRF -> 403
+        code_no_csrf, _, _ = _http_req(self.url + "api/runs/test-del-run.json", method="DELETE")
+        self.assertEqual(code_no_csrf, 403)
+        self.assertTrue(run_json.exists())
+
+        # Refuses bench JSON -> 404
+        code_bench, _, _ = _http_req(
+            self.url + "api/runs/pplus-bench-2026.json", method="DELETE", headers=self.csrf_headers
+        )
+        self.assertEqual(code_bench, 404)
+        self.assertTrue(bench_json.exists())
+
+        # Valid DELETE removes both JSON and HTML sibling
+        code_ok, _, raw_ok = _http_req(
+            self.url + "api/runs/test-del-run.json", method="DELETE", headers=self.csrf_headers
+        )
+        self.assertEqual(code_ok, 200)
+        self.assertEqual(json.loads(raw_ok.decode("utf-8"))["deleted"], "test-del-run.json")
+        self.assertFalse(run_json.exists())
+        self.assertFalse(run_html.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

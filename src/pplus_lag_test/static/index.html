@@ -225,6 +225,85 @@
       gap: 7px;
       transition: background 120ms, border-color 120ms, opacity 120ms;
     }
+    .hist-row {
+      display: flex;
+      align-items: stretch;
+      gap: 4px;
+      margin-bottom: 4px;
+    }
+    .hist-row .hist-item { flex: 1; margin-bottom: 0; }
+    .hist-del {
+      background: transparent;
+      border: 1px solid transparent;
+      color: var(--dim);
+      border-radius: 6px;
+      padding: 0 7px;
+      cursor: pointer;
+      font-size: 13px;
+      line-height: 1;
+      transition: color 0.12s, border-color 0.12s, background 0.12s;
+    }
+    .hist-del:hover {
+      color: #fca5a5;
+      border-color: #7f1d1d;
+      background: rgba(127, 29, 29, 0.25);
+    }
+    .wf-thresh-bar {
+      display: flex;
+      gap: 10px;
+      align-items: center;
+      flex-wrap: wrap;
+      font-size: 11.5px;
+      color: var(--muted);
+      margin-bottom: 8px;
+    }
+    .wf-thresh-bar label { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; }
+    .ps-controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 14px;
+      align-items: center;
+      margin-bottom: 10px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .ps-controls input[type="range"] { vertical-align: middle; width: 140px; }
+    .ps-canvas { width: 100%; display: block; background: #070d19; border-radius: 6px; border: 1px solid var(--border); margin-bottom: 8px; }
+    .ps-caption { font-size: 11.5px; color: var(--muted); margin: 0 0 4px; }
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(2, 6, 23, 0.78);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      z-index: 999;
+      padding: 20px;
+    }
+    .modal-card {
+      background: var(--panel);
+      border: 1px solid var(--border-hi);
+      border-radius: 12px;
+      max-width: 720px;
+      width: 100%;
+      max-height: 85vh;
+      overflow-y: auto;
+      padding: 20px 24px;
+      box-shadow: 0 20px 60px rgba(0, 0, 0, 0.55);
+    }
+    .modal-card h3 { margin: 14px 0 6px; font-size: 14px; color: #f8fafc; }
+    .modal-card ul { margin: 0 0 8px; padding-left: 18px; color: #cbd5e1; font-size: 12.5px; line-height: 1.6; }
+    .emu-warn-banner {
+      display: none;
+      background: rgba(127, 29, 29, 0.28);
+      border: 1px solid #b91c1c;
+      color: #fecaca;
+      border-radius: 8px;
+      padding: 10px 14px;
+      font-size: 12.5px;
+      margin-bottom: 12px;
+      line-height: 1.45;
+    }
     .btn:hover:not(:disabled) { background: #1f2e47; border-color: #3d5780; }
     .btn:disabled { opacity: 0.48; cursor: not-allowed; }
     .btn-primary {
@@ -772,13 +851,15 @@
           <div id="rb-tech-note" style="font-size:11.6px;color:var(--muted);margin-top:6px;"></div>
         </div>
 
+        <div id="emu-running-banner" class="emu-warn-banner"></div>
+
         <div class="row" style="gap:10px;margin-bottom:12px;">
           <button id="btn-run-hw" class="btn btn-primary btn-hero" onclick="startRun(false)">Start Project+ Lag Test</button>
           <button id="btn-run-mock" class="btn" onclick="startRun(true)">Preview with Mock Run</button>
         </div>
 
         <div class="warn-banner" style="margin-bottom:0;">
-          <strong>How to measure:</strong> Click <em>Start Project+ Lag Test</em> -> wait ~6s after the zoomed-out stage appears while the adapter runs its setup macro (brief slow black/white toggles, then settles steady white &amp; adapter LED turns <strong>solid white</strong>) -> hold the photodiode hole flat against the white area at vertical center (left/right/above stage) -> press the <strong>physical button on the adapter ONCE</strong> to start flashing (slower calibration, then fast >10x/s; look away if photosensitive) -> hold ~25s -> press <strong>AGAIN</strong> to stop -> close the emulator (<code>Alt+F4</code>).
+          <strong>How to measure:</strong> Click <em>Start Project+ Lag Test</em> -> wait ~6s after the pure white screen appears while the adapter runs its setup sequence (brief black/white toggles, then settles steady white &amp; adapter LED turns <strong>solid white</strong>) -> hold the photodiode hole flat against the <strong>vertical center (50%, 50%)</strong> of your screen -> press the <strong>physical button on the adapter ONCE</strong> to start flashing (slower calibration, then fast &gt;10x/s; look away if photosensitive) -> hold ~25s -> press <strong>AGAIN</strong> to stop -> close the emulator (<code>Alt+F4</code>).
         </div>
 
         <!-- Per-Run Tuning Overrides Drawer (strictly isolated, never touches real saved config) -->
@@ -1002,15 +1083,16 @@
               <div class="field">
                 <label for="sel-crt">CRT Comparison Baseline</label>
                 <select id="sel-crt" style="width:100%;" onchange="onCrtSelectChange()">
-                  <option value="pplus_est">Project+ 3.2.1 Wii + CRT (67.0 ms - 2f Brawl Engine + VI)</option>
+                  <option value="pplus_est">Project+ 3.2.1 Wii + CRT (67.2 ms - Best Pad Phase)</option>
+                  <option value="pplus_mean">Project+ 3.2.1 Wii + CRT (79.0 ms - Mean Pad Phase)</option>
                   <option value="melee_crt">Melee Console + CRT + PDF (58.2 ms)</option>
-                  <option value="brawl_plus1f">Vanilla Brawl Wii + CRT (83.7 ms = 67.0 + 1f)</option>
+                  <option value="brawl_plus1f">Vanilla Brawl Wii + CRT (83.9 ms)</option>
                   <option value="custom">Custom Measured Wii + CRT Baseline...</option>
                 </select>
               </div>
               <div id="custom-crt-wrap" class="field" style="display:none">
                 <label for="in-crt-ms">Custom CRT Reference (ms)</label>
-                <input id="in-crt-ms" type="number" step="0.1" value="67.0" />
+                <input id="in-crt-ms" type="number" step="0.1" value="67.2" />
               </div>
               <div style="display:flex;flex-direction:column;gap:8px;margin-top:10px;">
                 <label class="check-row">
@@ -1225,30 +1307,34 @@
             <div id="grade-val" class="grade-box-val">--</div>
           </div>
           <div style="flex:1;">
-            <div id="grade-summary" style="font-size:15px;font-weight:700;color:#f8fafc;"></div>
-            <div id="grade-sub" style="font-size:12.5px;color:var(--muted);margin-top:3px;font-family:var(--mono);"></div>
+            <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap;">
+              <div id="grade-summary" style="font-size:15px;font-weight:700;color:#f8fafc;"></div>
+              <button type="button" class="btn btn-ghost" style="padding:4px 10px;font-size:12px;" onclick="openTuningGuideModal()">Tuning &amp; CRT Guide</button>
+            </div>
+            <div id="grade-crt-summary" style="font-size:13px;color:#e2e8f0;margin-top:4px;line-height:1.45;"></div>
+            <div id="grade-sub" style="font-size:12px;color:var(--muted);margin-top:4px;font-family:var(--mono);"></div>
             <ul id="grade-tips" style="margin:8px 0 0;padding-left:18px;font-size:12.5px;color:#cbd5e1;line-height:1.5;"></ul>
           </div>
         </div>
 
         <!-- 4 Hero KPI Cards -->
         <div class="grid-4">
-          <div class="kpi">
+          <div class="kpi" title="Average latency from controller press to 80% peak luminance across filtered samples (|x - median| <= 30 ms).">
             <div class="kpi-label" id="kpi-avg80-label">Offline P+ Avg (80%)</div>
             <div class="kpi-val" id="kpi-avg80">--</div>
             <div class="kpi-sub" id="kpi-avg80-sub">--</div>
           </div>
-          <div class="kpi">
+          <div class="kpi" title="Difference between measured latency and the selected Console + CRT baseline at vertical screen center.">
             <div class="kpi-label" id="kpi-crt-label">vs CRT Reference</div>
             <div class="kpi-val" id="kpi-crt">--</div>
             <div class="kpi-sub" id="kpi-crt-sub">--</div>
           </div>
-          <div class="kpi">
+          <div class="kpi" title="Estimated 0% to 80% display pixel transition time derived from the 10%, 60%, and 80% rise thresholds.">
             <div class="kpi-label">Pixel Response (0% to 80%)</div>
             <div class="kpi-val" id="kpi-resp">--</div>
             <div class="kpi-sub" id="kpi-resp-sub">--</div>
           </div>
-          <div class="kpi">
+          <div class="kpi" title="Measured total minus quantization, Project+ 1f EFB pipeline, monitor scanout, pixel response, USB polling, and GCC wire time. Includes frame render time, OS/GPU queue, and monitor processing.">
             <div class="kpi-label">Unattributed System Lag</div>
             <div class="kpi-val" id="kpi-unattr">--</div>
             <div class="kpi-sub" id="kpi-unattr-sub">--</div>
@@ -1268,10 +1354,23 @@
           <div class="panel">
             <div class="panel-head" style="flex-wrap:nowrap;min-height:34px;">
               <h2 class="panel-title">Luminance Rise (4 Traces)</h2>
-              <div class="seg">
-                <button id="wf-nits" class="active" onclick="setWaveformMode('nits')">Nits</button>
-                <button id="wf-adc" onclick="setWaveformMode('adc')">ADC</button>
+              <div class="row" style="gap:8px;flex-wrap:nowrap;">
+                <select id="wf-trace-sel" onchange="drawWaveforms()" style="font-size:11.5px;padding:3px 6px;">
+                  <option value="all">All Traces</option>
+                </select>
+                <div class="seg">
+                  <button id="wf-nits" class="active" onclick="setWaveformMode('nits')">Nits</button>
+                  <button id="wf-adc" onclick="setWaveformMode('adc')">ADC</button>
+                </div>
               </div>
+            </div>
+            <div class="wf-thresh-bar">
+              <span>Thresholds:</span>
+              <label style="color:#4ade80;"><input id="chk-wf-10" type="checkbox" onchange="drawWaveforms()" /> 10%</label>
+              <label style="color:#fbbf24;"><input id="chk-wf-60" type="checkbox" onchange="drawWaveforms()" /> 60%</label>
+              <label style="color:#f87171;"><input id="chk-wf-80" type="checkbox" checked onchange="drawWaveforms()" /> 80%</label>
+              <label style="color:#c084fc;"><input id="chk-wf-90" type="checkbox" onchange="drawWaveforms()" /> 90%</label>
+              <span id="wf-cross-summary" style="font-family:var(--mono);font-size:11px;color:var(--muted);"></span>
             </div>
             <div class="chart-wrap">
               <canvas id="canvas-waveform"></canvas>
@@ -1289,6 +1388,31 @@
               <div id="hist-readout" class="chart-readout">Vertical markers show 10%, 50% (Median), and 90% quantiles.</div>
             </div>
           </div>
+        </div>
+
+        <!-- Interactive 3-Chart Phase Sweep Visualization -->
+        <div id="phase-sweep-panel" class="panel" style="display:none">
+          <div class="panel-head">
+            <h2 class="panel-title">Phase Sweep &amp; Frame Pacing Visualization</h2>
+            <span id="ps-stats" style="font-family:var(--mono);font-size:11.5px;color:var(--muted);"></span>
+          </div>
+          <div class="ps-controls">
+            <label>Deadline Phase:
+              <input id="ps-dl-slider" type="range" min="0" max="16.6833" step="0.1668" value="0" oninput="drawPhaseSweep()" />
+              <code id="ps-dl-val">0.00 ms</code>
+            </label>
+            <label>Drift Adj:
+              <input id="ps-drift-slider" type="range" min="-1000" max="1000" step="1" value="0" oninput="drawPhaseSweep()" />
+              <code id="ps-drift-val">+0 ppm</code>
+            </label>
+            <button type="button" class="btn btn-ghost" style="padding:4px 10px;font-size:12px;" onclick="autoFitPhaseSweep()">Auto-Fit Phase (L0.5)</button>
+          </div>
+          <div class="ps-caption">Actual latency (blue) vs Constant + Quantization Model (green) with residuals (red)</div>
+          <canvas id="canvas-ps-1" class="ps-canvas" style="height:155px;"></canvas>
+          <div class="ps-caption">Phase-corrected implied latency (green dashed = Median, red dashed = Median +/- 16.68 ms frame-skip bands)</div>
+          <canvas id="canvas-ps-2" class="ps-canvas" style="height:155px;"></canvas>
+          <div class="ps-caption">Phase offset to deadline (-16.683 to 0 ms)</div>
+          <canvas id="canvas-ps-3" class="ps-canvas" style="height:100px;"></canvas>
         </div>
 
         <!-- Quantiles table -->
@@ -1334,17 +1458,58 @@
             <h2 id="proj-title" class="panel-title">Brawl Online Effective Latency Projections (Gprb::Session)</h2>
           </div>
           <p id="proj-desc" style="margin:0 0 10px;font-size:12.5px;color:var(--muted);">
-            Brawl Online runs 0f added delay offline. Online GameCube matches enable host-decoded input (saving up to 1f vs Brawl's offline async pad queue), add GekkoNet local input delay by ping/profile, and optionally hold presentation by 0 to 8 ms when <code>RollbackPresentPacing = True</code>.
+            Offline Project+ 3.2.1 on Dolphin (ImmediateXFB + Rush) and EmissaryRecomp (v0.7.7+ Relatch) runs at 1 host engine frame (16.683 ms). Online GC matches with Host Decode add +D frames directly (Delay D = offline + D * 16.683 ms), plus optional 0 to 8 ms adaptive present pacing when <code>RollbackPresentPacing = True</code>.
           </p>
           <table>
             <thead>
-              <tr id="proj-thead"><th>Scenario</th><th class="num">Delay</th><th class="num">Est. w/ Host Decode</th><th class="num">Conservative (+D Raw)</th><th>Present Pacing</th><th class="num">vs CRT Ref</th><th>Notes</th></tr>
+              <tr id="proj-thead"><th>Scenario</th><th class="num">Delay</th><th class="num">Est. w/ Host Decode</th><th class="num">No Host Decode (+(D+1)f)</th><th>Present Pacing</th><th class="num">vs CRT Ref</th><th>Notes</th></tr>
             </thead>
             <tbody id="proj-tbody"></tbody>
           </table>
         </div>
+
+        <!-- Collapsible Adapter Firmware Debug Logs -->
+        <details id="debug-logs-panel" class="drawer" style="display:none;margin-top:12px;">
+          <summary><span>Adapter Firmware Debug Logs <span id="debug-logs-count" style="font-weight:400;color:var(--dim);"></span></span></summary>
+          <div class="grid-2" style="margin-top:10px;">
+            <div>
+              <div style="font-size:11.5px;font-weight:600;color:var(--muted);margin-bottom:4px;">Core 0 (USB / Setup)</div>
+              <pre id="debug-logs-c0" style="margin:0;padding:10px;background:#070d19;border:1px solid var(--border);border-radius:6px;font-size:11.5px;max-height:240px;overflow:auto;color:#cbd5e1;"></pre>
+            </div>
+            <div>
+              <div style="font-size:11.5px;font-weight:600;color:var(--muted);margin-bottom:4px;">Core 1 (Photodiode / ADC)</div>
+              <pre id="debug-logs-c1" style="margin:0;padding:10px;background:#070d19;border:1px solid var(--border);border-radius:6px;font-size:11.5px;max-height:240px;overflow:auto;color:#cbd5e1;"></pre>
+            </div>
+          </div>
+        </details>
       </div>
     </section>
+
+    <!-- Optimization & CRT-Matching Guide Modal -->
+    <div id="tuning-guide-modal" class="modal-backdrop" onclick="if(event.target===this) closeTuningGuideModal()">
+      <div class="modal-card">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;">
+          <h2 class="panel-title" style="font-size:15px;">Latency Optimization &amp; Console + CRT Parity Guide</h2>
+          <button type="button" class="btn btn-ghost" onclick="closeTuningGuideModal()">Close</button>
+        </div>
+        <h3>Reclaiming System Latency (Lower Unattributed Lag)</h3>
+        <ul>
+          <li><strong>Graphics Backend:</strong> Compare Vulkan, Direct3D 11, and Direct3D 12 in Per-Run Tuning Overrides (Vulkan is usually lowest latency on modern NVIDIA/AMD GPUs).</li>
+          <li><strong>Exclusive Fullscreen + Windows Fullscreen Optimizations:</strong> Use Exclusive Fullscreen (Borderless Off, Render to Main Window Off), and on the emulator <code>.exe</code> Properties -> Compatibility check <em>Disable fullscreen optimizations</em> (often saves 3 to 4 ms).</li>
+          <li><strong>Dolphin Pacing Hacks:</strong> Keep <code>ImmediateXFBEnable = True</code>, <code>RushFramePresentation = True</code>, <code>SmoothEarlyPresentation = False</code>, and <code>VSync = False</code>.</li>
+          <li><strong>GPU Driver Control Panel:</strong> Disable Triple Buffering, disable forced driver VSync, and test NVIDIA Low Latency Mode (On / Ultra) or AMD Anti-Lag.</li>
+          <li><strong>Monitor OSD:</strong> Enable Instant Mode / Low Latency / Game Mode, verify Windows is set to maximum refresh rate, and set Overdrive / AMA to your monitor's recommended fast level (avoid reverse ghosting; turn off backlight strobing like DyAc if verifying clean rise curves).</li>
+          <li><strong>Background Overlay / Color Tools:</strong> Disable f.lux for fullscreen apps (can add ~1 frame), close GPU capture overlays, and plug the Lossless Adapter directly into a rear motherboard USB port for stable 1000 Hz polling.</li>
+          <li><strong>Audio Backend:</strong> Switch Dolphin DSP Backend to <code>WASAPI</code> Exclusive to save 2 to 3 frames of audio latency vs Cubeb.</li>
+        </ul>
+        <h3>De-Optimizing Toward Exact Console + CRT Parity</h3>
+        <ul>
+          <li>If your PC setup is faster than Project+ 3.2.1 Wii + CRT (67.2 ms best phase / 79.0 ms mean phase) at your online delay, check the exact <strong>Analog CRT-matching delay</strong> shown on the Grade card.</li>
+          <li>To move ~3 to 8 ms closer to CRT while tightening frame-to-frame consistency (collapsing 10%-90% spread toward 16.7 ms), test turning <strong>VSync ON</strong> in Dolphin (prefer Dolphin's VSync over GPU driver-forced VSync).</li>
+          <li>For Brawl Online, keeping <code>RollbackPresentPacing = True</code> adds a small adaptive 0 to 8 ms hold online to smooth rollback jitter while keeping you close to CRT timing.</li>
+        </ul>
+      </div>
+    </div>
 
     <!-- ==================== VIEW 3: PROTOCOL & SAFETY ==================== -->
     <section id="view-about" class="view">
@@ -1372,7 +1537,7 @@
             <li>Installed at unused MEM1 <code>0x80003900</code> via conditional Dolphin <code>[OnFrame]</code> patches (<code>RSBE01.ini</code> / <code>ID-&lt;launcher&gt;.ini</code>) or conditional Gecko binary codes appended to an isolated EmissaryRecomp <code>RSBE01.gct</code>.</li>
             <li>Uses a Syringe-safe hook at <code>0x8002D644</code> (compatible with both offline P+ and Brawl Online <code>PPOnline.rel</code>) to auto-boot straight into a 2P Human 99-stock infinite-time Versus match on your chosen stage preset (default: low-variance Battlefield Duel 64 via ASL <code>0x4000</code>, with Training Greenscreen and HD tournament stages selectable).</li>
             <li>Issues a boot-ready <code>PADControlMotor(0..3, 1)</code> rumble pulse on match start for up to 600 frames (10s, matching Melee), stopping early cleanly as soon as the adapter begins sending inputs after 0.5s.</li>
-            <li>Zooms out the 3D match camera (<code>80 deg</code> vertical FOV via <code>gfCamera::setG3DCamera</code> / <code>setGX</code>) while keeping all real stage and fighter draw calls intact, and replaces the sky/perimeter with pure white (<code>X</code>) or pure black (<code>A</code>, polling all 4 GC ports) right before <code>GXCopyDisp</code> with zero colored bars - verified live at exact 0-frame parity with fighter JumpSquat (<code>0x0A</code>) on Brawl Online Dolphin and EmissaryRecomp.</li>
+            <li>Leaves the 3D match camera untouched (normal FOV, 100% authentic stage, fighter, lighting, and VFX GPU draw calls) and paints a single full-screen pure white (<code>X</code>) or pure black (<code>A</code>, polling all 4 GC ports) quad at the end of <code>renderNormal</code> (<code>0x800179B4</code>) after latching inputs synchronously at <code>ipPad::update</code> (<code>0x800176A4</code>) - verified live at exact 0-frame XFB parity with fighter JumpSquat (<code>0x0A</code>), Fox Frame-1 Shine, and Shield so you hold the sensor at dead-center (50%, 50%).</li>
           </ul>
         </div>
       </div>
@@ -1476,6 +1641,63 @@ async function apiPost(path, body) {
   return data;
 }
 
+async function apiDelete(path) {
+  const r = await fetch(path, {
+    method: "DELETE",
+    headers: { "X-CSRF-Token": CSRF_TOKEN },
+  });
+  const data = await r.json();
+  if (!r.ok) throw new Error(data.error || `HTTP ${r.status}`);
+  return data;
+}
+
+function fmtHz(hz) {
+  const v = num(hz, 60);
+  return Math.abs(v - Math.round(v)) < 0.01 ? String(Math.round(v)) : v.toFixed(2).replace(/0+$/, "").replace(/\.$/, "");
+}
+
+function maxSensitivityLevel(boardRevBcd) {
+  const rev = Math.trunc(num(boardRevBcd, 0));
+  if (rev <= 0) return 0;
+  if (rev < 513) return 1;
+  if (rev <= 769) return 4;
+  return 2;
+}
+
+function openTuningGuideModal() {
+  const m = document.getElementById("tuning-guide-modal");
+  if (m) m.style.display = "flex";
+}
+
+function closeTuningGuideModal() {
+  const m = document.getElementById("tuning-guide-modal");
+  if (m) m.style.display = "none";
+}
+
+function renderRunningEmulators(list) {
+  const banner = document.getElementById("emu-running-banner");
+  if (!banner) return;
+  const items = Array.isArray(list) ? list.filter(Boolean) : [];
+  if (!items.length || runJobInFlight) {
+    banner.style.display = "none";
+    banner.innerHTML = "";
+    return;
+  }
+  banner.style.display = "block";
+  banner.innerHTML =
+    `<strong>Running app detected:</strong> ${esc(items.join(", "))}. ` +
+    `Close any other Dolphin, EmissaryRecomp, or adapter manager window before starting a hardware lag test so it does not hold exclusive USB access to the Lossless Adapter. ` +
+    `<button type="button" class="btn btn-ghost" style="padding:2px 8px;font-size:11.5px;margin-left:6px;" onclick="refreshRunningEmulators()">Recheck</button>`;
+}
+
+async function refreshRunningEmulators() {
+  if (appStopped || runJobInFlight) return;
+  try {
+    const res = await apiGet("/api/running-emulators");
+    renderRunningEmulators(res.running_emulators || []);
+  } catch (_) {}
+}
+
 function switchView(name) {
   for (const v of ["setup", "bench", "results", "about"]) {
     document.getElementById("view-" + v).classList.toggle("active", v === name);
@@ -1485,6 +1707,7 @@ function switchView(name) {
     requestAnimationFrame(() => {
       drawWaveforms();
       drawHistogram();
+      drawPhaseSweep();
     });
   }
 }
@@ -1761,6 +1984,9 @@ async function initApp() {
         sd: em.sd_raw || "",
         online_user_dir: em.online_user_dir || "",
       };
+    }
+    if (appInfo && Array.isArray(appInfo.running_emulators)) {
+      renderRunningEmulators(appInfo.running_emulators);
     }
     populateStagePresets();
     // Configure Software Bench defaults from auto-detected installs + PresentMon status
@@ -2209,7 +2435,7 @@ async function startRun(isMock) {
     online_user_dir: isEm ? (pathDrafts.emissary_recomp.online_user_dir || "") : "",
     sd_raw: document.getElementById(isEm ? "in-em-sd" : "in-sd").value.trim(),
     crt_preset: crtPreset,
-    crt_reference_ms: Number.isFinite(parsedCrt) ? parsedCrt : 58.2,
+    crt_reference_ms: Number.isFinite(parsedCrt) ? parsedCrt : 67.2,
     auto_boot: document.getElementById("chk-autoboot").checked,
     auto_switch_mode: document.getElementById("chk-autoswitch").checked,
     use_variance_reduction: document.getElementById("chk-varred").checked,
@@ -2366,12 +2592,15 @@ async function refreshRuns() {
       const ovLine = ovKeys.length
         ? `<div class="hist-meta" style="color:var(--accent);">${esc(ovKeys.map(k => `${k}=${r.overrides_applied[k]}`).join(" "))}</div>`
         : "";
-      return `<button class="hist-item${sel}" data-filename="${esc(r.filename)}">
-        <div class="hist-ms">${gradePill}${fmt(r.average80_ms, 2)} ms${rbTag}${tag}</div>
-        ${ovLine}
-        <div class="hist-meta">${esc(r.filename)}</div>
-        <div class="hist-meta">n=${Math.trunc(num(r.nb_measures))} | ${fmt(r.polling_rate_hz, 0)} Hz</div>
-      </button>`;
+      return `<div class="hist-row">
+        <button class="hist-item${sel}" data-filename="${esc(r.filename)}">
+          <div class="hist-ms">${gradePill}${fmt(r.average80_ms, 2)} ms${rbTag}${tag}</div>
+          ${ovLine}
+          <div class="hist-meta">${esc(r.filename)}</div>
+          <div class="hist-meta">n=${Math.trunc(num(r.nb_measures))} | ${fmt(r.polling_rate_hz, 0)} Hz</div>
+        </button>
+        <button type="button" class="hist-del" data-delete-filename="${esc(r.filename)}" title="Delete saved run" aria-label="Delete saved run">x</button>
+      </div>`;
     }).join("");
   }
 
@@ -2391,6 +2620,27 @@ async function refreshRuns() {
 async function selectHistoryRun(filename) {
   await loadRun(filename);
   switchView("results");
+}
+
+async function deleteSavedRun(filename) {
+  if (!filename) return;
+  if (!confirm(`Delete saved run "${filename}" (and its HTML report)?`)) return;
+  try {
+    await apiDelete("/api/runs/" + encodeURIComponent(filename));
+    if (currentRunName === filename) {
+      currentRunName = "";
+      currentReport = null;
+      selectedCaptureRunIdx = null;
+    }
+    if (compareReport && document.getElementById("sel-compare").value === filename) {
+      compareReport = null;
+      document.getElementById("sel-compare").value = "";
+    }
+    await refreshRuns();
+    renderResults();
+  } catch (err) {
+    alert("Could not delete run: " + err.message);
+  }
 }
 
 async function loadRun(filename) {
@@ -2586,12 +2836,20 @@ function renderResults() {
     gVal.style.color = gc;
     gVal.textContent = sg.grade;
     document.getElementById("grade-summary").textContent = sg.summary || "";
+    const crtSumEl = document.getElementById("grade-crt-summary");
+    if (crtSumEl) {
+      crtSumEl.textContent = sg.analog_crt_summary || "";
+      crtSumEl.style.display = sg.analog_crt_summary ? "block" : "none";
+    }
     const recDelta = num(sg.delta_at_recommended_delay_ms);
     const recSign = recDelta >= 0 ? "+" : "";
     const engMs = num(sg.engine_pipeline_ms, 0);
-    const engPart = engMs > 0.05 ? ` | Brawl/P+ Engine: +${engMs.toFixed(2)} ms` : "";
+    const engPart = engMs > 0.05 ? ` | Project+ EFB Pipeline: +${engMs.toFixed(2)} ms` : "";
+    const analogPart = Number.isFinite(Number(sg.analog_crt_delay_frames))
+      ? ` | Analog CRT Delay: ${fmt(sg.analog_crt_delay_frames, 2)}f`
+      : "";
     document.getElementById("grade-sub").textContent =
-      `System 0f Score: ${fmt(sg.base_0f_ms, 2)} ms${engPart} | Recommended CRT-Matching Delay: ${Math.trunc(num(sg.recommended_crt_delay_frames))}f ` +
+      `System 0f Score: ${fmt(sg.base_0f_ms, 2)} ms${engPart}${analogPart} | Recommended: ${Math.trunc(num(sg.recommended_crt_delay_frames))}f ` +
       `(${fmt(sg.projected_at_recommended_delay_ms, 1)} ms, ${recSign}${recDelta.toFixed(1)} ms vs ${fmt(sg.crt_reference_ms, 1)} ms CRT)`;
     const tips = Array.isArray(sg.tuning_tips) ? sg.tuning_tips : [];
     const tipsEl = document.getElementById("grade-tips");
@@ -2612,7 +2870,7 @@ function renderResults() {
     `Median ${fmt(p.median_ms, 2)} ms | 10%-90%: ${fmt(p.quantile10_ms, 1)} to ${fmt(p.quantile90_ms, 1)} ms`;
 
   // KPI 2: vs CRT
-  const crtMs = num(currentReport.crt_reference_ms, 67.0);
+  const crtMs = num(currentReport.crt_reference_ms, 67.2);
   const deltaCrt = avg80 - crtMs;
   const headroomFrames = (crtMs - avg80) / FRAME_MS;
   const kpiCrt = document.getElementById("kpi-crt");
@@ -2639,16 +2897,19 @@ function renderResults() {
     const unattr = num(bd.unattributed_system_ms);
     kpiUn.className = "kpi-val " + (unattr < 1.0 || unattr >= 10.0 ? "warn" : "good");
     kpiUn.innerHTML = `${unattr >= 0 ? "+" : ""}${unattr.toFixed(2)} ms${bdB ? deltaHtml(unattr, bdB.unattributed_system_ms) : ""}`;
-    const dyn = currentReport.capture && currentReport.capture.dynamic_data;
+    const capObj = currentReport.capture;
+    const dynList = capObj && Array.isArray(capObj.dynamic_data_by_run) ? capObj.dynamic_data_by_run : [];
+    const dyn = dynList[activeRunIdx] || (capObj && capObj.dynamic_data);
+    const boardRev = capObj && capObj.static_data ? capObj.static_data.board_revision_bcd : 0;
+    const maxSens = maxSensitivityLevel(boardRev);
     const ppm = dyn && Number.isFinite(Number(dyn.milli_per_sof)) && Number(dyn.milli_per_sof) > 0
       ? Math.round((Number(dyn.milli_per_sof) - 1.0) * 1000000)
       : null;
     const ppmStr = ppm !== null ? ` | ${ppm >= 0 ? "+" : ""}${ppm} ppm` : "";
-    const sensStr = dyn && Number.isFinite(Number(dyn.photo_config_id))
-      ? ` | Sens ${Math.trunc(Number(dyn.photo_config_id)) + 1}`
-      : "";
+    const sensVal = dyn && Number.isFinite(Number(dyn.photo_config_id)) ? Math.trunc(Number(dyn.photo_config_id)) + 1 : null;
+    const sensStr = sensVal !== null ? ` | Sens ${sensVal}${maxSens > 0 ? "/" + maxSens : ""}` : "";
     document.getElementById("kpi-unattr-sub").textContent =
-      `Refresh ${Math.trunc(num(bd.refresh_hz, 60))} Hz | Poll ${fmt(bd.polling_rate_hz, 0)} Hz${sensStr}${ppmStr}`;
+      `Refresh ${fmtHz(bd.refresh_hz)} Hz | Poll ${fmt(bd.polling_rate_hz, 0)} Hz${sensStr}${ppmStr}`;
   } else {
     kpiUn.className = "kpi-val";
     kpiUn.textContent = "n/a";
@@ -2689,7 +2950,7 @@ function renderResults() {
 
   // Breakdown stacked bar + table
   if (bd) {
-    const hz = Math.trunc(num(bd.refresh_hz, 60));
+    const hzStr = fmtHz(bd.refresh_hz);
     const pollHz = fmt(bd.polling_rate_hz, 0);
     const unattr = num(bd.unattributed_system_ms);
     const parts = [
@@ -2698,16 +2959,16 @@ function renderResults() {
     if (num(bd.engine_pipeline_ms) > 0.05) {
       const ef = Math.trunc(num(bd.engine_pipeline_frames, Math.round(num(bd.engine_pipeline_ms) / FRAME_MS)));
       parts.push({
-        label: `Brawl / P+ Engine (${ef}f)`,
+        label: `Project+ EFB Pipeline (${ef}f)`,
         ms: num(bd.engine_pipeline_ms),
         color: "#2dd4bf",
-        desc: ef === 2
-          ? "update -> VIWaitForRetrace -> render -> next-field GXCopyDisp (2f offline)"
-          : "render -> next-field GXCopyDisp (1f w/ LoopTop pacing)",
+        desc: ef === 1
+          ? "render(F) -> next-pass GXCopyDisp(F) EFB boundary (1f host frame)"
+          : "async pad-thread + EFB render pipeline (2f)",
       });
     }
     parts.push(
-      { label: `Scanout (${hz} Hz)`, ms: num(bd.display_scanout_ms), color: "#818cf8", desc: `Vertical center scanout (500 / ${hz} Hz)` },
+      { label: `Scanout (${hzStr} Hz)`, ms: num(bd.display_scanout_ms), color: "#818cf8", desc: `Vertical center scanout (500 / ${hzStr} Hz)` },
       { label: "Pixel Response", ms: num(bd.pixel_response_ms), color: "#34d399", desc: "Estimated 0% to 80% luminance transition" },
       { label: `USB Poll (${pollHz} Hz)`, ms: num(bd.usb_polling_ms), color: "#f59e0b", desc: `500 / ${pollHz} Hz` },
       { label: "GCC Wire", ms: num(bd.gcc_controller_ms), color: "#94a3b8", desc: "GameCube controller wire overhead" }
@@ -2789,9 +3050,9 @@ function renderResults() {
       document.getElementById("proj-title").textContent =
         "Brawl Online Effective Latency Projections (Gprb::Session)";
       document.getElementById("proj-desc").innerHTML =
-        "Brawl Online runs 0f added delay offline. Online GameCube matches enable host-decoded input (saving up to 1f vs Brawl's offline async pad queue), add GekkoNet local input delay by ping/profile, and optionally hold presentation by 0 to 8 ms when <code>RollbackPresentPacing = True</code>.";
+        "Offline Project+ 3.2.1 on Dolphin (ImmediateXFB + Rush) and EmissaryRecomp (v0.7.7+ Relatch) runs at 1 host engine frame (16.683 ms). Online GC matches with Host Decode add +D frames directly (Delay D = offline + D * 16.683 ms), plus optional 0 to 8 ms adaptive present pacing when <code>RollbackPresentPacing = True</code>.";
       document.getElementById("proj-thead").innerHTML =
-        '<th>Scenario</th><th class="num">Delay</th><th class="num">Est. w/ Host Decode</th><th class="num">Conservative (+D Raw)</th><th>Present Pacing</th><th class="num">vs CRT Ref</th><th>Notes</th>';
+        '<th>Scenario</th><th class="num">Delay</th><th class="num">Est. w/ Host Decode</th><th class="num">No Host Decode (+(D+1)f)</th><th>Present Pacing</th><th class="num">vs CRT Ref</th><th>Notes</th>';
       document.getElementById("proj-tbody").innerHTML = projs.map(r => {
         const vsCrt = num(r.vs_crt_delta_ms);
         return `<tr>
@@ -2809,9 +3070,54 @@ function renderResults() {
     projPanel.style.display = "none";
   }
 
+  // Populate Waveform trace selector with measure indices if available
+  const wfSel = document.getElementById("wf-trace-sel");
+  if (wfSel) {
+    const cap = currentReport.capture;
+    const rawWfs = (Array.isArray(currentReport.waveforms_nits) && currentReport.waveforms_nits.length)
+      ? currentReport.waveforms_nits
+      : ((cap && Array.isArray(cap.waveforms)) ? cap.waveforms : []);
+    const mIndices = (cap && Array.isArray(cap.waveform_measure_indices)) ? cap.waveform_measure_indices : [];
+    const opts = ['<option value="all">All Traces</option>'];
+    rawWfs.slice(0, 4).forEach((s, idx) => {
+      if (Array.isArray(s) && s.length >= 2) {
+        const mLabel = Number.isFinite(Number(mIndices[idx])) ? ` (M#${Math.trunc(Number(mIndices[idx]))})` : "";
+        opts.push(`<option value="${idx}">Trace ${idx + 1}${mLabel}</option>`);
+      }
+    });
+    wfSel.innerHTML = opts.join("");
+    wfSel.value = "all";
+  }
+
+  // Collapsible Adapter Firmware Debug Logs
+  const dbgPanel = document.getElementById("debug-logs-panel");
+  if (dbgPanel) {
+    const cap = currentReport.capture;
+    const c0 = (cap && Array.isArray(cap.core0_logs)) ? cap.core0_logs : [];
+    const c1 = (cap && Array.isArray(cap.core1_logs)) ? cap.core1_logs : [];
+    if (c0.length || c1.length) {
+      dbgPanel.style.display = "block";
+      document.getElementById("debug-logs-count").textContent = `(Core 0: ${c0.length} | Core 1: ${c1.length})`;
+      const fmtLog = e => {
+        const ts = Number.isFinite(Number(e.timestamp_us))
+          ? `${(Number(e.timestamp_us) / 1000.0).toFixed(3)} ms`
+          : `${num(e.timestamp_ms, 0)} ms`;
+        const desc = e.description || `Log#${e.log_id}`;
+        const args = Array.isArray(e.args) && e.args.length ? ` [${e.args.join(", ")}]` : "";
+        return `[${ts}] (${e.log_id}) ${desc}${args}`;
+      };
+      document.getElementById("debug-logs-c0").textContent = c0.length ? c0.map(fmtLog).join("\n") : "(none)";
+      document.getElementById("debug-logs-c1").textContent = c1.length ? c1.map(fmtLog).join("\n") : "(none)";
+    } else {
+      dbgPanel.style.display = "none";
+    }
+  }
+
+  preparePhaseSweep();
   requestAnimationFrame(() => {
     drawWaveforms();
     drawHistogram();
+    drawPhaseSweep();
   });
 }
 
@@ -2918,8 +3224,14 @@ function drawWaveforms(hoverX) {
     ctx.fillText(((i / 5) * maxMs).toFixed(0) + "ms", x, h - 10);
   }
 
+  const wfSel = document.getElementById("wf-trace-sel");
+  const selVal = wfSel ? wfSel.value : "all";
+  const visiblePairs = nonEmpty.slice(0, 4).map((s, idx) => ({ s, idx }))
+    .filter(item => selVal === "all" || String(item.idx) === selVal);
+  const drawn = visiblePairs.length ? visiblePairs : nonEmpty.slice(0, 4).map((s, idx) => ({ s, idx }));
+
   // Traces
-  nonEmpty.slice(0, 4).forEach((s, idx) => {
+  drawn.forEach(({ s, idx }) => {
     ctx.strokeStyle = TRACE_COLORS[idx % TRACE_COLORS.length];
     ctx.lineWidth = 2;
     ctx.beginPath();
@@ -2932,6 +3244,58 @@ function drawWaveforms(hoverX) {
     ctx.stroke();
   });
 
+  // Interactive 10% / 60% / 80% / 90% L-shaped threshold crosshairs on first visible trace
+  const refSeries = drawn[0] ? drawn[0].s : null;
+  const crossNotes = [];
+  if (refSeries && refSeries.length >= 2) {
+    let sMin = Infinity, sMax = -Infinity;
+    for (let i = 0; i < refSeries.length; i++) {
+      const v = num(refSeries[i], 0);
+      if (v < sMin) sMin = v;
+      if (v > sMax) sMax = v;
+    }
+    const threshSpecs = [
+      { id: "chk-wf-10", pct: 10, color: "#4ade80" },
+      { id: "chk-wf-60", pct: 60, color: "#fbbf24" },
+      { id: "chk-wf-80", pct: 80, color: "#f87171" },
+      { id: "chk-wf-90", pct: 90, color: "#c084fc" },
+    ];
+    for (const sp of threshSpecs) {
+      const chk = document.getElementById(sp.id);
+      if (!chk || !chk.checked) continue;
+      const target = sMin + (sMax - sMin) * (sp.pct / 100.0);
+      let idxCross = -1;
+      for (let i = 0; i < refSeries.length; i++) {
+        if (num(refSeries[i], 0) >= target) { idxCross = i; break; }
+      }
+      if (idxCross <= 0) continue;
+      const vPrev = num(refSeries[idxCross - 1], 0);
+      const vCur = num(refSeries[idxCross], 0);
+      const frac = Math.abs(vCur - vPrev) > 1e-9 ? (target - vPrev) / (vCur - vPrev) : 0;
+      const tCrossMs = ((idxCross - 1) + Math.max(0, Math.min(1, frac))) * tickMs;
+      const cx = pad.l + (tCrossMs / maxMs) * pw;
+      const cy = pad.t + ph - ((target - vmin) / vspan) * ph;
+      ctx.save();
+      ctx.strokeStyle = sp.color;
+      ctx.lineWidth = 1.25;
+      ctx.setLineDash([4, 3]);
+      ctx.beginPath();
+      ctx.moveTo(pad.l, cy);
+      ctx.lineTo(cx, cy);
+      ctx.lineTo(cx, pad.t + ph);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = sp.color;
+      ctx.font = "10.5px Consolas, monospace";
+      ctx.textAlign = "left";
+      ctx.fillText(`${sp.pct}% (${tCrossMs.toFixed(1)}ms)`, Math.min(cx + 4, w - pad.r - 78), Math.max(pad.t + 11, cy - 4));
+      ctx.restore();
+      crossNotes.push(`${sp.pct}%: ${tCrossMs.toFixed(1)}ms`);
+    }
+  }
+  const crossEl = document.getElementById("wf-cross-summary");
+  if (crossEl) crossEl.textContent = crossNotes.length ? `| ${crossNotes.join("  ")}` : "";
+
   // Hover crosshair
   if (typeof hoverX === "number" && hoverX >= pad.l && hoverX <= w - pad.r) {
     const idx = Math.round(((hoverX - pad.l) / pw) * (maxLen - 1));
@@ -2939,11 +3303,243 @@ function drawWaveforms(hoverX) {
     ctx.setLineDash([3, 3]);
     ctx.beginPath(); ctx.moveTo(hoverX, pad.t); ctx.lineTo(hoverX, pad.t + ph); ctx.stroke();
     ctx.setLineDash([]);
-    const vals = nonEmpty.slice(0, 4).map((s, k) => `T${k + 1}=${num(s[Math.min(idx, s.length - 1)], 0).toFixed(1)}`);
+    const vals = drawn.map(({ s, idx: k }) => `T${k + 1}=${num(s[Math.min(idx, s.length - 1)], 0).toFixed(1)}`);
     document.getElementById("wf-readout").textContent =
       `t = ${(idx * tickMs).toFixed(1)} ms | ${vals.join("  ")} (${unit})`;
   } else {
     document.getElementById("wf-readout").textContent = defaultReadout;
+  }
+}
+
+let phaseSweepCtx = null;
+
+function psRev16(x) {
+  let r = 0;
+  let v = x & 0xFFFF;
+  for (let b = 0; b < 16; b++) {
+    r = (r << 1) | (v & 1);
+    v >>= 1;
+  }
+  return r;
+}
+
+function psNegMod(a, n) {
+  let r = a % n;
+  r = (r - n) % n;
+  return r;
+}
+
+function psL05(arr) {
+  if (arr.length < 2) return 0;
+  const mean = arr.reduce((a, b) => a + b, 0) / arr.length;
+  const s = arr.reduce((a, v) => a + Math.sqrt(Math.abs(v - mean)), 0) / arr.length;
+  return s * s;
+}
+
+function preparePhaseSweep() {
+  const panel = document.getElementById("phase-sweep-panel");
+  if (!panel || !currentReport || !currentReport.capture) {
+    phaseSweepCtx = null;
+    if (panel) panel.style.display = "none";
+    return;
+  }
+  const cap = currentReport.capture;
+  const pidx = getSelectedRunIndex(currentReport);
+  const run = Array.isArray(cap.runs) && cap.runs[pidx];
+  const rawTicks = Array.isArray(cap.measures_by_run) && cap.measures_by_run[pidx];
+  if (!run || !Array.isArray(rawTicks) || rawTicks.length < 2) {
+    phaseSweepCtx = null;
+    panel.style.display = "none";
+    return;
+  }
+  const rawUs = num(run.microseconds_between_adc_reads, 100);
+  const tickMs = (rawUs > 0 ? rawUs : 100) / 1000.0;
+  const expectedCount = Math.trunc(num(run.end_index, 0)) - Math.trunc(num(run.start_index, 0));
+  const count = (expectedCount > 0 && rawTicks.length >= expectedCount) ? expectedCount : rawTicks.length;
+  if (count < 2) {
+    phaseSweepCtx = null;
+    panel.style.display = "none";
+    return;
+  }
+  const actualMs = [];
+  for (let i = 0; i < count; i++) actualMs.push(num(rawTicks[i], 0) * tickMs);
+  const periodUs = Math.round(FRAME_MS * 1000);
+  const negPhases = [];
+  for (let i = 0; i < count; i++) {
+    const ph = Math.floor((psRev16(i) * periodUs) / 65536) / 1000.0;
+    negPhases.push(psNegMod(ph, FRAME_MS));
+  }
+  const iterUs = num(run.total_length_of_a_steady_state_iteration_in_us, 0);
+  const xPer = iterUs > 0 ? (iterUs / 1000000.0) : 0.6;
+  const timesS = [];
+  for (let i = 0; i < count; i++) timesS.push(i * xPer);
+
+  const dynList = Array.isArray(cap.dynamic_data_by_run) ? cap.dynamic_data_by_run : [];
+  const dyn = dynList[pidx] || cap.dynamic_data;
+  const sof = dyn && Number.isFinite(Number(dyn.milli_per_sof)) && Number(dyn.milli_per_sof) > 0
+    ? Number(dyn.milli_per_sof)
+    : 1.0;
+  const basePpm = -(sof - 1.0) * 1000000.0;
+  const origAvg = actualMs.reduce((a, b) => a + b, 0) / count;
+
+  phaseSweepCtx = { count, actualMs, negPhases, timesS, xPer, basePpm, origAvg };
+  panel.style.display = "block";
+  const driftSlider = document.getElementById("ps-drift-slider");
+  if (driftSlider) driftSlider.value = "0";
+  autoFitPhaseSweep(false);
+}
+
+function evalPhaseSweep(dl, driftPpm) {
+  const { count, actualMs, negPhases, xPer, basePpm } = phaseSweepCtx;
+  const proj = new Array(count);
+  const off = new Array(count);
+  const exp = new Array(count);
+  let sumProj = 0;
+  for (let i = 0; i < count; i++) {
+    const o = psNegMod(negPhases[i] - dl + ((basePpm + driftPpm) / 1000.0) * i * xPer, FRAME_MS);
+    off[i] = o;
+    const pv = actualMs[i] + o + FRAME_MS / 2.0;
+    proj[i] = pv;
+    sumProj += pv;
+  }
+  const avgProj = sumProj / count;
+  for (let i = 0; i < count; i++) {
+    exp[i] = avgProj - off[i] - FRAME_MS / 2.0;
+  }
+  return { proj, off, exp, avgProj };
+}
+
+function autoFitPhaseSweep(shouldDraw = true) {
+  if (!phaseSweepCtx) return;
+  const drift = parseFloat(document.getElementById("ps-drift-slider").value) || 0;
+  let bestErr = Infinity, bestDl = 0, bestAvgDiff = Infinity;
+  for (let k = 0; k <= 100; k++) {
+    const cand = (FRAME_MS * k) / 100.0;
+    const r = evalPhaseSweep(cand, drift);
+    const e = psL05(r.proj);
+    const avgDiff = Math.abs(r.avgProj - phaseSweepCtx.origAvg);
+    if (e < bestErr - 1e-9 || (Math.abs(e - bestErr) <= 1e-9 && avgDiff < bestAvgDiff)) {
+      bestErr = e;
+      bestDl = cand;
+      bestAvgDiff = avgDiff;
+    }
+  }
+  const sl = document.getElementById("ps-dl-slider");
+  if (sl) sl.value = bestDl.toFixed(4);
+  if (shouldDraw) drawPhaseSweep();
+}
+
+function setupPsCanvas(id, fixedH) {
+  const canvas = document.getElementById(id);
+  if (!canvas) return null;
+  const dpr = window.devicePixelRatio || 1;
+  const rect = canvas.getBoundingClientRect();
+  const w = Math.max(180, Math.round(rect.width));
+  const h = fixedH;
+  canvas.width = Math.round(w * dpr);
+  canvas.height = Math.round(h * dpr);
+  const ctx = canvas.getContext("2d");
+  ctx.setTransform(canvas.width / w, 0, 0, canvas.height / h, 0, 0);
+  return { ctx, w, h };
+}
+
+function drawPsAxes(ctx, w, h, xMax, yMin, yMax) {
+  ctx.clearRect(0, 0, w, h);
+  const pL = 52, pR = 14, pT = 10, pB = 22;
+  const pw = Math.max(20, w - pL - pR);
+  const ph = Math.max(20, h - pT - pB);
+  ctx.strokeStyle = "#1e2c42";
+  ctx.lineWidth = 1;
+  ctx.fillStyle = "#8ea1bc";
+  ctx.font = "10.5px Consolas, monospace";
+  for (let g = 0; g <= 4; g++) {
+    const y = pT + (ph * g) / 4;
+    const val = yMax - ((yMax - yMin) * g) / 4;
+    ctx.beginPath(); ctx.moveTo(pL, y); ctx.lineTo(w - pR, y); ctx.stroke();
+    ctx.textAlign = "right";
+    ctx.fillText(val.toFixed(1), pL - 6, y + 3.5);
+  }
+  for (let g = 0; g <= 5; g++) {
+    const x = pL + (pw * g) / 5;
+    const t = (xMax * g) / 5;
+    ctx.textAlign = "center";
+    ctx.fillText(t.toFixed(1) + "s", x, h - 6);
+  }
+  return {
+    sx: t => pL + (t / Math.max(xMax, 1e-6)) * pw,
+    sy: v => pT + ph - ((v - yMin) / Math.max(yMax - yMin, 1e-6)) * ph,
+    pL, pR, pT, pw, ph,
+  };
+}
+
+function drawPhaseSweep() {
+  if (!phaseSweepCtx) return;
+  const dl = parseFloat(document.getElementById("ps-dl-slider").value) || 0;
+  const drift = parseFloat(document.getElementById("ps-drift-slider").value) || 0;
+  document.getElementById("ps-dl-val").textContent = `${dl.toFixed(2)} ms`;
+  document.getElementById("ps-drift-val").textContent = `${drift >= 0 ? "+" : ""}${Math.round(drift)} ppm`;
+
+  const res = evalPhaseSweep(dl, drift);
+  const err = psL05(res.proj);
+  const sorted = [...res.proj].sort((a, b) => a - b);
+  const med = sorted[Math.floor(sorted.length * 0.5)];
+  const q10 = sorted[Math.floor(sorted.length * 0.1)];
+  const q90 = sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.9))];
+  const spr = Math.max(0, q90 - q10);
+  document.getElementById("ps-stats").textContent =
+    `L0.5 Err: ${err.toFixed(3)} | Unwrapped 10-90%: ${spr.toFixed(2)} ms | Median: ${med.toFixed(2)} ms | Base Crystal: ${phaseSweepCtx.basePpm >= 0 ? "+" : ""}${Math.round(phaseSweepCtx.basePpm)} ppm`;
+
+  const { count, actualMs, timesS } = phaseSweepCtx;
+  const xMax = timesS[count - 1] || 1;
+
+  // Chart 1: Actual vs Constant+Phase Model + Residuals
+  const c1 = setupPsCanvas("canvas-ps-1", 155);
+  if (c1) {
+    const y1Min = Math.min(...actualMs, ...res.exp) - 2;
+    const y1Max = Math.max(...actualMs, ...res.exp) + 2;
+    const g1 = drawPsAxes(c1.ctx, c1.w, c1.h, xMax, y1Min, y1Max);
+    c1.ctx.strokeStyle = "rgba(248, 113, 113, 0.45)";
+    c1.ctx.lineWidth = 1;
+    for (let i = 0; i < count; i++) {
+      const x = g1.sx(timesS[i]);
+      c1.ctx.beginPath(); c1.ctx.moveTo(x, g1.sy(actualMs[i])); c1.ctx.lineTo(x, g1.sy(res.exp[i])); c1.ctx.stroke();
+    }
+    c1.ctx.fillStyle = "#38bdf8";
+    for (let i = 0; i < count; i++) { c1.ctx.beginPath(); c1.ctx.arc(g1.sx(timesS[i]), g1.sy(actualMs[i]), 2.4, 0, Math.PI * 2); c1.ctx.fill(); }
+    c1.ctx.fillStyle = "#4ade80";
+    for (let i = 0; i < count; i++) { c1.ctx.beginPath(); c1.ctx.arc(g1.sx(timesS[i]), g1.sy(res.exp[i]), 1.9, 0, Math.PI * 2); c1.ctx.fill(); }
+  }
+
+  // Chart 2: Phase-Corrected Implied Latency + Median +/- 16.683 ms Frame-Skip Bands
+  const c2 = setupPsCanvas("canvas-ps-2", 155);
+  if (c2) {
+    const y2Min = Math.min(med - FRAME_MS - 2, ...res.proj) - 1;
+    const y2Max = Math.max(med + FRAME_MS + 2, ...res.proj) + 1;
+    const g2 = drawPsAxes(c2.ctx, c2.w, c2.h, xMax, y2Min, y2Max);
+    const drawBand = (val, col) => {
+      c2.ctx.save();
+      c2.ctx.setLineDash([6, 4]);
+      c2.ctx.strokeStyle = col;
+      c2.ctx.lineWidth = 1.4;
+      c2.ctx.beginPath();
+      c2.ctx.moveTo(g2.pL, g2.sy(val));
+      c2.ctx.lineTo(c2.w - g2.pR, g2.sy(val));
+      c2.ctx.stroke();
+      c2.ctx.restore();
+    };
+    drawBand(med, "#4ade80");
+    drawBand(med + FRAME_MS, "rgba(248, 113, 113, 0.78)");
+    drawBand(med - FRAME_MS, "rgba(248, 113, 113, 0.78)");
+    c2.ctx.fillStyle = "#a78bfa";
+    for (let i = 0; i < count; i++) { c2.ctx.beginPath(); c2.ctx.arc(g2.sx(timesS[i]), g2.sy(res.proj[i]), 2.4, 0, Math.PI * 2); c2.ctx.fill(); }
+  }
+
+  // Chart 3: Phase Offset (-16.683..0 ms)
+  const c3 = setupPsCanvas("canvas-ps-3", 100);
+  if (c3) {
+    const g3 = drawPsAxes(c3.ctx, c3.w, c3.h, xMax, -FRAME_MS, 0);
+    c3.ctx.fillStyle = "#fbbf24";
+    for (let i = 0; i < count; i++) { c3.ctx.beginPath(); c3.ctx.arc(g3.sx(timesS[i]), g3.sy(res.off[i]), 2.1, 0, Math.PI * 2); c3.ctx.fill(); }
   }
 }
 
@@ -3063,6 +3659,7 @@ function startHeartbeat() {
   heartbeatTimer = setInterval(() => {
     if (appStopped) return;
     apiPost("/api/heartbeat", {}).catch(() => {});
+    if (!runJobInFlight) refreshRunningEmulators();
   }, 5000);
 }
 
@@ -3081,10 +3678,20 @@ async function quitApp() {
 
 document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("history-list").addEventListener("click", ev => {
+    const delBtn = ev.target.closest("button.hist-del[data-delete-filename]");
+    if (delBtn && delBtn.dataset.deleteFilename) {
+      ev.stopPropagation();
+      deleteSavedRun(delBtn.dataset.deleteFilename);
+      return;
+    }
     const btn = ev.target.closest("button.hist-item[data-filename]");
     if (btn && btn.dataset.filename) {
       selectHistoryRun(btn.dataset.filename);
     }
+  });
+
+  document.addEventListener("keydown", ev => {
+    if (ev.key === "Escape") closeTuningGuideModal();
   });
 
   const wf = document.getElementById("canvas-waveform");
@@ -3095,7 +3702,7 @@ document.addEventListener("DOMContentLoaded", () => {
   wf.addEventListener("mouseleave", () => drawWaveforms());
 
   window.addEventListener("resize", () => {
-    if (currentReport) { drawWaveforms(); drawHistogram(); }
+    if (currentReport) { drawWaveforms(); drawHistogram(); drawPhaseSweep(); }
   });
 
   document.addEventListener("visibilitychange", () => {

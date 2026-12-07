@@ -26,6 +26,7 @@ from typing import Any, Callable
 
 from . import __version__
 from .analysis import (
+    BRAWL_NO_HOST_DECODE_ENGINE_FRAMES,
     BRAWL_OFFLINE_ENGINE_FRAMES,
     BRAWL_ONLINE_ENGINE_FRAMES,
     DEFAULT_CRT_REFERENCE_LABEL,
@@ -56,9 +57,11 @@ from .config_audit import (
     _strip_toml_comment,
     audit_dolphin_setup,
     audit_emissary_setup,
+    brawl_online_delay_for_ping,
     detect_brawl_online_install,
     detect_brawlback_install,
     detect_emissary_recomp_install,
+    detect_running_emulators,
     normalize_brawlback_backend,
     parse_ini,
     read_brawlback_client_settings,
@@ -856,6 +859,11 @@ def prepare_isolated_user_dir(
             "WiiSDCardEnableFolderSync": "False",
             "WiiSDCardAllowWrites": "False",
             "EmulationSpeed": "1.0",
+            "SlotA": "255",
+            "Volume": "0",
+        },
+        "DSP": {
+            "Volume": "0",
         },
     }
     if eff_gfx:
@@ -868,21 +876,20 @@ def prepare_isolated_user_dir(
             disp_sec["RenderToMain"] = "False"
         dolphin_updates["Display"] = disp_sec
     if overrides is not None:
-        if allow_brawl_online_keys:
-            if overrides.rush_frame_presentation is not None:
-                dolphin_updates["Core"]["RushFramePresentation"] = (
-                    "True" if overrides.rush_frame_presentation else "False"
-                )
-            if overrides.smooth_early_presentation is not None:
-                dolphin_updates["Core"]["SmoothEarlyPresentation"] = (
-                    "True" if overrides.smooth_early_presentation else "False"
-                )
-            if overrides.rollback_present_pacing is not None:
-                dolphin_updates["Core"]["RollbackPresentPacing"] = (
-                    "True" if overrides.rollback_present_pacing else "False"
-                )
+        if overrides.rush_frame_presentation is not None:
+            dolphin_updates["Core"]["RushFramePresentation"] = (
+                "True" if overrides.rush_frame_presentation else "False"
+            )
+        if overrides.smooth_early_presentation is not None:
+            dolphin_updates["Core"]["SmoothEarlyPresentation"] = (
+                "True" if overrides.smooth_early_presentation else "False"
+            )
+        if allow_brawl_online_keys and overrides.rollback_present_pacing is not None:
+            dolphin_updates["Core"]["RollbackPresentPacing"] = (
+                "True" if overrides.rollback_present_pacing else "False"
+            )
         if overrides.audio_backend is not None:
-            dolphin_updates["DSP"] = {"Backend": overrides.audio_backend}
+            dolphin_updates["DSP"]["Backend"] = overrides.audio_backend
     if use_real_adapter:
         dolphin_updates["Core"].update(
             {
@@ -1348,16 +1355,17 @@ def build_report_from_capture(
     if engine_pipeline_frames is not None:
         eff_engine_frames = max(0, min(10, int(engine_pipeline_frames)))
     elif eff_kind in ("brawl_online", "brawlback", "emissary_recomp", "project_plus"):
-        if rb_effective and not is_brawlback_target and host_decode_active:
-            # Brawl Online LoopTop pacing + HostDecode: 1f GXCopyDisp + D delay frames
-            eff_engine_frames = BRAWL_ONLINE_ENGINE_FRAMES
+        if rb_effective and not is_brawlback_target and not host_decode_active:
+            # Active Brawl Online rollback WITHOUT Host Decode falls back to async pad thread (+1f)
+            eff_engine_frames = BRAWL_NO_HOST_DECODE_ENGINE_FRAMES
         else:
-            # Offline P+ 3.2.1 (or Brawlback / no-host-decode): 2f Brawl engine pipeline
+            # Offline Dolphin (ImmediateXFB+Rush), EmissaryRecomp v0.7.7+ (Relatch),
+            # Brawlback, and Brawl Online w/ Host Decode all share 1 host EFB frame (16.683 ms).
             eff_engine_frames = BRAWL_OFFLINE_ENGINE_FRAMES
     else:
         eff_engine_frames = 0
 
-    refresh_hz = audit.primary_refresh_hz if audit is not None else 60
+    refresh_hz = audit.primary_refresh_hz if audit is not None else 60.0
     breakdown = (
         compute_breakdown(
             primary,
@@ -1390,11 +1398,26 @@ def build_report_from_capture(
         else (audit.rollback_present_pacing if audit else True)
     )
 
+    if rb_effective:
+        cfg_online_delay = measured_rb_delay
+    elif is_brawlback_target and audit is not None:
+        cfg_online_delay = (
+            max(0, int(audit.brawlback_override_delay))
+            if audit.brawlback_override_enabled
+            else 1
+        )
+    elif audit is not None and eff_kind in ("brawl_online", "emissary_recomp"):
+        cfg_online_delay = brawl_online_delay_for_ping(audit.online_input_delay, 40.0)
+    else:
+        cfg_online_delay = 2
+
     setup_grade = (
         compute_setup_grade(
             primary,
             crt_reference_ms=crt_reference_ms,
+            crt_reference_label=crt_reference_label,
             measured_delay_frames=measured_rb_delay,
+            configured_online_delay_frames=cfg_online_delay,
             host_decode_active=host_decode_active,
             engine_pipeline_frames=eff_engine_frames,
             refresh_hz=refresh_hz,
@@ -1409,11 +1432,11 @@ def build_report_from_capture(
     )
 
     if primary is not None and include_online_projections:
-        # Normalize projection base back to equivalent offline 0f latency if this run
-        # already had verified active rollback delay (and host-decode -1f on Brawl Online).
+        # Normalize projection base back to equivalent offline 1f EFB latency if this run
+        # already had verified active rollback delay.
         proj_base_ms = primary.average80_ms - (measured_rb_delay * FRAME_MS)
-        if host_decode_active:
-            proj_base_ms += FRAME_MS
+        if rb_effective and not is_brawlback_target and not host_decode_active:
+            proj_base_ms -= FRAME_MS
         if is_brawlback_target:
             projections = build_brawlback_projections(
                 proj_base_ms,
@@ -1935,6 +1958,14 @@ def run_lag_test(
     present_telemetry: PresentTelemetrySummary | None = None
     try:
         try:
+            if not opts.mock_adapter:
+                running = detect_running_emulators()
+                if running:
+                    log(
+                        "Warning: Detected running app(s) that may hold the Lossless Adapter USB interface: "
+                        + ", ".join(running)
+                        + ". Close them if USB connection fails."
+                    )
             ensure_fn = getattr(adapter, "ensure_lag_test_mode", None)
             if opts.auto_switch_mode and not opts.mock_adapter and callable(ensure_fn):
                 log("Step 2/4: Checking Lossless Adapter mode (auto-switching into stock Slippi Lag Test mode if needed)...")
@@ -1976,11 +2007,11 @@ def run_lag_test(
                 )
                 log(
                     f"Step 3/4: Launching {emu_name}.{rb_note}\n"
-                    f"  1. Wait {boot_hint} for the zoomed-out stage on a pure white background, then ~6s for\n"
-                    "     the adapter's boot-rumble setup macro (background toggles black/white slowly during\n"
-                    "     setup, then settles on steady white and the adapter LED turns solid WHITE).\n"
-                    "  2. Hold the back of the adapter (photodiode hole) flat against the pure white area\n"
-                    "     next to or above the zoomed-out stage at vertical center (50% height).\n"
+                    f"  1. Wait {boot_hint} for the pure white full-screen match, then ~6s for the adapter's\n"
+                    "     boot-rumble setup sequence (screen toggles black/white briefly during setup, then\n"
+                    "     settles on steady pure white and the adapter LED turns solid WHITE).\n"
+                    "  2. Hold the back of the adapter (photodiode hole) flat against the vertical center\n"
+                    "     (50%, 50%) of your monitor with minimal ambient light leak.\n"
                     "  3. Press the physical button on the Lossless Adapter ONCE to start the lag test\n"
                     "     (initial calibration flashes, then fast >10x/s flashing; look away if photosensitive).\n"
                     "     Hold steady for 20+ seconds.\n"

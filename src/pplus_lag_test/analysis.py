@@ -34,24 +34,28 @@ GAME_QUANTIZATION_AVG_MS = FRAME_MS / 2.0  # ~8.342 ms (59.94 Hz uniform phase)
 GCC_POLL_OVERHEAD_MS = 0.26
 OUTLIER_WINDOW_MS = 30.0
 
-# Verified Brawl / Project+ 3.2.1 engine render pipeline depths (PADRead -> GXCopyDisp):
-#   - Offline P+ 3.2.1: 2 frames (33.367 ms):
-#       1f: update(F) -> fn_80023AE4 VIWaitForRetrace(0x80023B1C) -> render(F)
-#       1f: render(F) into EFB -> next field GXCopyDisp(0x80023FE0) -> XFB
-#   - Brawl Online active rollback (Gprb::Session): LoopTop pacing frees an XFB slot before
-#     fn_80023AE4 (loop top -> copy ~1 ms), leaving 1 engine frame (GXCopyDisp) + D delay.
-BRAWL_OFFLINE_ENGINE_FRAMES = 2
+# Verified Brawl / Project+ 3.2.1 host engine render pipeline depths (PADRead -> GXCopyDisp):
+#   - Offline P+ 3.2.1 on Dolphin (ImmediateXFB=True, RushFramePresentation=True) and
+#     EmissaryRecomp v0.7.7+ (DetClock + GX__CopyDisp_HLE + FrameInput::Relatch):
+#       1 host frame (16.683 ms): RushFramePresentation / DetClock fast-forwards Pass F's
+#       guest VIWaitForRetrace (~0.7 ms host time), leaving only Brawl's irreducible 1-frame
+#       EFB-to-next-pass-GXCopyDisp boundary (verified to 0.02 ms against hardware captures).
+#   - Brawl Online active rollback (Gprb::Session w/ Host Decode): 1 host engine frame + D delay.
+#   - Brawl Online active rollback WITHOUT Host Decode: 2 host engine frames + D delay.
+BRAWL_OFFLINE_ENGINE_FRAMES = 1
 BRAWL_ONLINE_ENGINE_FRAMES = 1
+BRAWL_NO_HOST_DECODE_ENGINE_FRAMES = 2
 
 # Physically derived Console + CRT references (50% vertical screen center):
-#   - Melee + PDF (Console + CRT): 58.2 ms (~3.49f; update+render+GXCopyDisp in 1 field)
-#   - Project+ 3.2.1 (Wii + CRT):  67.0 ms (~4.02f; 8.34 quant + 0.26 GCC + 33.37 2f Brawl
-#     engine + 16.68 VI post-retrace field + 8.34 CRT 50% scanout)
-#   - Vanilla Brawl (Wii + CRT):   83.7 ms (~5.02f; +1f unpatched gfPadSystem queue)
+#   - Melee + PDF (Console + CRT):         58.2 ms (~3.49f; update+render+GXCopyDisp in 1 field)
+#   - Project+ 3.2.1 (Wii + CRT, best):    67.2 ms (~4.03f; optimal gfPadReadThread phase phi)
+#   - Project+ 3.2.1 (Wii + CRT, mean):    79.0 ms (~4.73f; average across un-locked 60 Hz pad drift)
+#   - Vanilla Brawl (Wii + CRT, best):     83.9 ms (~5.03f; +1f unpatched m_padQueue)
 MELEE_CRT_REFERENCE_MS = 58.2
-PPLUS_CRT_REFERENCE_ESTIMATE_MS = 67.0
-BRAWL_VANILLA_CRT_REFERENCE_MS = round(PPLUS_CRT_REFERENCE_ESTIMATE_MS + FRAME_MS, 1)  # 83.7 ms (+1f)
-DEFAULT_CRT_REFERENCE_LABEL = "Project+ 3.2.1 Wii + CRT (67.0 ms)"
+PPLUS_CRT_REFERENCE_ESTIMATE_MS = 67.2
+PPLUS_CRT_MEAN_PHASE_REFERENCE_MS = 79.0
+BRAWL_VANILLA_CRT_REFERENCE_MS = 83.9
+DEFAULT_CRT_REFERENCE_LABEL = "Project+ 3.2.1 Wii + CRT (67.2 ms)"
 
 # Absolute 0-frame setup grade bands matching Lossless Adapter Manager 2's X / SSS..F scale.
 # Grades always evaluate base_0f_ms directly (never shifted by custom CRT targets), while
@@ -76,7 +80,7 @@ _GRADE_BANDS: tuple[tuple[float, str, str, str], ...] = (
 
 @dataclass
 class SetupGrade:
-    """CRT-parity letter grade (X / SSS through F) and actionable tuning advice."""
+    """Photodiode-measured setup grade (X / SSS..F) and Console + CRT parity summary."""
 
     grade: str
     color: str
@@ -94,6 +98,11 @@ class SetupGrade:
     tuning_direction: str  # "deoptimize_to_crt" | "at_crt_parity" | "optimize_lower" | "check_calibration"
     tuning_tips: list[str] = field(default_factory=list)
     engine_pipeline_ms: float = 0.0
+    analog_crt_delay_frames: float = 0.0
+    configured_online_delay_frames: int = 2
+    projected_at_configured_delay_ms: float = 0.0
+    delta_at_configured_delay_ms: float = 0.0
+    analog_crt_summary: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -119,24 +128,25 @@ def compute_setup_grade(
     analysis: RunAnalysis,
     *,
     crt_reference_ms: float = PPLUS_CRT_REFERENCE_ESTIMATE_MS,
+    crt_reference_label: str = "",
     measured_delay_frames: int = 0,
+    configured_online_delay_frames: int | None = None,
     host_decode_active: bool = False,
     engine_pipeline_frames: int = 0,
-    refresh_hz: int = 60,
+    refresh_hz: float = 60.0,
     vsync_enabled: bool | None = None,
     gfx_backend: str = "",
     audio_backend: str = "",
     borderless_or_windowed: bool = False,
     install_kind: str = "",
 ) -> SetupGrade | None:
-    """Grade a photodiode run on the X / SSS..F scale and suggest CRT-parity tuning.
+    """Grade a photodiode run strictly from measured latency on the X / SSS..F scale.
 
-    ``base_0f_ms`` strips both configured rollback delay and inherent Brawl/P+
-    engine pipeline frames so the letter grade evaluates PC + Dolphin + GPU +
-    Monitor + Adapter overhead on the universal X / SSS..F scale (directly
-    comparable across Melee and Project+), while CRT parity and recommended
-    online delay compare true full-pipeline gameplay latency against
-    ``crt_reference_ms``.
+    The letter grade depends ONLY on the measured photodiode latency (normalized
+    by subtracting any live rollback delay and Brawl's inherent 1-frame EFB
+    pipeline so PC + Emulator + GPU + Monitor + Adapter overhead sits on the
+    universal 0f X / SSS..F scale). Emulator/display settings never adjust the
+    grade; they only inform optional optimization tips below.
     """
     if (
         analysis.nb_measures <= 0
@@ -151,9 +161,7 @@ def compute_setup_grade(
     eff_engine_frames = max(0, min(10, int(engine_pipeline_frames)))
     engine_ms = eff_engine_frames * FRAME_MS
 
-    # Normalize back to pure 0f system overhead (PC + Dolphin + GPU + Display + Adapter)
-    # for the letter grade so Brawl's inherent 2-frame engine pipeline does not penalize
-    # a low-latency PC setup.
+    # Pure 0-frame measured system overhead (PC + Emulator + GPU + Monitor + Adapter).
     base_0f_ms = analysis.average80_ms - (eff_delay * FRAME_MS) - engine_ms
     physical_floor_ms = 11.0
     grade_score_ms = base_0f_ms
@@ -169,38 +177,43 @@ def compute_setup_grade(
                 grade, color, summary = g_label, g_color, g_desc
                 break
 
-    # Compute true full-pipeline CRT parity & recommended online delay.
+    # Compute true full-pipeline CRT parity & exact signed analog CRT-matching delay.
     # For Project+ (eff_engine_frames > 0):
-    #   - True offline P+ latency = base_0f_ms + 2f (33.37 ms Brawl engine pipeline).
-    #   - Brawl Online w/ Host Decode at Delay D >= 1 projects to (D + 1)f engine+delay
-    #     = base_0f_ms + (D + 1) * FRAME_MS (LoopTop pacing removes offline VIWait sleep).
-    #   - Brawlback whole-machine rollback at Delay D projects to base_0f_ms + (2 + D) * FRAME_MS.
+    #   - Every PC match (offline Dolphin ImmediateXFB+Rush, EmissaryRecomp, Brawl Online w/
+    #     Host Decode, Brawlback) has 1 irreducible Brawl EFB frame (16.683 ms) + D online delay.
     # For Melee / 0f captures (eff_engine_frames == 0):
-    #   - Delay D projects to base_0f_ms + D * FRAME_MS (standard LAM2 convention).
-    is_brawlback = install_kind == "brawlback"
-    if eff_engine_frames > 0 and not is_brawlback:
-        # Brawl Online w/ Host Decode: total(D) = base_0f_ms + (D + 1) * FRAME_MS for D >= 0
-        raw_headroom_frames = ((crt_reference_ms - base_0f_ms) / FRAME_MS) - 1.0
-        recommended_delay = max(0, int(round(raw_headroom_frames)))
-        proj_rec_ms = base_0f_ms + (recommended_delay + 1) * FRAME_MS
-        proj_2f_ms = base_0f_ms + 3.0 * FRAME_MS  # 1f GXCopyDisp + 2f delay
-        delay_mode_label = "Brawl Online 2f delay (w/ Host Decode)"
-    elif eff_engine_frames > 0 and is_brawlback:
-        offline_total_ms = base_0f_ms + BRAWL_OFFLINE_ENGINE_FRAMES * FRAME_MS
-        raw_headroom_frames = (crt_reference_ms - offline_total_ms) / FRAME_MS
-        recommended_delay = max(0, int(round(raw_headroom_frames)))
-        proj_rec_ms = offline_total_ms + recommended_delay * FRAME_MS
-        proj_2f_ms = offline_total_ms + 2.0 * FRAME_MS
-        delay_mode_label = "Brawlback 2f delay"
-    else:
-        raw_headroom_frames = (crt_reference_ms - base_0f_ms) / FRAME_MS
-        recommended_delay = max(0, int(round(raw_headroom_frames)))
-        proj_rec_ms = base_0f_ms + recommended_delay * FRAME_MS
-        proj_2f_ms = base_0f_ms + 2.0 * FRAME_MS
-        delay_mode_label = "2f delay"
+    #   - Delay D projects to base_0f_ms + D * FRAME_MS.
+    online_base_engine_f = 1 if eff_engine_frames > 0 else 0
+    offline_baseline_ms = base_0f_ms + online_base_engine_f * FRAME_MS
+    analog_delay_f = (crt_reference_ms - offline_baseline_ms) / FRAME_MS
+    recommended_delay = max(0, int(round(analog_delay_f)))
+    proj_rec_ms = offline_baseline_ms + recommended_delay * FRAME_MS
 
+    cfg_delay = (
+        max(0, min(60, int(configured_online_delay_frames)))
+        if configured_online_delay_frames is not None
+        else (eff_delay if eff_delay > 0 else 2)
+    )
+    proj_cfg_ms = offline_baseline_ms + cfg_delay * FRAME_MS
+    delta_cfg_ms = proj_cfg_ms - crt_reference_ms
+    proj_2f_ms = offline_baseline_ms + 2.0 * FRAME_MS
     delta_rec_ms = proj_rec_ms - crt_reference_ms
     delta_2f_ms = proj_2f_ms - crt_reference_ms
+
+    crt_lbl = crt_reference_label.strip() or f"Console + CRT ({crt_reference_ms:.1f} ms)"
+    faster_word = "faster" if delta_cfg_ms < 0.0 else "slower"
+    analog_crt_summary = (
+        f"If online delay were analog, a delay of {analog_delay_f:.2f}f would match {crt_lbl}. "
+        f"At {cfg_delay}f online delay ({proj_cfg_ms:.2f} ms), your setup is "
+        f"{abs(delta_cfg_ms):.2f} ms {faster_word} than {crt_lbl}."
+    )
+
+    is_brawlback = install_kind == "brawlback"
+    delay_mode_label = (
+        f"Brawlback {cfg_delay}f delay"
+        if is_brawlback
+        else (f"{cfg_delay}f online delay" if eff_engine_frames > 0 else f"{cfg_delay}f delay")
+    )
 
     spread_10_90 = max(0.0, analysis.quantile90_ms - analysis.quantile10_ms)
     tips: list[str] = []
@@ -208,13 +221,13 @@ def compute_setup_grade(
         direction = "check_calibration"
         tips.append(
             "Normalized 0f system latency is faster than the 11.0 ms physical floor for a center-screen photodiode test. "
-            "Verify the sensor was held at vertical screen center (not the top edge) and confirm your monitor refresh rate."
+            "Verify the sensor was held at vertical screen center (not near the top edge) and confirm your monitor refresh rate."
         )
-    elif delta_2f_ms < -2.5:
+    elif delta_cfg_ms < -2.5:
         direction = "deoptimize_to_crt"
         tips.append(
-            f"At {delay_mode_label} ({proj_2f_ms:.1f} ms), this setup is {-delta_2f_ms:.1f} ms faster than "
-            f"Console + CRT ({crt_reference_ms:.1f} ms). Analog CRT-matching delay is {raw_headroom_frames:.2f}f; "
+            f"At {delay_mode_label} ({proj_cfg_ms:.1f} ms), this setup is {-delta_cfg_ms:.1f} ms faster than "
+            f"{crt_lbl}. Analog CRT-matching delay is {analog_delay_f:.2f}f; "
             f"use {recommended_delay}f ({proj_rec_ms:.1f} ms, {delta_rec_ms:+.1f} ms vs CRT) to match console timing."
         )
         if vsync_enabled is False or spread_10_90 > 19.0:
@@ -222,11 +235,11 @@ def compute_setup_grade(
                 "To tighten frame-to-frame consistency while moving closer to CRT timing, try turning VSync ON "
                 "(adds ~half a refresh cycle and tightens 10%-90% spread toward ~16.7 ms)."
             )
-    elif abs(delta_2f_ms) <= 2.5:
+    elif abs(delta_cfg_ms) <= 2.5:
         direction = "at_crt_parity"
         tips.append(
-            f"At {delay_mode_label} ({proj_2f_ms:.1f} ms), this setup sits right at Console + CRT parity "
-            f"({delta_2f_ms:+.1f} ms vs {crt_reference_ms:.1f} ms; analog CRT-matching delay: {raw_headroom_frames:.2f}f)."
+            f"At {delay_mode_label} ({proj_cfg_ms:.1f} ms), this setup sits right at Console + CRT parity "
+            f"({delta_cfg_ms:+.1f} ms vs {crt_reference_ms:.1f} ms; analog CRT-matching delay: {analog_delay_f:.2f}f)."
         )
         if vsync_enabled is False and spread_10_90 > 20.0:
             tips.append(
@@ -236,8 +249,8 @@ def compute_setup_grade(
     else:
         direction = "optimize_lower"
         tips.append(
-            f"At {delay_mode_label} ({proj_2f_ms:.1f} ms), this setup is +{delta_2f_ms:.1f} ms slower than "
-            f"Console + CRT ({crt_reference_ms:.1f} ms; analog CRT-matching delay: {max(0.0, raw_headroom_frames):.2f}f). "
+            f"At {delay_mode_label} ({proj_cfg_ms:.1f} ms), this setup is +{delta_cfg_ms:.1f} ms slower than "
+            f"{crt_lbl} (analog CRT-matching delay: {analog_delay_f:.2f}f). "
             f"Target {recommended_delay}f delay ({proj_rec_ms:.1f} ms, {delta_rec_ms:+.1f} ms vs CRT) or reclaim system latency below."
         )
         if vsync_enabled is True:
@@ -253,9 +266,10 @@ def compute_setup_grade(
             )
         if audio_backend and audio_backend.lower() != "wasapi" and install_kind != "emissary_recomp":
             tips.append("Switch Audio Backend to WASAPI Exclusive (saves 2-3 frames of audio latency vs Cubeb).")
-        if refresh_hz < 120:
+        if refresh_hz < 120.0:
+            hz_fmt = f"{refresh_hz:.2f}".rstrip("0").rstrip(".")
             tips.append(
-                f"Display is running at {refresh_hz} Hz; verify Windows Display Settings is at your monitor's maximum refresh rate."
+                f"Display is running at {hz_fmt} Hz; verify Windows Display Settings is at your monitor's maximum refresh rate."
             )
         tips.append(
             "Check monitor OSD: enable Instant Mode / Low-Latency / Game Mode and set AMA/Overdrive to High."
@@ -278,14 +292,57 @@ def compute_setup_grade(
         tuning_direction=direction,
         tuning_tips=tips,
         engine_pipeline_ms=round(engine_ms, 2),
+        analog_crt_delay_frames=round(analog_delay_f, 2),
+        configured_online_delay_frames=cfg_delay,
+        projected_at_configured_delay_ms=round(proj_cfg_ms, 2),
+        delta_at_configured_delay_ms=round(delta_cfg_ms, 2),
+        analog_crt_summary=analog_crt_summary,
     )
+
+
+# Exact piecewise affine + quadratic irradiance calibration curves for Rev 2.x / 3.0 boards
+_REV2_THRESHOLDS: tuple[int, ...] = (105, 260, 395, 520)
+_REV2_AFFINE_COEFFS: dict[int, tuple[int, int]] = {
+    0: (109758780317, -539184035512),
+    1: (54935192819, -1300902606144),
+    2: (33820173787, -337938095452),
+    3: (19104433692, -344319414061),
+    4: (4447019038, -546017804569),
+    5: (3133096941, -411904254154),
+    6: (1562359680, -190805189893),
+}
+_REV2_QUAD_COEFFS: dict[int, tuple[int, int, int]] = {
+    0: (-335124554, 189659003234, -5235363051409),
+    1: (-110023366, 112335002038, -8744939821017),
+    2: (-32898529, 61135649527, -5996312380793),
+    3: (-7385607, 29573614022, -3335447896062),
+}
+
+
+def max_sensitivity_level(board_revision_bcd: int) -> int:
+    """Return the maximum photosensor sensitivity level (1-based denominator) for a board revision."""
+    rev = int(board_revision_bcd)
+    if rev <= 0:
+        return 0
+    if rev < 513:  # <= 0x0200
+        return 1
+    if rev <= 769:  # 0x0201..0x0301
+        return 4
+    return 2  # >= 0x0302
+
+
+def _trunc_div(a: int, b: int) -> int:
+    """Signed integer division truncating toward zero."""
+    q = abs(a) // abs(b)
+    return -q if (a < 0) ^ (b < 0) else q
 
 
 def adc_to_nits(adc_reading: float, photo_config_id: int, board_revision_bcd: int) -> float:
     """Convert a 12-bit photodiode ADC sample to approximate luminance in nits.
 
-    Handles both newer rising-voltage Lossless Adapter revisions (>= 0x0302 / 770)
-    and older inverted-voltage revisions (< 0x0302, where light lowers ADC count).
+    Handles newer rising-voltage board revisions (>= 0x0302 / 770), Rev 3.1
+    (0x0301), piecewise affine+quadratic irradiance calibration for Rev 2.x/3.0
+    (0x0200..0x0300), and inverted linear Rev 1.x (< 0x0200).
     """
     rev = int(board_revision_bcd)
     cfg = int(photo_config_id)
@@ -303,15 +360,152 @@ def adc_to_nits(adc_reading: float, photo_config_id: int, board_revision_bcd: in
         gain = 1.0 if cfg == 0 else 4.7
         return max(0.0, (val - 682.0) * (373.0 / 2488.0) * gain)
 
-    # Older boards (< 0x0302): inverted 12-bit ADC (4095 - reading)
+    # Rev 2.x / 3.0 (0x0200..0x0300): piecewise quadratic + affine irradiance model
+    if 512 <= rev <= 768:
+        adc_u16 = max(0, min(65535, int(val)))
+        inv_i = 4095 - adc_u16
+        a_aff, b_aff = _REV2_AFFINE_COEFFS.get(cfg, (0, 1))
+        aff_val = a_aff * inv_i + b_aff
+        if cfg >= 4 or cfg < 0:
+            irrad = aff_val
+        else:
+            qa, qb, qc = _REV2_QUAD_COEFFS[cfg]
+            quad_val = qa * inv_i * inv_i + qb * inv_i + qc
+            thresh = _REV2_THRESHOLDS[cfg]
+            if inv_i <= thresh - 16:
+                irrad = quad_val
+            elif inv_i >= thresh + 16:
+                irrad = aff_val
+            else:
+                irrad = _trunc_div((thresh + 16 - inv_i) * quad_val + (inv_i - thresh + 16) * aff_val, 32)
+        if rev < 768:
+            irrad = _trunc_div(irrad, 54) * 55
+        if irrad <= 0:
+            return 0.0
+        factor = 3.7538241760326634e-11 if rev == 768 else 2.6461435978482942e-11
+        return max(0.0, factor * float(irrad))
+
+    # Older boards (< 0x0200 or 0x0301): inverted 12-bit ADC (4095 - reading)
     inv = max(0.0, 4095.0 - val)
     if rev == 769:  # 0x0301
         mult = {3: 1.0, 2: 2.0, 1: 4.0, 0: 8.0}.get(cfg, 1.0)
         return max(0.0, mult * (inv - 10.0) * (423.0 / 616.0))
-    if rev < 512:  # rev 1.x
-        return max(0.0, inv * (1000.0 / 910.0))
-    # Rev 2.x / 3.0 fallback linear approximation
-    return max(0.0, inv * (373.0 / 2488.0))
+    # Rev 1.x (< 512)
+    return max(0.0, inv * (1000.0 / 910.0))
+
+
+def _reverse_bits16(num: int) -> int:
+    x = num & 0xFFFF
+    out = 0
+    for _ in range(16):
+        out = (out << 1) | (x & 1)
+        x >>= 1
+    return out
+
+
+def eager_sweep_phases_ms(count: int, period_us: int = 16683) -> list[float]:
+    """Generate the 16-bit bit-reversed Van der Corput phase sweep sequence in ms."""
+    n = max(0, int(count))
+    p = max(1, int(period_us))
+    return [(((_reverse_bits16(i) * p) // 65536) & 0xFFFF) / 1000.0 for i in range(n)]
+
+
+def _neg_mod(a: float, n: float) -> float:
+    """Wrap ``a`` into ``(-n, 0]`` matching truncated-remainder signed modulo."""
+    return math.fmod(math.fmod(a, n) - n, n)
+
+
+def _l05_norm_variance(values: Sequence[float]) -> float:
+    n = len(values)
+    if n < 2:
+        return 0.0
+    mean = sum(values) / n
+    return (sum(math.sqrt(abs(v - mean)) for v in values) / n) ** 2
+
+
+def compute_phase_sweep(
+    run_info: LagTestRunInfo,
+    measures_ticks: Sequence[int],
+    *,
+    milli_per_sof: float = 1.0,
+    drift_adjustment_ppm: float = 0.0,
+    deadline_phase_ms: float | None = None,
+    period_ms: float = FRAME_MS,
+) -> dict[str, Any] | None:
+    """Compute phase-unwrapped timing sweep arrays and L0.5-optimal deadline phase.
+
+    Uses the exact 16,683 us (59.94 Hz) bit-reversed Van der Corput phase sequence,
+    seed crystal drift ``-(milli_per_sof - 1.0) * 1e6`` ppm, and searches 101
+    candidate deadline phases minimizing L0.5-norm variance.
+    """
+    count = min(max(run_info.number_of_measures, 0), len(measures_ticks))
+    if count < 2:
+        return None
+    tick_ms = run_info.microseconds_between_adc_reads / 1000.0
+    actual_ms = [measures_ticks[i] * tick_ms for i in range(count)]
+    period_us = int(round(period_ms * 1000.0))
+    phases = eager_sweep_phases_ms(count, period_us=period_us)
+    neg_phases = [_neg_mod(p, period_ms) for p in phases]
+
+    iter_us = run_info.total_length_of_a_steady_state_iteration_in_us
+    x_period_s = (iter_us / 1_000_000.0) if iter_us and iter_us > 0 else 0.6
+    times_s = [round(i * x_period_s, 4) for i in range(count)]
+
+    base_drift_ppm = -(float(milli_per_sof) - 1.0) * 1_000_000.0 if milli_per_sof else 0.0
+    total_drift_ppm = base_drift_ppm + float(drift_adjustment_ppm)
+    orig_avg = sum(actual_ms) / count
+
+    def _eval(dl: float) -> tuple[list[float], list[float], list[float]]:
+        offsets: list[float] = []
+        projected: list[float] = []
+        for i in range(count):
+            off = _neg_mod(neg_phases[i] - dl + (total_drift_ppm / 1000.0) * i * x_period_s, period_ms)
+            offsets.append(off)
+            projected.append(actual_ms[i] + off + period_ms / 2.0)
+        avg_proj = sum(projected) / count
+        expected = [avg_proj - offsets[i] - period_ms / 2.0 for i in range(count)]
+        return projected, offsets, expected
+
+    if deadline_phase_ms is None:
+        best_err = float("inf")
+        best_dl = 0.0
+        best_avg_diff = float("inf")
+        for k in range(101):
+            cand = (period_ms * k) / 100.0
+            proj_k, _, _ = _eval(cand)
+            err_k = _l05_norm_variance(proj_k)
+            avg_diff = abs((sum(proj_k) / count) - orig_avg)
+            if err_k < best_err - 1e-9 or (abs(err_k - best_err) <= 1e-9 and avg_diff < best_avg_diff):
+                best_err = err_k
+                best_dl = cand
+                best_avg_diff = avg_diff
+        chosen_dl = best_dl
+    else:
+        chosen_dl = max(0.0, min(period_ms, float(deadline_phase_ms)))
+
+    projected, offsets, expected = _eval(chosen_dl)
+    l05_err = _l05_norm_variance(projected)
+    proj_sorted = sorted(projected)
+    proj_med = linear_quantile(proj_sorted, 0.5)
+    proj_q10 = linear_quantile(proj_sorted, 0.10)
+    proj_q90 = linear_quantile(proj_sorted, 0.90)
+
+    return {
+        "count": count,
+        "period_ms": period_ms,
+        "x_period_s": x_period_s,
+        "base_drift_ppm": round(base_drift_ppm, 2),
+        "drift_adjustment_ppm": round(float(drift_adjustment_ppm), 2),
+        "deadline_phase_ms": round(chosen_dl, 4),
+        "l05_error": round(l05_err, 4),
+        "projected_median_ms": round(proj_med, 2),
+        "projected_spread_10_90_ms": round(max(0.0, proj_q90 - proj_q10), 2),
+        "times_s": times_s,
+        "actual_ms": [round(v, 2) for v in actual_ms],
+        "expected_ms": [round(v, 2) for v in expected],
+        "projected_ms": [round(v, 2) for v in projected],
+        "offset_phase_ms": [round(v, 3) for v in offsets],
+    }
 
 
 def convert_waveforms_to_nits(
@@ -438,36 +632,81 @@ def compute_diagnostics(
                 "detail": "Normal on some USB hubs or extension cables. Plug directly into a rear motherboard port for peak stability.",
             }
         )
-    elif 450.0 <= analysis.polling_rate_hz <= 550.0:
+    elif analysis.polling_rate_hz > 0.0 and analysis.polling_rate_hz < 115.0:
         diags.append(
             {
                 "severity": "warn",
-                "title": f"USB polling rate capped near ~500 Hz ({analysis.polling_rate_hz:.1f} Hz)",
+                "title": f"USB polling rate severely capped ({analysis.polling_rate_hz:.1f} Hz)",
                 "detail": (
-                    "Common quirk on certain AMD Ryzen motherboard USB controllers. "
-                    "Try a different rear motherboard USB port (CPU-direct vs chipset) and re-test."
+                    "Consistent with a 125 Hz HIDUSBF underclock combined with a faulty/half-rate USB port "
+                    "or unpowered hub. Remove any HIDUSBF override, plug directly into a rear motherboard port, and verify WinUSB."
                 ),
             }
         )
-    elif 200.0 <= analysis.polling_rate_hz <= 300.0:
+    elif analysis.polling_rate_hz > 0.0 and analysis.polling_rate_hz < 130.0:
+        diags.append(
+            {
+                "severity": "warn",
+                "title": f"USB polling rate capped near ~125 Hz ({analysis.polling_rate_hz:.1f} Hz)",
+                "detail": (
+                    "Consistent with a 125 Hz HIDUSBF / stock-adapter polling cap. "
+                    "Check HIDUSBF settings (set 1000 Hz / bInterval=1) or reinstall WinUSB via Zadig."
+                ),
+            }
+        )
+    elif analysis.polling_rate_hz > 0.0 and analysis.polling_rate_hz < 260.0:
         diags.append(
             {
                 "severity": "warn",
                 "title": f"USB polling rate capped near ~250 Hz ({analysis.polling_rate_hz:.1f} Hz)",
                 "detail": (
-                    "Matches HIDUSBF bInterval=4 or default Windows HID polling. "
-                    "Verify the Zadig WinUSB driver is bound or set HIDUSBF to 1000 Hz (bInterval=1)."
+                    "Matches a leftover 250 Hz HIDUSBF override (common from older adapter setups). "
+                    "Either set HIDUSBF to 1000 Hz (bInterval=1) or clear the filter by switching driver to libusbK and back to WinUSB in Zadig."
+                ),
+            }
+        )
+    elif analysis.polling_rate_hz > 0.0 and analysis.polling_rate_hz < 520.0:
+        diags.append(
+            {
+                "severity": "warn",
+                "title": f"USB polling rate capped near ~500 Hz ({analysis.polling_rate_hz:.1f} Hz)",
+                "detail": (
+                    "Common half-rate USB controller quirk on some AMD Ryzen motherboards. "
+                    "Test different rear motherboard USB ports (CPU-direct vs chipset) while checking live polling Hz in Dolphin."
                 ),
             }
         )
     elif analysis.polling_rate_hz > 0.0:
-        diags.append(
-            {
-                "severity": "warn",
-                "title": f"USB polling rate below 1000 Hz ({analysis.polling_rate_hz:.1f} Hz)",
-                "detail": "Check rear motherboard USB port, Zadig/WinUSB driver, and remove unpowered USB hubs.",
-            }
-        )
+        if analysis.outliers_excluded > (math.sqrt(analysis.nb_measures) / 5.0):
+            diags.append(
+                {
+                    "severity": "warn",
+                    "title": f"Unstable USB polling rate ({analysis.polling_rate_hz:.1f} Hz with {analysis.outliers_excluded} outliers)",
+                    "detail": (
+                        "Sub-900 Hz polling accompanied by elevated outliers indicates USB contention, hub/extension drop-outs, "
+                        "or heavy CPU preemption. Try another rear motherboard USB port and re-test."
+                    ),
+                }
+            )
+        elif analysis.outliers_excluded == 0:
+            diags.append(
+                {
+                    "severity": "info",
+                    "title": f"USB polling rate below 900 Hz ({analysis.polling_rate_hz:.1f} Hz, 0 outliers)",
+                    "detail": (
+                        "Occasional missed polls under load with zero outliers; minor real-world impact, "
+                        "though plugging directly into a rear motherboard port without a hub is still recommended."
+                    ),
+                }
+            )
+        else:
+            diags.append(
+                {
+                    "severity": "warn",
+                    "title": f"USB polling rate below 900 Hz ({analysis.polling_rate_hz:.1f} Hz)",
+                    "detail": "Plug directly into a rear motherboard USB port (no hub/extension) and close heavy background apps.",
+                }
+            )
 
     spread_10_90 = max(0.0, analysis.quantile90_ms - analysis.quantile10_ms)
     if analysis.nb_measures >= 20:
@@ -502,7 +741,7 @@ def compute_diagnostics(
                     "title": f"Negative unattributed lag ({unattr:+.2f} ms)",
                     "detail": (
                         "A negative remainder is not physically expected. Verify the sensor was held at "
-                        "the vertical center of the display (left or right of the zoomed-out stage, not near the top edge) "
+                        "50% vertical center of the display (not near the top edge) "
                         "and that monitor refresh rate matches the reported Hz."
                     ),
                 }
@@ -514,7 +753,7 @@ def compute_diagnostics(
                     "title": f"Suspiciously low unattributed lag ({unattr:+.2f} ms)",
                     "detail": (
                         "Exceptionally fast remainder (< 1.0 ms). Confirm the sensor was held at 50% vertical "
-                        "center (left or right of the stage) rather than near the top edge of the monitor."
+                        "center rather than near the top edge of the monitor."
                     ),
                 }
             )
@@ -592,13 +831,15 @@ def compute_diagnostics(
             ):
                 diags.append(
                     {
-                        "severity": "info",
-                        "title": "Slow upper-tail luminance rise (60% to 80%)",
+                        "severity": "warn",
+                        "title": "Abnormal upper-tail rise (possible light leak or backlight strobing)",
                         "detail": (
-                            "Panel brightness climbs quickly to 60% then settles more slowly - common with "
-                            "backlight strobing (such as Zowie DyAc / BFI, which produces stepped waveforms "
-                            "without invalidating the 80% average) or aggressive LCD/VA overdrive. Turn DyAc "
-                            "Off for smooth rise curves, and keep Instant Mode On + AMA High/Premium."
+                            "The 60% to 80% luminance rise took >3.75x longer than 10% to 60%. Two common causes: "
+                            "(1) ambient light leaking around the phototransistor (especially on curved monitors), "
+                            "which corrupts the 10% floor and invalidates the estimated pixel response time - hold "
+                            "the adapter flat/sealed or dim room lights and re-test; or (2) backlight strobing "
+                            "(Zowie DyAc / BFI / ULMB) creating stepped pulses in the waveform chart. Inspect the "
+                            "Monitor Response waveform below to confirm."
                         ),
                     }
                 )
@@ -607,7 +848,11 @@ def compute_diagnostics(
                     {
                         "severity": "warn",
                         "title": f"Very slow pixel response ({analysis.response_0_80_ms:.2f} ms)",
-                        "detail": "Pixel transition time exceeds 2 full refresh cycles. Check display Overdrive / Response Time OSD settings.",
+                        "detail": (
+                            "Pixel transition time exceeds 2 full refresh cycles. Check monitor Overdrive / AMA OSD "
+                            "settings (and rtings recommended overdrive level), check for ambient light leak on "
+                            "curved displays, and inspect the Monitor Response waveform chart."
+                        ),
                     }
                 )
             elif analysis.response_0_80_ms > 3.0 * half_refresh:
@@ -672,7 +917,7 @@ class LagBreakdown:
     """Decomposed latency budget for a Project+ Dolphin / Recomp setup."""
 
     measured_avg80_ms: float
-    refresh_hz: int
+    refresh_hz: float
     polling_rate_hz: float
     game_quantization_ms: float
     display_scanout_ms: float
@@ -832,12 +1077,12 @@ def analyze_run(
 def compute_breakdown(
     analysis: RunAnalysis,
     *,
-    refresh_hz: int = 60,
+    refresh_hz: float = 60.0,
     measured_active_delay_frames: int = 0,
     engine_pipeline_frames: int = 0,
 ) -> LagBreakdown:
     """Break measured average latency into known physical/emulation components."""
-    eff_refresh = max(refresh_hz, 1)
+    eff_refresh = max(float(refresh_hz), 1.0)
     eff_poll = analysis.polling_rate_hz if analysis.polling_rate_hz > 1.0 else 1000.0
     scanout_ms = 500.0 / eff_refresh
     usb_poll_ms = 500.0 / eff_poll
@@ -883,15 +1128,17 @@ def build_brawl_online_projections(
 ) -> list[OnlineProjectionRow]:
     """Project effective Brawl Online latency from an offline Project+ measurement.
 
-    Verified against Brawl's mainLoop (0x800171B4) and Brawl Online's Gprb::Session:
-      - Offline Project+ 3.2.1 has 2 engine frames (33.37 ms) from PADRead to GXCopyDisp:
-        1f (update -> VIWaitForRetrace at 0x80023B1C -> render) + 1f (render -> next GXCopyDisp).
-      - Online Gprb::Session moves frame pacing to LoopTop so fn_80023AE4 finds a free XFB
-        slot (~1 ms loop top -> copy), eliminating the offline update->render VIWait sleep.
-      - With GC Host Decode (PadsHostDecoded), online delay D >= 1 costs (D + 1) frames
-        total = ``offline + (D - 1) * 16.683 ms`` (Delay 1 ~= offline; Delay 2 ~= offline + 1f).
-      - Without Host Decode (e.g. Wii Remote or host decode off), online delay D costs
-        (D + 2) frames total = ``offline + D * 16.683 ms``.
+    Verified against Brawl's mainLoop (0x800171B4), Dolphin ImmediateXFB + Rush,
+    EmissaryRecomp DetClock + Relatch, and Brawl Online's Gprb::Session:
+      - Offline Project+ 3.2.1 on Dolphin (ImmediateXFB + Rush) and EmissaryRecomp
+        (v0.7.7+ Relatch) costs 1 host engine frame (16.683 ms): Brawl's irreducible
+        render(F) -> next-pass GXCopyDisp(F) EFB boundary.
+      - Online Gprb::Session with GC Host Decode (PadsHostDecoded) reads SI Poll #1
+        ~0.7 ms before LOOP_TOP, so Delay D costs (1 + D) host frames total =
+        ``offline + D * 16.683 ms`` (Delay 0 ~= offline, Delay 1 ~= offline + 1f,
+        Delay 2 ~= offline + 2f).
+      - Without Host Decode (falling back to Brawl's async pad thread), Delay D costs
+        (2 + D) host frames total = ``offline + (D + 1) * 16.683 ms``.
       - Online adaptive present pacing adds ``0 to +8 ms`` hold when enabled.
     """
     pacing_str = "0 to +8.0 ms (adaptive)" if rollback_present_pacing else "0.0 ms (disabled)"
@@ -908,7 +1155,7 @@ def build_brawl_online_projections(
             projected_with_host_decode_ms=offline_avg80_ms,
             present_pacing_range_ms="0.0 ms (offline)",
             vs_crt_delta_ms=offline_avg80_ms - crt_reference_ms,
-            notes=f"Direct photodiode measurement ({stage_label}) at 0-frame XFB parity with fighter actions (2f Brawl engine).",
+            notes=f"Direct photodiode measurement ({stage_label}) at 0-frame XFB parity with fighter actions (1f host EFB pipeline).",
         )
     )
 
@@ -933,9 +1180,8 @@ def build_brawl_online_projections(
 
     for label, d_frames, note in scenarios:
         raw_add = d_frames * FRAME_MS
-        no_hd = offline_avg80_ms + raw_add
-        # LoopTop pacing + PadsHostDecoded -> (D + 1)f total vs offline's 2f = offline + (D - 1)f
-        with_hd = max(0.0, offline_avg80_ms + (d_frames - 1) * FRAME_MS)
+        with_hd = max(0.0, offline_avg80_ms + raw_add)
+        no_hd = max(0.0, offline_avg80_ms + (d_frames + 1) * FRAME_MS)
         rows.append(
             OnlineProjectionRow(
                 scenario=label,
@@ -1067,6 +1313,16 @@ def load_capture_json(path: Path) -> tuple[AdapterCapture, dict[str, Any]]:
 
         core0 = [_decode_log_entry(e) for e in cap.get("core0_logs", [])]
         core1 = [_decode_log_entry(e) for e in cap.get("core1_logs", [])]
+        dyn_by_run = [
+            DynamicLagTesterData(
+                milli_per_sof=float(d["milli_per_sof"]),
+                max_index=int(d["max_index"]),
+                photo_config_id=int(d["photo_config_id"]),
+            )
+            for d in cap.get("dynamic_data_by_run", [])
+            if isinstance(d, dict)
+        ]
+        wf_indices = [int(x) for x in cap.get("waveform_measure_indices", []) if not isinstance(x, bool)]
         return (
             AdapterCapture(
                 static_data=StaticLagTesterData(
@@ -1079,9 +1335,11 @@ def load_capture_json(path: Path) -> tuple[AdapterCapture, dict[str, Any]]:
                     max_index=int(dyn["max_index"]),
                     photo_config_id=int(dyn["photo_config_id"]),
                 ),
+                dynamic_data_by_run=dyn_by_run,
                 runs=runs,
                 measures_by_run=[list(m) for m in cap.get("measures_by_run", [])],
                 waveforms=[list(w) for w in cap.get("waveforms", [])],
+                waveform_measure_indices=wf_indices,
                 core0_logs=core0,
                 core1_logs=core1,
             ),
@@ -1240,6 +1498,11 @@ def render_html_report(report: FullLagReport) -> str:
         tips_li = "".join(f"<li>{esc(t)}</li>" for t in g.tuning_tips)
         tips_block = f"<ul style='margin:8px 0 0;padding-left:18px;color:#cbd5e1;'>{tips_li}</ul>" if tips_li else ""
         rec_sign = "+" if g.delta_at_recommended_delay_ms >= 0 else ""
+        crt_summary_block = (
+            f"<div style='margin-top:6px;color:#e2e8f0;font-size:0.93rem;'>{esc(g.analog_crt_summary)}</div>"
+            if g.analog_crt_summary
+            else ""
+        )
         grade_html = f"""
         <div class="card" style="display:flex;gap:18px;align-items:flex-start;margin:18px 0;border-color:{g_col};">
           <div style="min-width:86px;text-align:center;padding:10px 14px;border-radius:10px;background:#020617;border:2px solid {g_col};">
@@ -1248,9 +1511,11 @@ def render_html_report(report: FullLagReport) -> str:
           </div>
           <div style="flex:1;">
             <div style="font-weight:700;font-size:1.02rem;color:#f8fafc;">{esc(g.summary)}</div>
-            <div class="muted" style="margin-top:3px;">
-              System 0f Score: <code>{g.base_0f_ms:.2f} ms</code>{f" | Brawl/P+ Engine: <code>+{g.engine_pipeline_ms:.2f} ms</code>" if g.engine_pipeline_ms > 0.0 else ""} |
-              Recommended CRT-Matching Delay: <code>{g.recommended_crt_delay_frames}f</code>
+            {crt_summary_block}
+            <div class="muted" style="margin-top:4px;">
+              System 0f Score: <code>{g.base_0f_ms:.2f} ms</code>{f" | Project+ EFB Pipeline: <code>+{g.engine_pipeline_ms:.2f} ms</code>" if g.engine_pipeline_ms > 0.0 else ""} |
+              Analog CRT Delay: <code>{g.analog_crt_delay_frames:.2f}f</code> |
+              Recommended: <code>{g.recommended_crt_delay_frames}f</code>
               ({g.projected_at_recommended_delay_ms:.1f} ms, {rec_sign}{g.delta_at_recommended_delay_ms:.1f} ms vs {g.crt_reference_ms:.1f} ms CRT)
             </div>
             {tips_block}
@@ -1292,6 +1557,21 @@ def render_html_report(report: FullLagReport) -> str:
             if primary.remanence_measured
             else "Remanence deltas not captured on this run"
         )
+        sens_str = ""
+        crys_str = ""
+        if report.capture is not None:
+            dyn_cur = (
+                report.capture.dynamic_data_by_run[report.primary_run_index]
+                if report.capture.dynamic_data_by_run
+                and 0 <= report.primary_run_index < len(report.capture.dynamic_data_by_run)
+                else report.capture.dynamic_data
+            )
+            max_s = max_sensitivity_level(report.capture.static_data.board_revision_bcd)
+            sens_lvl = int(dyn_cur.photo_config_id) + 1
+            sens_str = f" | Sens {sens_lvl}/{max_s}" if max_s > 0 else f" | Sens {sens_lvl}"
+            if dyn_cur.milli_per_sof and math.isfinite(dyn_cur.milli_per_sof):
+                ppm = int(round((dyn_cur.milli_per_sof - 1.0) * 1_000_000.0))
+                crys_str = f" | Crystal {ppm:+d} ppm"
         summary_cards = f"""
         <div class="grid">
           <div class="card">
@@ -1312,7 +1592,7 @@ def render_html_report(report: FullLagReport) -> str:
           <div class="card">
             <div class="label">Unattributed System Lag</div>
             <div class="big">{unattr}</div>
-            <div class="sub">Polling rate: {primary.polling_rate_hz:.1f} Hz</div>
+            <div class="sub">Polling: {primary.polling_rate_hz:.1f} Hz{esc(sens_str)}{esc(crys_str)}</div>
           </div>
         </div>
         """
@@ -1338,10 +1618,11 @@ def render_html_report(report: FullLagReport) -> str:
     breakdown_html = ""
     if report.breakdown is not None:
         b = report.breakdown
+        hz_fmt = f"{b.refresh_hz:.2f}".rstrip("0").rstrip(".")
         engine_row_html = (
             f"<tr><td>Brawl / Project+ Engine Pipeline ({b.engine_pipeline_frames}f)</td>"
             f"<td>{b.engine_pipeline_ms:.2f} ms</td>"
-            f"<td>{'update -> VIWaitForRetrace -> render -> next-field GXCopyDisp (2f offline)' if b.engine_pipeline_frames == 2 else 'render -> next-field GXCopyDisp (1f w/ LoopTop pacing)'}</td></tr>"
+            f"<td>{'render(F) -> next-pass GXCopyDisp(F) EFB boundary (1f host frame)' if b.engine_pipeline_frames == 1 else 'async pad-thread + EFB render pipeline (2f)'}</td></tr>"
             if b.engine_pipeline_ms > 0.0
             else ""
         )
@@ -1358,7 +1639,7 @@ def render_html_report(report: FullLagReport) -> str:
           <tbody>
             <tr><td>59.94 Hz Game Frame Quantization</td><td>{b.game_quantization_ms:.2f} ms</td><td>Average half-frame phase (16.683 / 2)</td></tr>
             {engine_row_html}
-            <tr><td>Display Scanout ({b.refresh_hz} Hz, center)</td><td>{b.display_scanout_ms:.2f} ms</td><td>500 / {b.refresh_hz} Hz</td></tr>
+            <tr><td>Display Scanout ({hz_fmt} Hz, center)</td><td>{b.display_scanout_ms:.2f} ms</td><td>500 / {hz_fmt} Hz</td></tr>
             <tr><td>Display Pixel Response (0% to 80%)</td><td>{b.pixel_response_ms:.2f} ms</td><td>Estimated from 10% / 60% / 80% thresholds</td></tr>
             <tr><td>Adapter USB Polling ({b.polling_rate_hz:.0f} Hz)</td><td>{b.usb_polling_ms:.2f} ms</td><td>500 / {b.polling_rate_hz:.0f} Hz</td></tr>
             <tr><td>GameCube Controller Overhead</td><td>{b.gcc_controller_ms:.2f} ms</td><td>Standard GCC wire baseline</td></tr>
@@ -1403,9 +1684,9 @@ def render_html_report(report: FullLagReport) -> str:
             )
             proj_html = f"""
         <h2>Brawl Online Effective Latency Projections</h2>
-        <p class="muted">Offline Project+ 3.2.1 runs with a 2-frame internal Brawl engine pipeline (update -&gt; VIWaitForRetrace -&gt; render -&gt; GXCopyDisp). Online GC matches pace at LoopTop (removing the update-&gt;render VIWait sleep) with host-decoded inputs, so Delay D costs (D + 1) frames total (Delay 1 ~= offline, Delay 2 ~= offline + 1f), plus optional 0 to 8 ms adaptive present pacing.</p>
+        <p class="muted">Offline Project+ 3.2.1 on Dolphin (ImmediateXFB + Rush) and EmissaryRecomp (v0.7.7+ Relatch) runs at 1 host engine frame (16.683 ms, Brawl's EFB-to-next-pass-GXCopyDisp boundary). Online GC matches with Host Decode add +D frames directly (Delay D = offline + D * 16.683 ms), plus optional 0 to 8 ms adaptive present pacing. Without Host Decode, Brawl's async pad thread adds +1 extra frame.</p>
         <table>
-          <thead><tr><th>Scenario</th><th>Delay</th><th>Est. Online (w/ Host Decode)</th><th>No Host Decode (+D Raw)</th><th>Present Pacing</th><th>vs CRT Ref</th><th>Notes</th></tr></thead>
+          <thead><tr><th>Scenario</th><th>Delay</th><th>Est. Online (w/ Host Decode)</th><th>No Host Decode (+(D+1)f)</th><th>Present Pacing</th><th>vs CRT Ref</th><th>Notes</th></tr></thead>
           <tbody>{rows}</tbody>
         </table>
         """
@@ -1516,6 +1797,138 @@ def render_html_report(report: FullLagReport) -> str:
         </table>
         """
 
+    phase_sweep_html = ""
+    phase_sweep_data: dict[str, Any] | None = None
+    if (
+        report.capture is not None
+        and report.capture.runs
+        and 0 <= report.primary_run_index < len(report.capture.runs)
+        and report.primary_run_index < len(report.capture.measures_by_run)
+    ):
+        pri_run = report.capture.runs[report.primary_run_index]
+        pri_meas = report.capture.measures_by_run[report.primary_run_index]
+        pri_dyn = (
+            report.capture.dynamic_data_by_run[report.primary_run_index]
+            if report.capture.dynamic_data_by_run
+            and 0 <= report.primary_run_index < len(report.capture.dynamic_data_by_run)
+            else report.capture.dynamic_data
+        )
+        phase_sweep_data = compute_phase_sweep(
+            pri_run,
+            pri_meas,
+            milli_per_sof=pri_dyn.milli_per_sof,
+        )
+    if phase_sweep_data is not None:
+        ps_json = json.dumps(phase_sweep_data).replace("</", "<\\/")
+        phase_sweep_html = f"""
+        <h2>Phase Sweep &amp; Frame Pacing Stability</h2>
+        <div class="card">
+          <div style="display:flex;flex-wrap:wrap;gap:16px;align-items:center;margin-bottom:10px;font-size:0.86rem;">
+            <label>Deadline Phase: <input id="ps-dl" type="range" min="0" max="{phase_sweep_data['period_ms']:.4f}" step="0.1668" value="{phase_sweep_data['deadline_phase_ms']:.4f}" style="vertical-align:middle;"> <code id="ps-dl-val">{phase_sweep_data['deadline_phase_ms']:.2f} ms</code></label>
+            <label>Drift Adj: <input id="ps-drift" type="range" min="-1000" max="1000" step="1" value="0" style="vertical-align:middle;"> <code id="ps-drift-val">+0 ppm</code></label>
+            <button id="ps-fit" type="button" style="background:#1e293b;color:#f8fafc;border:1px solid #334155;border-radius:6px;padding:4px 10px;cursor:pointer;">Auto-Fit Phase</button>
+            <span class="muted">L0.5 Err: <code id="ps-err">{phase_sweep_data['l05_error']:.3f}</code> | Unwrapped 10-90%: <code id="ps-spr">{phase_sweep_data['projected_spread_10_90_ms']:.2f} ms</code> | Base Crystal: <code>{phase_sweep_data['base_drift_ppm']:+.0f} ppm</code></span>
+          </div>
+          <div class="muted" style="font-size:0.8rem;margin-bottom:6px;">Chart 1: Actual (blue) vs Constant+Phase Model (green) with Residuals (red)</div>
+          <canvas id="ps-c1" width="960" height="170" style="width:100%;height:auto;background:#020617;border-radius:6px;border:1px solid #1e293b;display:block;margin-bottom:8px;"></canvas>
+          <div class="muted" style="font-size:0.8rem;margin-bottom:6px;">Chart 2: Phase-Corrected Implied Latency (green dashed = Median, red dashed = Median +/- 16.68 ms frame-skip bands)</div>
+          <canvas id="ps-c2" width="960" height="170" style="width:100%;height:auto;background:#020617;border-radius:6px;border:1px solid #1e293b;display:block;margin-bottom:8px;"></canvas>
+          <div class="muted" style="font-size:0.8rem;margin-bottom:6px;">Chart 3: Phase Offset to Deadline (-16.683 to 0 ms)</div>
+          <canvas id="ps-c3" width="960" height="115" style="width:100%;height:auto;background:#020617;border-radius:6px;border:1px solid #1e293b;display:block;"></canvas>
+        </div>
+        <script>
+        (function(){{
+          const PS = {ps_json};
+          const P = PS.period_ms, N = PS.actual_ms.length, basePpm = PS.base_drift_ppm, xPer = PS.x_period_s;
+          const periodUs = Math.round(P * 1000);
+          function rev16(x){{ let r=0; for(let b=0;b<16;b++){{ r=(r<<1)|(x&1); x>>=1; }} return r; }}
+          function negMod(a, n){{ let r = a % n; r = (r - n) % n; return r; }}
+          const negPhases = [];
+          for(let i=0;i<N;i++){{ const ph = Math.floor((rev16(i) * periodUs) / 65536) / 1000.0; negPhases.push(negMod(ph, P)); }}
+          function l05(arr){{ if(arr.length<2) return 0; const m=arr.reduce((a,b)=>a+b,0)/arr.length; const s=arr.reduce((a,v)=>a+Math.sqrt(Math.abs(v-m)),0)/arr.length; return s*s; }}
+          function calc(dl, drift){{
+            const proj=[], off=[], exp=[];
+            for(let i=0;i<N;i++){{
+              const o = negMod(negPhases[i] - dl + ((basePpm + drift)/1000.0)*i*xPer, P);
+              off.push(o); proj.push(PS.actual_ms[i] + o + P/2.0);
+            }}
+            const avg = proj.reduce((a,b)=>a+b,0)/N;
+            for(let i=0;i<N;i++) exp.push(avg - off[i] - P/2.0);
+            return {{proj, off, exp}};
+          }}
+          function drawBox(ctx, W, H, xMax, yMin, yMax, yFmt){{
+            ctx.clearRect(0,0,W,H);
+            const pL=54, pR=16, pT=12, pB=24, pw=W-pL-pR, ph=H-pT-pB;
+            ctx.strokeStyle='#1e293b'; ctx.lineWidth=1; ctx.fillStyle='#94a3b8'; ctx.font='11px monospace';
+            for(let g=0;g<=4;g++){{
+              const y=pT + ph*g/4, val=yMax - (yMax-yMin)*g/4;
+              ctx.beginPath(); ctx.moveTo(pL,y); ctx.lineTo(W-pR,y); ctx.stroke();
+              ctx.textAlign='right'; ctx.fillText(yFmt(val), pL-6, y+4);
+            }}
+            for(let g=0;g<=5;g++){{
+              const x=pL + pw*g/5, t=xMax*g/5;
+              ctx.textAlign='center'; ctx.fillText(t.toFixed(1)+'s', x, H-6);
+            }}
+            return {{sx: t => pL + (t/Math.max(xMax,1e-6))*pw, sy: v => pT + ph - ((v-yMin)/Math.max(yMax-yMin,1e-6))*ph, pL, pR, pT, pw, ph}};
+          }}
+          function render(){{
+            const dl = parseFloat(document.getElementById('ps-dl').value);
+            const drift = parseFloat(document.getElementById('ps-drift').value);
+            document.getElementById('ps-dl-val').textContent = dl.toFixed(2)+' ms';
+            document.getElementById('ps-drift-val').textContent = (drift>=0?'+':'')+drift+' ppm';
+            const res = calc(dl, drift);
+            const err = l05(res.proj);
+            const ps = [...res.proj].sort((a,b)=>a-b);
+            const med = ps[Math.floor(ps.length*0.5)];
+            const q10 = ps[Math.floor(ps.length*0.1)], q90 = ps[Math.min(ps.length-1, Math.floor(ps.length*0.9))];
+            document.getElementById('ps-err').textContent = err.toFixed(3);
+            document.getElementById('ps-spr').textContent = Math.max(0, q90-q10).toFixed(2)+' ms';
+            const xMax = PS.times_s[N-1] || 1;
+            const c1 = document.getElementById('ps-c1').getContext('2d');
+            const y1Min = Math.min(...PS.actual_ms, ...res.exp) - 2, y1Max = Math.max(...PS.actual_ms, ...res.exp) + 2;
+            const g1 = drawBox(c1, 960, 170, xMax, y1Min, y1Max, v => v.toFixed(1));
+            c1.strokeStyle='rgba(248,113,113,0.45)'; c1.lineWidth=1;
+            for(let i=0;i<N;i++){{ const x=g1.sx(PS.times_s[i]); c1.beginPath(); c1.moveTo(x, g1.sy(PS.actual_ms[i])); c1.lineTo(x, g1.sy(res.exp[i])); c1.stroke(); }}
+            c1.fillStyle='#38bdf8'; for(let i=0;i<N;i++){{ c1.beginPath(); c1.arc(g1.sx(PS.times_s[i]), g1.sy(PS.actual_ms[i]), 2.6, 0, Math.PI*2); c1.fill(); }}
+            c1.fillStyle='#4ade80'; for(let i=0;i<N;i++){{ c1.beginPath(); c1.arc(g1.sx(PS.times_s[i]), g1.sy(res.exp[i]), 2.1, 0, Math.PI*2); c1.fill(); }}
+            const c2 = document.getElementById('ps-c2').getContext('2d');
+            const y2Min = Math.min(med - P - 2, ...res.proj) - 1, y2Max = Math.max(med + P + 2, ...res.proj) + 1;
+            const g2 = drawBox(c2, 960, 170, xMax, y2Min, y2Max, v => v.toFixed(1));
+            function hline(y, col){{ c2.save(); c2.setLineDash([6,4]); c2.strokeStyle=col; c2.lineWidth=1.4; c2.beginPath(); c2.moveTo(g2.pL, g2.sy(y)); c2.lineTo(960-g2.pR, g2.sy(y)); c2.stroke(); c2.restore(); }}
+            hline(med, '#4ade80'); hline(med+P, 'rgba(248,113,113,0.75)'); hline(med-P, 'rgba(248,113,113,0.75)');
+            c2.fillStyle='#a78bfa'; for(let i=0;i<N;i++){{ c2.beginPath(); c2.arc(g2.sx(PS.times_s[i]), g2.sy(res.proj[i]), 2.6, 0, Math.PI*2); c2.fill(); }}
+            const c3 = document.getElementById('ps-c3').getContext('2d');
+            const g3 = drawBox(c3, 960, 115, xMax, -P, 0, v => v.toFixed(1));
+            c3.fillStyle='#fbbf24'; for(let i=0;i<N;i++){{ c3.beginPath(); c3.arc(g3.sx(PS.times_s[i]), g3.sy(res.off[i]), 2.2, 0, Math.PI*2); c3.fill(); }}
+          }}
+          document.getElementById('ps-dl').addEventListener('input', render);
+          document.getElementById('ps-drift').addEventListener('input', render);
+          document.getElementById('ps-fit').addEventListener('click', function(){{
+            const drift = parseFloat(document.getElementById('ps-drift').value);
+            let bestErr=1e18, bestDl=0;
+            for(let k=0;k<=100;k++){{ const cand=P*k/100; const e=l05(calc(cand,drift).proj); if(e<bestErr){{ bestErr=e; bestDl=cand; }} }}
+            document.getElementById('ps-dl').value = bestDl.toFixed(4);
+            render();
+          }});
+          render();
+        }})();
+        </script>
+        """
+
+    logs_html = ""
+    if report.capture is not None and (report.capture.core0_logs or report.capture.core1_logs):
+        c0_txt = "\n".join(e.format_line() for e in report.capture.core0_logs) or "(none)"
+        c1_txt = "\n".join(e.format_line() for e in report.capture.core1_logs) or "(none)"
+        logs_html = f"""
+        <details style="margin-top:22px;">
+          <summary style="cursor:pointer;color:#cbd5e1;font-weight:600;padding:8px 0;">Adapter Firmware Debug Logs (Core 0: {len(report.capture.core0_logs)} | Core 1: {len(report.capture.core1_logs)})</summary>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:8px;">
+            <div class="card"><div class="label" style="margin-bottom:6px;">Core 0 (USB / Setup)</div><pre style="margin:0;font-size:0.78rem;max-height:260px;overflow:auto;color:#cbd5e1;">{esc(c0_txt)}</pre></div>
+            <div class="card"><div class="label" style="margin-bottom:6px;">Core 1 (Photodiode / ADC)</div><pre style="margin:0;font-size:0.78rem;max-height:260px;overflow:auto;color:#cbd5e1;">{esc(c1_txt)}</pre></div>
+          </div>
+        </details>
+        """
+
     notes_html = ""
     if report.notes:
         items = "".join(f"<li>{esc(n)}</li>" for n in report.notes)
@@ -1563,7 +1976,9 @@ def render_html_report(report: FullLagReport) -> str:
     {proj_html}
     {pt_html}
     {waveform_html}
+    {phase_sweep_html}
     {audit_html}
+    {logs_html}
     {notes_html}
   </div>
 </body>
