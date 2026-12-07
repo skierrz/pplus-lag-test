@@ -17,6 +17,8 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 
 from pplus_lag_test.analysis import (
+    BRAWL_OFFLINE_ENGINE_FRAMES,
+    BRAWL_ONLINE_ENGINE_FRAMES,
     FRAME_MS,
     MELEE_CRT_REFERENCE_MS,
     PPLUS_CRT_REFERENCE_ESTIMATE_MS,
@@ -110,49 +112,90 @@ class SetupGradeAndDiagnosticsTests(unittest.TestCase):
             self.assertEqual(g.grade, expected, f"Expected {expected} for {ms} ms, got {g.grade}")
 
     def test_pplus_crt_shift_and_host_decode_active_rollback_normalization(self) -> None:
-        # Offline P+ at 23.3 ms (real hardware speed) -> direct LAM2 grade S (NEVER false X!)
-        g_off = compute_setup_grade(
-            _make_analysis(23.3),
+        # True 2-frame offline P+ 3.2.1 at 56.67 ms (23.3 ms system 0f + 33.37 ms 2f Brawl engine):
+        # strips 2f engine pipeline -> base_0f_ms = 23.3 ms -> Grade S (matches Slippi Melee setup),
+        # while CRT parity compares full pipeline against 67.0 ms P+ Wii + CRT.
+        g_pplus = compute_setup_grade(
+            _make_analysis(23.3 + 2.0 * FRAME_MS),
             crt_reference_ms=PPLUS_CRT_REFERENCE_ESTIMATE_MS,
+            engine_pipeline_frames=BRAWL_OFFLINE_ENGINE_FRAMES,
             vsync_enabled=False,
             install_kind="brawl_online",
         )
-        assert g_off is not None
-        self.assertEqual(g_off.grade, "S")
-        self.assertEqual(g_off.grade_score_ms, 23.3)
-        self.assertEqual(g_off.recommended_crt_delay_frames, 2)
-        self.assertEqual(g_off.tuning_direction, "at_crt_parity")
+        assert g_pplus is not None
+        self.assertEqual(g_pplus.grade, "S")
+        self.assertAlmostEqual(g_pplus.base_0f_ms, 23.3, places=2)
+        self.assertAlmostEqual(g_pplus.engine_pipeline_ms, 2.0 * FRAME_MS, places=2)
+        self.assertEqual(g_pplus.recommended_crt_delay_frames, 2)
 
-        # Faster offline P+ at 19.0 ms -> S+ and deoptimize_to_crt at 2f delay
+        # Breakdown isolates 2f Brawl engine pipeline cleanly from unattributed PC/monitor lag
+        bd_pplus = compute_breakdown(
+            _make_analysis(23.3 + 2.0 * FRAME_MS),
+            refresh_hz=165,
+            engine_pipeline_frames=BRAWL_OFFLINE_ENGINE_FRAMES,
+        )
+        self.assertEqual(bd_pplus.engine_pipeline_frames, 2)
+        self.assertAlmostEqual(bd_pplus.engine_pipeline_ms, 2.0 * FRAME_MS, places=2)
+        bd_0f = compute_breakdown(_make_analysis(23.3), refresh_hz=165, engine_pipeline_frames=0)
+        self.assertAlmostEqual(bd_pplus.unattributed_system_ms, bd_0f.unattributed_system_ms, places=2)
+
+        # Fast 360 Hz OLED P+ setup (14.5 ms system 0f + 2f Brawl engine = 47.87 ms):
+        # Grade SSS and deoptimize_to_crt at Brawl Online 2f delay (64.55 ms vs 67.0 ms CRT)
         g_fast = compute_setup_grade(
-            _make_analysis(19.0),
+            _make_analysis(14.5 + 2.0 * FRAME_MS),
             crt_reference_ms=PPLUS_CRT_REFERENCE_ESTIMATE_MS,
+            engine_pipeline_frames=BRAWL_OFFLINE_ENGINE_FRAMES,
             vsync_enabled=False,
             install_kind="brawl_online",
         )
         assert g_fast is not None
-        self.assertEqual(g_fast.grade, "S+")
-        self.assertEqual(g_fast.tuning_direction, "deoptimize_to_crt")
-        self.assertTrue(any("VSync ON" in t for t in g_fast.tuning_tips))
+        self.assertEqual(g_fast.grade, "SSS")
+        self.assertEqual(g_fast.tuning_direction, "at_crt_parity")  # -2.45 ms vs 67.0 ms
 
-        # Active Rollback on Brawl Online (2f delay + host_decode_active=True):
-        # 49.0 ms measured - 33.366 ms (2f) = 15.63 ms 0f base -> SS (NOT false X!)
+        g_ultra = compute_setup_grade(
+            _make_analysis(13.5 + 2.0 * FRAME_MS),
+            crt_reference_ms=PPLUS_CRT_REFERENCE_ESTIMATE_MS,
+            engine_pipeline_frames=BRAWL_OFFLINE_ENGINE_FRAMES,
+            vsync_enabled=False,
+            install_kind="brawl_online",
+        )
+        assert g_ultra is not None
+        self.assertEqual(g_ultra.grade, "SSS")
+        self.assertEqual(g_ultra.tuning_direction, "deoptimize_to_crt")
+        self.assertTrue(any("VSync ON" in t for t in g_ultra.tuning_tips))
+
+        # 0f Melee / LAM2 compatibility: 23.3 ms vs 58.2 ms Melee CRT -> Grade S, 2f at_crt_parity
+        g_melee = compute_setup_grade(
+            _make_analysis(23.3),
+            crt_reference_ms=MELEE_CRT_REFERENCE_MS,
+            engine_pipeline_frames=0,
+            vsync_enabled=False,
+        )
+        assert g_melee is not None
+        self.assertEqual(g_melee.grade, "S")
+        self.assertEqual(g_melee.recommended_crt_delay_frames, 2)
+        self.assertEqual(g_melee.tuning_direction, "at_crt_parity")
+
+        # Active Rollback on Brawl Online (2f delay + host_decode_active=True -> 1f engine + 2f delay = 3f):
+        # 66.0 ms measured - 3f (50.05 ms) = 15.95 ms 0f base -> SS (NOT false X!)
         g_bo_rb = compute_setup_grade(
-            _make_analysis(49.0),
+            _make_analysis(66.0),
             crt_reference_ms=PPLUS_CRT_REFERENCE_ESTIMATE_MS,
             measured_delay_frames=2,
             host_decode_active=True,
+            engine_pipeline_frames=BRAWL_ONLINE_ENGINE_FRAMES,
             install_kind="brawl_online",
         )
         assert g_bo_rb is not None
         self.assertEqual(g_bo_rb.grade, "SS")
-        self.assertAlmostEqual(g_bo_rb.base_0f_ms, 49.0 - 2.0 * FRAME_MS, places=2)
-        self.assertEqual(g_bo_rb.recommended_crt_delay_frames, 3)
+        self.assertAlmostEqual(g_bo_rb.base_0f_ms, 66.0 - 3.0 * FRAME_MS, places=2)
+        self.assertEqual(g_bo_rb.recommended_crt_delay_frames, 2)
 
         # High-latency setup triggers optimize_lower tips (VSync, backend, audio, exclusive fullscreen)
         g_slow = compute_setup_grade(
-            _make_analysis(45.0),
+            _make_analysis(45.0 + 2.0 * FRAME_MS),
             crt_reference_ms=PPLUS_CRT_REFERENCE_ESTIMATE_MS,
+            engine_pipeline_frames=BRAWL_OFFLINE_ENGINE_FRAMES,
             vsync_enabled=True,
             gfx_backend="OGL",
             audio_backend="Cubeb",
@@ -171,18 +214,20 @@ class SetupGradeAndDiagnosticsTests(unittest.TestCase):
 
         # Custom CRT ref (85 ms) only changes delay recommendations, never shifts absolute grade
         g_custom = compute_setup_grade(
-            _make_analysis(23.5),
+            _make_analysis(23.5 + 2.0 * FRAME_MS),
             crt_reference_ms=85.0,
+            engine_pipeline_frames=BRAWL_OFFLINE_ENGINE_FRAMES,
             install_kind="brawl_online",
         )
         assert g_custom is not None
         self.assertEqual(g_custom.grade, "S")
-        self.assertEqual(g_custom.recommended_crt_delay_frames, 4)
+        self.assertEqual(g_custom.recommended_crt_delay_frames, 3)
 
         # EmissaryRecomp "Vulkan (Auto)" must NOT trigger "test Vulkan" tip
         g_em = compute_setup_grade(
-            _make_analysis(45.0),
+            _make_analysis(45.0 + 2.0 * FRAME_MS),
             crt_reference_ms=PPLUS_CRT_REFERENCE_ESTIMATE_MS,
+            engine_pipeline_frames=BRAWL_OFFLINE_ENGINE_FRAMES,
             gfx_backend="Vulkan (Auto)",
             install_kind="emissary_recomp",
         )

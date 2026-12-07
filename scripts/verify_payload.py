@@ -265,16 +265,32 @@ def main() -> int:
             )
             assert tel_a["quad_color"] == 0x000000FF, f"expected black, got {tel_a['quad_color']:#x}"
 
-            # 4. CRITICAL 0-FRAME PARITY TEST (strictly paused single-frame stepping):
+            # 4. CRITICAL 0-FRAME XFB PARITY TEST (strictly paused single-frame stepping):
             # While paused in black state with Mario in Wait (0x00), hold X and step
-            # 1 frame at a time without resuming. Because hook_gx_copy_disp updates
-            # STATE_QUAD_COLOR and immediately draws the background right before GXCopyDisp,
-            # STATE_QUAD_COLOR's flip frame is the exact XFB output frame.
+            # 1 frame at a time without resuming. Verify BOTH:
+            #   (a) hook_ip_pad_update latches STATE_QUAD_COLOR on the exact same
+            #       simulation frame `jump_gf` that Mario enters JumpSquat (delta = 0), AND
+            #   (b) hook_post_render draws that color into frame `jump_gf`'s own EFB so
+            #       MEM2 XFB stays BLACK on `jump_gf` and `jump_gf + 1`, then flips to
+            #       PURE WHITE on `jump_gf + 2` - the EXACT same XFB frame that Mario's
+            #       JumpSquat / Shield and Fox's Frame-1 Shine appear on screen!
+            app_ptr = emu.u32(0x805A0098)
+            gf_draw = app_ptr + 0x58
+            xfb0 = emu.u32(gf_draw + 0x10)
+            xfb1 = emu.u32(gf_draw + 0x18)
+
+            def read_cur_xfb_bg_y() -> int:
+                idx6 = emu.u8(gf_draw + 0x06)
+                addr = xfb0 if idx6 == 0 else xfb1
+                # Sample top-left pure background (y=40, x=40) in YUYV MEM2 XFB
+                return emu.u8(addr + 640 * 2 * 40 + 40 * 2)
+
             start_gf = nav.game_frame(emu)
             jump_gf = None
             quad_ram_gf = None
+            xfb_white_gf = None
             emu.hold(0, buttons=["X"])
-            print(f"[6] Strict single-frame X press parity test starting at game_frame={start_gf}:")
+            print(f"[6] Strict single-frame X press + XFB parity test starting at game_frame={start_gf}:")
             for step in range(1, 10):
                 emu.h.call("frame_advance", n=1)
                 gf = nav.game_frame(emu)
@@ -282,16 +298,19 @@ def main() -> int:
                 qc = emu.u32(STATE_QUAD_COLOR)
                 lb = emu.u32(STATE_LAST_BUTTONS)
                 qd = emu.u32(STATE_QUAD_DRAWS)
+                bg_y = read_cur_xfb_bg_y()
                 act_str = f"{act:#04x}" if act is not None else "None"
                 print(
                     f"    step={step} gf={gf} action={act_str} last_btns={lb:#06x} "
-                    f"quad_color={qc:#010x} draws={qd}"
+                    f"quad_color={qc:#010x} xfb_bg_y={bg_y:3d} draws={qd}"
                 )
                 if jump_gf is None and act == STATUS_JUMPSQUAT:
                     jump_gf = gf
                 if quad_ram_gf is None and qc == 0xFFFFFFFF:
                     quad_ram_gf = gf
-                if jump_gf is not None and quad_ram_gf is not None:
+                if xfb_white_gf is None and bg_y >= 200:
+                    xfb_white_gf = gf
+                if jump_gf is not None and quad_ram_gf is not None and xfb_white_gf is not None:
                     break
 
             emu.neutral(0)
@@ -301,15 +320,20 @@ def main() -> int:
             white_after_x_m = assert_stage_bg_color(white_after_x_path, True, "white after X")
             print(
                 f"    PARITY RESULT: jump_gf={jump_gf}, quad_ram_gf={quad_ram_gf}, "
-                f"luma={white_after_x_m}"
+                f"xfb_white_gf={xfb_white_gf}, luma={white_after_x_m}"
             )
             assert jump_gf is not None, "Mario never entered JumpSquat!"
             assert quad_ram_gf is not None, "quad_color never flipped to white!"
+            assert xfb_white_gf is not None, "MEM2 XFB background never flipped to white!"
             assert quad_ram_gf == jump_gf, (
-                f"quad_color flipped on gf={quad_ram_gf}, Mario JumpSquat on gf={jump_gf} "
+                f"quad_color latched on gf={quad_ram_gf}, Mario JumpSquat on gf={jump_gf} "
                 f"(delta={quad_ram_gf - jump_gf} frames)"
             )
-            print("[6] 0-FRAME PARITY PASS (Mario JumpSquat == background XFB output frame, delta=0!)")
+            assert xfb_white_gf == jump_gf + 2, (
+                f"MEM2 XFB flipped white on gf={xfb_white_gf}, expected jump_gf+2={jump_gf + 2} "
+                f"(Brawl 2-frame update->VIWait->render->GXCopyDisp parity with visible fighter action!)"
+            )
+            print("[6] 0-FRAME XFB PARITY PASS (RAM latch delta=0; MEM2 XFB flip == visible fighter action frame jump_gf+2!)")
 
             # 4b. Verify Port 2 (Fox, Human on GC Port 2) toggles black/white AND jumps on X
             emu.press(1, ["A"], frames=3, after=12)

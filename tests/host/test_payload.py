@@ -17,8 +17,9 @@ from pplus_lag_test.payload import (  # noqa: E402
     GCT_HEADER,
     HOOK_CAM_G3D_FOV_ADDR,
     HOOK_CAM_GX_FOV_ADDR,
-    HOOK_GX_COPY_DISP_ADDR,
+    HOOK_IP_PAD_UPDATE_ADDR,
     HOOK_PATCHES,
+    HOOK_POST_RENDER_ADDR,
     HOOK_SET_NEXT_SEQ_ADDR,
     HOOK_SQVSMELEE_STATE15_ADDR,
     PATCH_NAME,
@@ -53,7 +54,8 @@ class PayloadTests(unittest.TestCase):
         self.assertEqual(words, PAYLOAD_WORDS)
         self.assertEqual(syms["hook_set_next_seq"], HOOK_SET_NEXT_SEQ_ADDR)
         self.assertEqual(syms["hook_sqvsmelee_state15"], HOOK_SQVSMELEE_STATE15_ADDR)
-        self.assertEqual(syms["hook_gx_copy_disp"], HOOK_GX_COPY_DISP_ADDR)
+        self.assertEqual(syms["hook_ip_pad_update"], HOOK_IP_PAD_UPDATE_ADDR)
+        self.assertEqual(syms["hook_post_render"], HOOK_POST_RENDER_ADDR)
         self.assertEqual(syms["hook_cam_g3d_fov"], HOOK_CAM_G3D_FOV_ADDR)
         self.assertEqual(syms["hook_cam_gx_fov"], HOOK_CAM_GX_FOV_ADDR)
         self.assertEqual(
@@ -75,16 +77,20 @@ class PayloadTests(unittest.TestCase):
             HOOK_PATCHES[1].new_word,
         )
         self.assertEqual(
-            encode_ppc_branch(0x80023FE0, HOOK_GX_COPY_DISP_ADDR, link=True),
+            encode_ppc_branch(0x800176A4, HOOK_IP_PAD_UPDATE_ADDR, link=True),
             HOOK_PATCHES[4].new_word,
         )
         self.assertEqual(
-            encode_ppc_branch(0x80019438, HOOK_CAM_G3D_FOV_ADDR, link=False),
+            encode_ppc_branch(0x800179B4, HOOK_POST_RENDER_ADDR, link=True),
             HOOK_PATCHES[5].new_word,
         )
         self.assertEqual(
-            encode_ppc_branch(0x80018E80, HOOK_CAM_GX_FOV_ADDR, link=False),
+            encode_ppc_branch(0x80019438, HOOK_CAM_G3D_FOV_ADDR, link=False),
             HOOK_PATCHES[6].new_word,
+        )
+        self.assertEqual(
+            encode_ppc_branch(0x80018E80, HOOK_CAM_GX_FOV_ADDR, link=False),
+            HOOK_PATCHES[7].new_word,
         )
         with self.assertRaises(ValueError):
             encode_ppc_branch(0x80000000, 0x80000002)
@@ -180,8 +186,10 @@ class PayloadTests(unittest.TestCase):
         first = generate_rsbe01_ini(existing_ini=existing)
         self.assertIn("$Unrelated Patch", first)
         self.assertIn(f"${PATCH_NAME}", first)
-        self.assertIn("0x80023FE0:dword:", first)
-        self.assertIn(":0x481CDD45", first)
+        self.assertIn("0x800176A4:dword:", first)
+        self.assertIn(":0x48033349", first)
+        self.assertIn("0x800179B4:dword:", first)
+        self.assertIn(":0x4801FB29", first)
         # Re-merging should not duplicate entries
         second = generate_rsbe01_ini(existing_ini=first)
         self.assertEqual(second.count(f"${PATCH_NAME}"), 2)  # [OnFrame] + [OnFrame_Enabled]

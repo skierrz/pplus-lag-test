@@ -1002,14 +1002,15 @@
               <div class="field">
                 <label for="sel-crt">CRT Comparison Baseline</label>
                 <select id="sel-crt" style="width:100%;" onchange="onCrtSelectChange()">
-                  <option value="pplus_est">Console + CRT + PDF (58.2 ms - P+ / Melee Standard)</option>
-                  <option value="brawl_plus1f">Vanilla Brawl / +1f CRT Ref (74.9 ms = 58.2 + 1f)</option>
+                  <option value="pplus_est">Project+ 3.2.1 Wii + CRT (67.0 ms - 2f Brawl Engine + VI)</option>
+                  <option value="melee_crt">Melee Console + CRT + PDF (58.2 ms)</option>
+                  <option value="brawl_plus1f">Vanilla Brawl Wii + CRT (83.7 ms = 67.0 + 1f)</option>
                   <option value="custom">Custom Measured Wii + CRT Baseline...</option>
                 </select>
               </div>
               <div id="custom-crt-wrap" class="field" style="display:none">
                 <label for="in-crt-ms">Custom CRT Reference (ms)</label>
-                <input id="in-crt-ms" type="number" step="0.1" value="58.2" />
+                <input id="in-crt-ms" type="number" step="0.1" value="67.0" />
               </div>
               <div style="display:flex;flex-direction:column;gap:8px;margin-top:10px;">
                 <label class="check-row">
@@ -1192,6 +1193,10 @@
           <p id="res-subtitle" class="subtitle">Select a run from Saved Runs, import a capture, or run a Mock Preview.</p>
         </div>
         <div class="row">
+          <span id="capture-run-wrap" class="row" style="display:none">
+            <label for="sel-capture-run" style="font-size:12px;color:var(--muted);font-weight:600;">Run:</label>
+            <select id="sel-capture-run" onchange="onCaptureRunChange()"></select>
+          </span>
           <label style="font-size:12px;color:var(--muted);font-weight:600;">Compare vs:</label>
           <select id="sel-compare" onchange="onCompareChange()">
             <option value="">None (single run)</option>
@@ -1394,6 +1399,7 @@ let savedRuns = [];
 let currentRunName = "";
 let currentReport = null;
 let compareReport = null;
+let selectedCaptureRunIdx = null;
 let waveformMode = "nits";
 let jobPollTimer = null;
 let pollErrors = 0;
@@ -2394,6 +2400,7 @@ async function loadRun(filename) {
     if (seq !== loadRunSeq) return;
     currentRunName = filename;
     currentReport = rep;
+    selectedCaptureRunIdx = null;
     await refreshRuns();
     if (seq !== loadRunSeq) return;
     renderResults();
@@ -2428,10 +2435,37 @@ function exportCurrentHtml() {
   window.location.href = "/api/runs/" + encodeURIComponent(currentRunName) + "/html";
 }
 
+function getSelectedRunIndex(rep) {
+  if (!rep || !Array.isArray(rep.run_analyses) || !rep.run_analyses.length) return 0;
+  const pidx = Math.trunc(num(rep.primary_run_index, 0));
+  const fallback = (pidx >= 0 && pidx < rep.run_analyses.length) ? pidx : 0;
+  if (rep === currentReport && selectedCaptureRunIdx !== null &&
+      selectedCaptureRunIdx >= 0 && selectedCaptureRunIdx < rep.run_analyses.length) {
+    return selectedCaptureRunIdx;
+  }
+  return fallback;
+}
+
 function getPrimary(rep) {
   if (!rep || !Array.isArray(rep.run_analyses) || !rep.run_analyses.length) return null;
-  const idx = Math.trunc(num(rep.primary_run_index, 0));
+  const idx = getSelectedRunIndex(rep);
   return rep.run_analyses[idx] || rep.run_analyses[0];
+}
+
+function onCaptureRunChange() {
+  const sel = document.getElementById("sel-capture-run");
+  if (!sel || !currentReport) return;
+  selectedCaptureRunIdx = Math.trunc(num(sel.value, 0));
+  renderResults();
+}
+
+function runHasWaveforms(rep, idx) {
+  const r = rep && rep.capture && Array.isArray(rep.capture.runs) && rep.capture.runs[idx];
+  if (!r) return false;
+  return [r.index_chart1, r.index_chart2, r.index_chart3, r.index_chart4].some(v => {
+    const n = Math.trunc(num(v, 65535));
+    return n >= 0 && n < 65535;
+  });
 }
 
 function deltaHtml(valA, valB) {
@@ -2484,12 +2518,35 @@ function renderResults() {
   document.getElementById("res-body").style.display = "block";
 
   const pB = getPrimary(compareReport);
+  const activeRunIdx = getSelectedRunIndex(currentReport);
+  const primaryIdx = Math.trunc(num(currentReport.primary_run_index, 0));
+  const runWrap = document.getElementById("capture-run-wrap");
+  const runSel = document.getElementById("sel-capture-run");
+  if (runWrap && runSel) {
+    if (Array.isArray(currentReport.run_analyses) && currentReport.run_analyses.length > 1) {
+      runWrap.style.display = "flex";
+      runSel.innerHTML = currentReport.run_analyses.map((ra, i) => {
+        const tags = [];
+        if (i === primaryIdx) tags.push("Primary");
+        if (runHasWaveforms(currentReport, i)) tags.push("Waveforms");
+        const suffix = tags.length ? ` [${tags.join(", ")}]` : "";
+        return `<option value="${i}">Run #${i + 1}: ${fmt(ra.average80_ms, 2)} ms (n=${Math.trunc(num(ra.nb_measures))})${suffix}</option>`;
+      }).join("");
+      runSel.value = String(activeRunIdx);
+    } else {
+      runWrap.style.display = "none";
+      runSel.innerHTML = "";
+    }
+  }
   const bd = currentReport.breakdown;
   const bdB = compareReport ? compareReport.breakdown : null;
 
   document.getElementById("res-title").textContent = currentReport.target_emulator || "Project+ Lag Test Result";
+  const runTag = (Array.isArray(currentReport.run_analyses) && currentReport.run_analyses.length > 1)
+    ? `Run #${activeRunIdx + 1} of ${currentReport.run_analyses.length} | `
+    : "";
   document.getElementById("res-subtitle").textContent =
-    `${currentRunName} | n=${Math.trunc(num(p.nb_measures))} (${Math.trunc(num(p.outliers_excluded))} outliers filtered) | Polling ${fmt(p.polling_rate_hz, 1)} Hz`;
+    `${currentRunName} | ${runTag}n=${Math.trunc(num(p.nb_measures))} (${Math.trunc(num(p.outliers_excluded))} outliers filtered) | Polling ${fmt(p.polling_rate_hz, 1)} Hz`;
 
   // Active Rollback / Per-Run Override Badges
   const metaPillsEl = document.getElementById("res-meta-pills");
@@ -2531,8 +2588,10 @@ function renderResults() {
     document.getElementById("grade-summary").textContent = sg.summary || "";
     const recDelta = num(sg.delta_at_recommended_delay_ms);
     const recSign = recDelta >= 0 ? "+" : "";
+    const engMs = num(sg.engine_pipeline_ms, 0);
+    const engPart = engMs > 0.05 ? ` | Brawl/P+ Engine: +${engMs.toFixed(2)} ms` : "";
     document.getElementById("grade-sub").textContent =
-      `0f Baseline: ${fmt(sg.base_0f_ms, 2)} ms | Recommended CRT-Matching Delay: ${Math.trunc(num(sg.recommended_crt_delay_frames))}f ` +
+      `System 0f Score: ${fmt(sg.base_0f_ms, 2)} ms${engPart} | Recommended CRT-Matching Delay: ${Math.trunc(num(sg.recommended_crt_delay_frames))}f ` +
       `(${fmt(sg.projected_at_recommended_delay_ms, 1)} ms, ${recSign}${recDelta.toFixed(1)} ms vs ${fmt(sg.crt_reference_ms, 1)} ms CRT)`;
     const tips = Array.isArray(sg.tuning_tips) ? sg.tuning_tips : [];
     const tipsEl = document.getElementById("grade-tips");
@@ -2553,7 +2612,7 @@ function renderResults() {
     `Median ${fmt(p.median_ms, 2)} ms | 10%-90%: ${fmt(p.quantile10_ms, 1)} to ${fmt(p.quantile90_ms, 1)} ms`;
 
   // KPI 2: vs CRT
-  const crtMs = num(currentReport.crt_reference_ms, 58.2);
+  const crtMs = num(currentReport.crt_reference_ms, 67.0);
   const deltaCrt = avg80 - crtMs;
   const headroomFrames = (crtMs - avg80) / FRAME_MS;
   const kpiCrt = document.getElementById("kpi-crt");
@@ -2634,12 +2693,25 @@ function renderResults() {
     const pollHz = fmt(bd.polling_rate_hz, 0);
     const unattr = num(bd.unattributed_system_ms);
     const parts = [
-      { label: "59.94 Hz Engine", ms: num(bd.game_quantization_ms), color: "#38bdf8", desc: "Half-frame quantization (16.683 / 2)" },
+      { label: "59.94 Hz Quantization", ms: num(bd.game_quantization_ms), color: "#38bdf8", desc: "Average half-frame phase (16.683 / 2)" },
+    ];
+    if (num(bd.engine_pipeline_ms) > 0.05) {
+      const ef = Math.trunc(num(bd.engine_pipeline_frames, Math.round(num(bd.engine_pipeline_ms) / FRAME_MS)));
+      parts.push({
+        label: `Brawl / P+ Engine (${ef}f)`,
+        ms: num(bd.engine_pipeline_ms),
+        color: "#2dd4bf",
+        desc: ef === 2
+          ? "update -> VIWaitForRetrace -> render -> next-field GXCopyDisp (2f offline)"
+          : "render -> next-field GXCopyDisp (1f w/ LoopTop pacing)",
+      });
+    }
+    parts.push(
       { label: `Scanout (${hz} Hz)`, ms: num(bd.display_scanout_ms), color: "#818cf8", desc: `Vertical center scanout (500 / ${hz} Hz)` },
       { label: "Pixel Response", ms: num(bd.pixel_response_ms), color: "#34d399", desc: "Estimated 0% to 80% luminance transition" },
       { label: `USB Poll (${pollHz} Hz)`, ms: num(bd.usb_polling_ms), color: "#f59e0b", desc: `500 / ${pollHz} Hz` },
-      { label: "GCC Wire", ms: num(bd.gcc_controller_ms), color: "#94a3b8", desc: "GameCube controller wire overhead" },
-    ];
+      { label: "GCC Wire", ms: num(bd.gcc_controller_ms), color: "#94a3b8", desc: "GameCube controller wire overhead" }
+    );
     if (num(bd.added_delay_ms) > 0.05) {
       parts.push({
         label: `Active Delay (${(num(bd.added_delay_ms) / FRAME_MS).toFixed(0)}f)`,
@@ -2751,18 +2823,23 @@ function setWaveformMode(mode) {
 }
 
 function getActiveWaveforms() {
-  if (!currentReport) return { series: [], tickMs: 0.1, unit: "ADC", hasNits: false };
+  if (!currentReport) return { series: [], tickMs: 0.1, unit: "ADC", hasNits: false, ownerRunIdx: -1 };
   const cap = currentReport.capture;
-  const pidx = Math.trunc(num(currentReport.primary_run_index, 0));
-  const run = cap && Array.isArray(cap.runs) && cap.runs[pidx];
+  const pidx = getSelectedRunIndex(currentReport);
+  let ownerRunIdx = pidx;
+  if (cap && Array.isArray(cap.runs) && !runHasWaveforms(currentReport, pidx)) {
+    const charted = cap.runs.findIndex((_, i) => runHasWaveforms(currentReport, i));
+    if (charted >= 0) ownerRunIdx = charted;
+  }
+  const run = cap && Array.isArray(cap.runs) && (cap.runs[ownerRunIdx] || cap.runs[pidx]);
   const rawUs = num(run && run.microseconds_between_adc_reads, 100);
   const tickMs = (rawUs > 0 ? rawUs : 100) / 1000.0;
   const hasNits = Array.isArray(currentReport.waveforms_nits) && currentReport.waveforms_nits.length > 0;
   if (waveformMode === "nits" && hasNits) {
-    return { series: currentReport.waveforms_nits, tickMs, unit: "nits", hasNits };
+    return { series: currentReport.waveforms_nits, tickMs, unit: "nits", hasNits, ownerRunIdx };
   }
   const raw = (cap && Array.isArray(cap.waveforms)) ? cap.waveforms : [];
-  return { series: raw, tickMs, unit: "ADC", hasNits };
+  return { series: raw, tickMs, unit: "ADC", hasNits, ownerRunIdx };
 }
 
 function setupCanvas(canvas) {
@@ -2785,12 +2862,17 @@ function drawWaveforms(hoverX) {
   const { ctx, w, h } = setupCanvas(canvas);
   ctx.clearRect(0, 0, w, h);
 
-  const { series, tickMs, unit, hasNits } = getActiveWaveforms();
+  const { series, tickMs, unit, hasNits, ownerRunIdx } = getActiveWaveforms();
   document.getElementById("wf-nits").disabled = !hasNits;
   document.getElementById("wf-nits").classList.toggle("active", unit === "nits");
   document.getElementById("wf-adc").classList.toggle("active", unit === "ADC");
 
-  const defaultReadout = "Hover over chart to inspect exact ms and luminance.";
+  const activeIdx = getSelectedRunIndex(currentReport);
+  const ownerNote = (ownerRunIdx >= 0 && ownerRunIdx !== activeIdx &&
+      currentReport && Array.isArray(currentReport.run_analyses) && currentReport.run_analyses.length > 1)
+    ? `Showing saved waveforms from Run #${ownerRunIdx + 1} (adapter stores 4 traces for the latest run). `
+    : "";
+  const defaultReadout = ownerNote + "Hover over chart to inspect exact ms and luminance.";
   const nonEmpty = series.filter(s => Array.isArray(s) && s.length >= 2);
   if (!nonEmpty.length) {
     document.getElementById("wf-readout").textContent = defaultReadout;
@@ -2874,7 +2956,7 @@ function drawHistogram() {
 
   const p = getPrimary(currentReport);
   const cap = currentReport.capture;
-  const pidx = Math.trunc(num(currentReport.primary_run_index, 0));
+  const pidx = getSelectedRunIndex(currentReport);
   const run = cap && Array.isArray(cap.runs) && cap.runs[pidx];
   const rawTicks = cap && Array.isArray(cap.measures_by_run) && cap.measures_by_run[pidx];
   if (!p || !run || !Array.isArray(rawTicks) || !rawTicks.length) {

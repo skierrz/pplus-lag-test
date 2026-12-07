@@ -26,6 +26,8 @@ from typing import Any, Callable
 
 from . import __version__
 from .analysis import (
+    BRAWL_OFFLINE_ENGINE_FRAMES,
+    BRAWL_ONLINE_ENGINE_FRAMES,
     DEFAULT_CRT_REFERENCE_LABEL,
     FRAME_MS,
     PPLUS_CRT_REFERENCE_ESTIMATE_MS,
@@ -1308,6 +1310,7 @@ def build_report_from_capture(
     present_telemetry: PresentTelemetrySummary | None = None,
     overrides_applied: dict[str, Any] | None = None,
     rollback_session: dict[str, Any] | None = None,
+    engine_pipeline_frames: int | None = None,
     extra_notes: list[str] | None = None,
 ) -> FullLagReport:
     """Analyze all runs in an AdapterCapture and assemble a FullLagReport."""
@@ -1342,12 +1345,25 @@ def build_report_from_capture(
         rb_effective and isinstance(rollback_session, dict) and rollback_session.get("host_decode_active")
     )
 
+    if engine_pipeline_frames is not None:
+        eff_engine_frames = max(0, min(10, int(engine_pipeline_frames)))
+    elif eff_kind in ("brawl_online", "brawlback", "emissary_recomp", "project_plus"):
+        if rb_effective and not is_brawlback_target and host_decode_active:
+            # Brawl Online LoopTop pacing + HostDecode: 1f GXCopyDisp + D delay frames
+            eff_engine_frames = BRAWL_ONLINE_ENGINE_FRAMES
+        else:
+            # Offline P+ 3.2.1 (or Brawlback / no-host-decode): 2f Brawl engine pipeline
+            eff_engine_frames = BRAWL_OFFLINE_ENGINE_FRAMES
+    else:
+        eff_engine_frames = 0
+
     refresh_hz = audit.primary_refresh_hz if audit is not None else 60
     breakdown = (
         compute_breakdown(
             primary,
             refresh_hz=refresh_hz,
             measured_active_delay_frames=measured_rb_delay,
+            engine_pipeline_frames=eff_engine_frames,
         )
         if primary is not None
         else None
@@ -1380,6 +1396,7 @@ def build_report_from_capture(
             crt_reference_ms=crt_reference_ms,
             measured_delay_frames=measured_rb_delay,
             host_decode_active=host_decode_active,
+            engine_pipeline_frames=eff_engine_frames,
             refresh_hz=refresh_hz,
             vsync_enabled=eff_vsync,
             gfx_backend=eff_gfx,
@@ -1468,9 +1485,10 @@ def build_report_from_capture(
             f"monitor waveforms reflect the latest run with saved charts."
         )
     notes.append(
-        "CRT reference baseline defaults to Console + CRT + PDF (58.2 ms; Project+ 3.2.1 incorporates "
-        "Project M 2.5's input lag fix and measures 0 extra offline pad-queue frames relative to Melee). "
-        "Override with --crt-reference-ms if you have measured your own Wii + CRT reference."
+        "CRT reference baseline defaults to Project+ 3.2.1 Wii + CRT (67.0 ms = 4.02f: 8.34 ms "
+        "quantization + 0.26 ms GCC + 33.37 ms 2-frame Brawl engine pipeline + 16.68 ms VI swap + "
+        "8.34 ms CRT 50% scanout; Melee Console + CRT + PDF is 58.2 ms). Override with "
+        "--crt-reference-ms if you have measured your own Wii + CRT reference."
     )
     return FullLagReport(
         tool_version=__version__,

@@ -292,12 +292,20 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
     saved_pt = PresentTelemetrySummary.from_dict(raw_saved.get("present_telemetry")) if raw_saved else None
     saved_overrides = raw_saved.get("overrides_applied") if isinstance(raw_saved.get("overrides_applied"), dict) else None
     saved_rb = raw_saved.get("rollback_session") if isinstance(raw_saved.get("rollback_session"), dict) else None
+    saved_bd = raw_saved.get("breakdown") if isinstance(raw_saved.get("breakdown"), dict) else None
+    if is_lam2:
+        saved_eng_frames: int | None = 0
+    elif saved_bd is not None:
+        raw_ef = saved_bd.get("engine_pipeline_frames", 0)
+        saved_eng_frames = int(raw_ef) if isinstance(raw_ef, int) and not isinstance(raw_ef, bool) else 0
+    else:
+        saved_eng_frames = None
 
     report = build_report_from_capture(
         capture,
         audit,
         target_emulator=target_label,
-        install_kind=eff_kind,
+        install_kind=(None if is_lam2 else eff_kind),
         crt_reference_ms=crt_ms,
         crt_reference_label=crt_label,
         include_online_projections=(
@@ -306,6 +314,7 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
         present_telemetry=saved_pt,
         overrides_applied=saved_overrides,
         rollback_session=saved_rb,
+        engine_pipeline_frames=saved_eng_frames,
     )
 
     if report.run_analyses:

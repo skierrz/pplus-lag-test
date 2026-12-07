@@ -596,10 +596,10 @@ class GuiAppState:
         crt_preset = str(payload.get("crt_preset") or "pplus_est")
         if crt_preset == "melee_crt":
             crt_ms = MELEE_CRT_REFERENCE_MS
-            crt_label = DEFAULT_CRT_REFERENCE_LABEL
+            crt_label = "Melee Console + CRT + PDF (58.2 ms)"
         elif crt_preset == "brawl_plus1f":
             crt_ms = BRAWL_VANILLA_CRT_REFERENCE_MS
-            crt_label = "Vanilla Brawl / +1f CRT Ref (74.9 ms)"
+            crt_label = "Vanilla Brawl Wii + CRT (83.7 ms)"
         elif crt_preset == "custom":
             raw_crt = payload.get("crt_reference_ms", PPLUS_CRT_REFERENCE_ESTIMATE_MS)
             try:
@@ -807,6 +807,13 @@ class GuiAppState:
         saved_pt = PresentTelemetrySummary.from_dict(raw_saved.get("present_telemetry")) if raw_saved else None
         saved_ov = raw_saved.get("overrides_applied") if isinstance(raw_saved.get("overrides_applied"), dict) else None
         saved_rb = raw_saved.get("rollback_session") if isinstance(raw_saved.get("rollback_session"), dict) else None
+        saved_bd = raw_saved.get("breakdown") if isinstance(raw_saved.get("breakdown"), dict) else None
+        if is_lam2:
+            saved_eng_frames: int | None = 0
+        elif saved_bd is not None:
+            saved_eng_frames = _safe_int(saved_bd.get("engine_pipeline_frames", 0), 0)
+        else:
+            saved_eng_frames = None
         report = build_report_from_capture(
             capture,
             saved_audit,
@@ -818,6 +825,7 @@ class GuiAppState:
             present_telemetry=saved_pt,
             overrides_applied=saved_ov,
             rollback_session=saved_rb,
+            engine_pipeline_frames=saved_eng_frames,
             extra_notes=[f"Imported from {Path(source_name).name}."],
         )
         self.output_dir.mkdir(parents=True, exist_ok=True)
@@ -1012,13 +1020,13 @@ def _make_handler(state: GuiAppState, port: int) -> type[BaseHTTPRequestHandler]
                                 "ms": PPLUS_CRT_REFERENCE_ESTIMATE_MS,
                                 "label": DEFAULT_CRT_REFERENCE_LABEL,
                             },
-                            "brawl_plus1f": {
-                                "ms": BRAWL_VANILLA_CRT_REFERENCE_MS,
-                                "label": "Vanilla Brawl / +1f CRT Ref (74.9 ms)",
-                            },
                             "melee_crt": {
                                 "ms": MELEE_CRT_REFERENCE_MS,
-                                "label": DEFAULT_CRT_REFERENCE_LABEL,
+                                "label": "Melee Console + CRT + PDF (58.2 ms)",
+                            },
+                            "brawl_plus1f": {
+                                "ms": BRAWL_VANILLA_CRT_REFERENCE_MS,
+                                "label": "Vanilla Brawl Wii + CRT (83.7 ms)",
                             },
                         },
                         "brawl_online": {
@@ -1177,6 +1185,12 @@ def _make_handler(state: GuiAppState, port: int) -> type[BaseHTTPRequestHandler]
                                 eff_kind_html = "brawl_online"
                             else:
                                 eff_kind_html = "project_plus"
+                            saved_bd_html = raw.get("breakdown") if isinstance(raw.get("breakdown"), dict) else None
+                            saved_eng_html: int | None = (
+                                _safe_int(saved_bd_html.get("engine_pipeline_frames", 0), 0)
+                                if saved_bd_html is not None
+                                else None
+                            )
                             rep = build_report_from_capture(
                                 cap,
                                 saved_audit,
@@ -1188,6 +1202,7 @@ def _make_handler(state: GuiAppState, port: int) -> type[BaseHTTPRequestHandler]
                                 present_telemetry=saved_pt,
                                 overrides_applied=saved_ov,
                                 rollback_session=saved_rb,
+                                engine_pipeline_frames=saved_eng_html,
                             )
                             html_bytes = render_html_report(rep).encode("utf-8")
                         except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:

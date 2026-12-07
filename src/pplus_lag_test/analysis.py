@@ -34,13 +34,24 @@ GAME_QUANTIZATION_AVG_MS = FRAME_MS / 2.0  # ~8.342 ms (59.94 Hz uniform phase)
 GCC_POLL_OVERHEAD_MS = 0.26
 OUTLIER_WINDOW_MS = 30.0
 
-# Well-known Console + CRT + Polling Drift Fix reference (50% vertical scanout).
-# Project+ 3.2.1 incorporates Project M 2.5's input lag fix and measures 0 extra offline
-# pad-queue frames on Dolphin relative to Melee, so 58.2 ms is the default baseline.
+# Verified Brawl / Project+ 3.2.1 engine render pipeline depths (PADRead -> GXCopyDisp):
+#   - Offline P+ 3.2.1: 2 frames (33.367 ms):
+#       1f: update(F) -> fn_80023AE4 VIWaitForRetrace(0x80023B1C) -> render(F)
+#       1f: render(F) into EFB -> next field GXCopyDisp(0x80023FE0) -> XFB
+#   - Brawl Online active rollback (Gprb::Session): LoopTop pacing frees an XFB slot before
+#     fn_80023AE4 (loop top -> copy ~1 ms), leaving 1 engine frame (GXCopyDisp) + D delay.
+BRAWL_OFFLINE_ENGINE_FRAMES = 2
+BRAWL_ONLINE_ENGINE_FRAMES = 1
+
+# Physically derived Console + CRT references (50% vertical screen center):
+#   - Melee + PDF (Console + CRT): 58.2 ms (~3.49f; update+render+GXCopyDisp in 1 field)
+#   - Project+ 3.2.1 (Wii + CRT):  67.0 ms (~4.02f; 8.34 quant + 0.26 GCC + 33.37 2f Brawl
+#     engine + 16.68 VI post-retrace field + 8.34 CRT 50% scanout)
+#   - Vanilla Brawl (Wii + CRT):   83.7 ms (~5.02f; +1f unpatched gfPadSystem queue)
 MELEE_CRT_REFERENCE_MS = 58.2
-PPLUS_CRT_REFERENCE_ESTIMATE_MS = MELEE_CRT_REFERENCE_MS
-BRAWL_VANILLA_CRT_REFERENCE_MS = round(MELEE_CRT_REFERENCE_MS + FRAME_MS, 1)  # 74.9 ms (+1f)
-DEFAULT_CRT_REFERENCE_LABEL = "Console + CRT + PDF (58.2 ms)"
+PPLUS_CRT_REFERENCE_ESTIMATE_MS = 67.0
+BRAWL_VANILLA_CRT_REFERENCE_MS = round(PPLUS_CRT_REFERENCE_ESTIMATE_MS + FRAME_MS, 1)  # 83.7 ms (+1f)
+DEFAULT_CRT_REFERENCE_LABEL = "Project+ 3.2.1 Wii + CRT (67.0 ms)"
 
 # Absolute 0-frame setup grade bands matching Lossless Adapter Manager 2's X / SSS..F scale.
 # Grades always evaluate base_0f_ms directly (never shifted by custom CRT targets), while
@@ -82,6 +93,7 @@ class SetupGrade:
     delta_at_2f_ms: float
     tuning_direction: str  # "deoptimize_to_crt" | "at_crt_parity" | "optimize_lower" | "check_calibration"
     tuning_tips: list[str] = field(default_factory=list)
+    engine_pipeline_ms: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -109,6 +121,7 @@ def compute_setup_grade(
     crt_reference_ms: float = PPLUS_CRT_REFERENCE_ESTIMATE_MS,
     measured_delay_frames: int = 0,
     host_decode_active: bool = False,
+    engine_pipeline_frames: int = 0,
     refresh_hz: int = 60,
     vsync_enabled: bool | None = None,
     gfx_backend: str = "",
@@ -116,7 +129,15 @@ def compute_setup_grade(
     borderless_or_windowed: bool = False,
     install_kind: str = "",
 ) -> SetupGrade | None:
-    """Grade a photodiode run on the X / SSS..F scale and suggest CRT-parity tuning."""
+    """Grade a photodiode run on the X / SSS..F scale and suggest CRT-parity tuning.
+
+    ``base_0f_ms`` strips both configured rollback delay and inherent Brawl/P+
+    engine pipeline frames so the letter grade evaluates PC + Dolphin + GPU +
+    Monitor + Adapter overhead on the universal X / SSS..F scale (directly
+    comparable across Melee and Project+), while CRT parity and recommended
+    online delay compare true full-pipeline gameplay latency against
+    ``crt_reference_ms``.
+    """
     if (
         analysis.nb_measures <= 0
         or not math.isfinite(analysis.average80_ms)
@@ -127,10 +148,13 @@ def compute_setup_grade(
         return None
 
     eff_delay = max(0, min(60, int(measured_delay_frames)))
-    # Normalize back to an equivalent 0f baseline for grading, matching LAM2's exact formula
-    # (average80 - delay_frames * 16.683 ms). Never artificially shift the physical floor or
-    # grade bands by custom CRT references; CRT baselines only govern delay/parity recommendations.
-    base_0f_ms = analysis.average80_ms - (eff_delay * FRAME_MS)
+    eff_engine_frames = max(0, min(10, int(engine_pipeline_frames)))
+    engine_ms = eff_engine_frames * FRAME_MS
+
+    # Normalize back to pure 0f system overhead (PC + Dolphin + GPU + Display + Adapter)
+    # for the letter grade so Brawl's inherent 2-frame engine pipeline does not penalize
+    # a low-latency PC setup.
+    base_0f_ms = analysis.average80_ms - (eff_delay * FRAME_MS) - engine_ms
     physical_floor_ms = 11.0
     grade_score_ms = base_0f_ms
 
@@ -145,25 +169,51 @@ def compute_setup_grade(
                 grade, color, summary = g_label, g_color, g_desc
                 break
 
-    # Compute the continuous analog delay and nearest integer delay to match Console + CRT.
-    raw_headroom_frames = (crt_reference_ms - base_0f_ms) / FRAME_MS
-    recommended_delay = max(0, int(round(raw_headroom_frames)))
-    proj_rec_ms = base_0f_ms + recommended_delay * FRAME_MS
+    # Compute true full-pipeline CRT parity & recommended online delay.
+    # For Project+ (eff_engine_frames > 0):
+    #   - True offline P+ latency = base_0f_ms + 2f (33.37 ms Brawl engine pipeline).
+    #   - Brawl Online w/ Host Decode at Delay D >= 1 projects to (D + 1)f engine+delay
+    #     = base_0f_ms + (D + 1) * FRAME_MS (LoopTop pacing removes offline VIWait sleep).
+    #   - Brawlback whole-machine rollback at Delay D projects to base_0f_ms + (2 + D) * FRAME_MS.
+    # For Melee / 0f captures (eff_engine_frames == 0):
+    #   - Delay D projects to base_0f_ms + D * FRAME_MS (standard LAM2 convention).
+    is_brawlback = install_kind == "brawlback"
+    if eff_engine_frames > 0 and not is_brawlback:
+        # Brawl Online w/ Host Decode: total(D) = base_0f_ms + (D + 1) * FRAME_MS for D >= 0
+        raw_headroom_frames = ((crt_reference_ms - base_0f_ms) / FRAME_MS) - 1.0
+        recommended_delay = max(0, int(round(raw_headroom_frames)))
+        proj_rec_ms = base_0f_ms + (recommended_delay + 1) * FRAME_MS
+        proj_2f_ms = base_0f_ms + 3.0 * FRAME_MS  # 1f GXCopyDisp + 2f delay
+        delay_mode_label = "Brawl Online 2f delay (w/ Host Decode)"
+    elif eff_engine_frames > 0 and is_brawlback:
+        offline_total_ms = base_0f_ms + BRAWL_OFFLINE_ENGINE_FRAMES * FRAME_MS
+        raw_headroom_frames = (crt_reference_ms - offline_total_ms) / FRAME_MS
+        recommended_delay = max(0, int(round(raw_headroom_frames)))
+        proj_rec_ms = offline_total_ms + recommended_delay * FRAME_MS
+        proj_2f_ms = offline_total_ms + 2.0 * FRAME_MS
+        delay_mode_label = "Brawlback 2f delay"
+    else:
+        raw_headroom_frames = (crt_reference_ms - base_0f_ms) / FRAME_MS
+        recommended_delay = max(0, int(round(raw_headroom_frames)))
+        proj_rec_ms = base_0f_ms + recommended_delay * FRAME_MS
+        proj_2f_ms = base_0f_ms + 2.0 * FRAME_MS
+        delay_mode_label = "2f delay"
+
     delta_rec_ms = proj_rec_ms - crt_reference_ms
-    delta_2f_ms = (base_0f_ms + 2.0 * FRAME_MS) - crt_reference_ms
+    delta_2f_ms = proj_2f_ms - crt_reference_ms
 
     spread_10_90 = max(0.0, analysis.quantile90_ms - analysis.quantile10_ms)
     tips: list[str] = []
     if grade == "X":
         direction = "check_calibration"
         tips.append(
-            "Measured latency is faster than the 11.0 ms physical floor for a center-screen photodiode test. "
+            "Normalized 0f system latency is faster than the 11.0 ms physical floor for a center-screen photodiode test. "
             "Verify the sensor was held at vertical screen center (not the top edge) and confirm your monitor refresh rate."
         )
     elif delta_2f_ms < -2.5:
         direction = "deoptimize_to_crt"
         tips.append(
-            f"At 2f delay ({base_0f_ms + 2.0 * FRAME_MS:.1f} ms), this setup is {-delta_2f_ms:.1f} ms faster than "
+            f"At {delay_mode_label} ({proj_2f_ms:.1f} ms), this setup is {-delta_2f_ms:.1f} ms faster than "
             f"Console + CRT ({crt_reference_ms:.1f} ms). Analog CRT-matching delay is {raw_headroom_frames:.2f}f; "
             f"use {recommended_delay}f ({proj_rec_ms:.1f} ms, {delta_rec_ms:+.1f} ms vs CRT) to match console timing."
         )
@@ -175,7 +225,7 @@ def compute_setup_grade(
     elif abs(delta_2f_ms) <= 2.5:
         direction = "at_crt_parity"
         tips.append(
-            f"At 2f delay ({base_0f_ms + 2.0 * FRAME_MS:.1f} ms), this setup sits right at Console + CRT parity "
+            f"At {delay_mode_label} ({proj_2f_ms:.1f} ms), this setup sits right at Console + CRT parity "
             f"({delta_2f_ms:+.1f} ms vs {crt_reference_ms:.1f} ms; analog CRT-matching delay: {raw_headroom_frames:.2f}f)."
         )
         if vsync_enabled is False and spread_10_90 > 20.0:
@@ -186,9 +236,9 @@ def compute_setup_grade(
     else:
         direction = "optimize_lower"
         tips.append(
-            f"At 2f delay ({base_0f_ms + 2.0 * FRAME_MS:.1f} ms), this setup is +{delta_2f_ms:.1f} ms slower than "
+            f"At {delay_mode_label} ({proj_2f_ms:.1f} ms), this setup is +{delta_2f_ms:.1f} ms slower than "
             f"Console + CRT ({crt_reference_ms:.1f} ms; analog CRT-matching delay: {max(0.0, raw_headroom_frames):.2f}f). "
-            f"Target {recommended_delay}f delay or reclaim system latency below."
+            f"Target {recommended_delay}f delay ({proj_rec_ms:.1f} ms, {delta_rec_ms:+.1f} ms vs CRT) or reclaim system latency below."
         )
         if vsync_enabled is True:
             tips.append("Disable VSync in the emulator (reclaims ~half a display refresh cycle).")
@@ -227,6 +277,7 @@ def compute_setup_grade(
         delta_at_2f_ms=round(delta_2f_ms, 2),
         tuning_direction=direction,
         tuning_tips=tips,
+        engine_pipeline_ms=round(engine_ms, 2),
     )
 
 
@@ -618,7 +669,7 @@ class RunAnalysis:
 
 @dataclass
 class LagBreakdown:
-    """Decomposed latency budget for an offline Project+ Dolphin setup."""
+    """Decomposed latency budget for a Project+ Dolphin / Recomp setup."""
 
     measured_avg80_ms: float
     refresh_hz: int
@@ -631,6 +682,8 @@ class LagBreakdown:
     added_delay_ms: float
     attributable_total_ms: float
     unattributed_system_ms: float
+    engine_pipeline_ms: float = 0.0
+    engine_pipeline_frames: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -781,6 +834,7 @@ def compute_breakdown(
     *,
     refresh_hz: int = 60,
     measured_active_delay_frames: int = 0,
+    engine_pipeline_frames: int = 0,
 ) -> LagBreakdown:
     """Break measured average latency into known physical/emulation components."""
     eff_refresh = max(refresh_hz, 1)
@@ -789,8 +843,11 @@ def compute_breakdown(
     usb_poll_ms = 500.0 / eff_poll
     total_delay_frames = max(0, int(analysis.added_delay_frames)) + max(0, int(measured_active_delay_frames))
     delay_ms = total_delay_frames * FRAME_MS
+    eff_engine_frames = max(0, min(10, int(engine_pipeline_frames)))
+    engine_ms = eff_engine_frames * FRAME_MS
     attributable = (
         GAME_QUANTIZATION_AVG_MS
+        + engine_ms
         + scanout_ms
         + analysis.response_0_80_ms
         + usb_poll_ms
@@ -810,6 +867,8 @@ def compute_breakdown(
         added_delay_ms=delay_ms,
         attributable_total_ms=attributable,
         unattributed_system_ms=unattributed,
+        engine_pipeline_ms=engine_ms,
+        engine_pipeline_frames=eff_engine_frames,
     )
 
 
@@ -824,14 +883,16 @@ def build_brawl_online_projections(
 ) -> list[OnlineProjectionRow]:
     """Project effective Brawl Online latency from an offline Project+ measurement.
 
-    In Brawl Online's gameplay-rollback session (Gprb::Session) on a GameCube
-    adapter:
-      - Offline test runs at 0f added delay with Brawl's native pad queue.
-      - Online GekkoNet adds ``+D * 16.683 ms`` local input delay.
-      - Online GC ``PadsHostDecoded`` bypasses Brawl's async pad-thread queue,
-        saving up to ``-1f (-16.683 ms)`` relative to offline Brawl polling.
-      - Online adaptive present pacing adds ``0 to +8 ms`` hold when enabled
-        (``0 ms`` when disabled or offline).
+    Verified against Brawl's mainLoop (0x800171B4) and Brawl Online's Gprb::Session:
+      - Offline Project+ 3.2.1 has 2 engine frames (33.37 ms) from PADRead to GXCopyDisp:
+        1f (update -> VIWaitForRetrace at 0x80023B1C -> render) + 1f (render -> next GXCopyDisp).
+      - Online Gprb::Session moves frame pacing to LoopTop so fn_80023AE4 finds a free XFB
+        slot (~1 ms loop top -> copy), eliminating the offline update->render VIWait sleep.
+      - With GC Host Decode (PadsHostDecoded), online delay D >= 1 costs (D + 1) frames
+        total = ``offline + (D - 1) * 16.683 ms`` (Delay 1 ~= offline; Delay 2 ~= offline + 1f).
+      - Without Host Decode (e.g. Wii Remote or host decode off), online delay D costs
+        (D + 2) frames total = ``offline + D * 16.683 ms``.
+      - Online adaptive present pacing adds ``0 to +8 ms`` hold when enabled.
     """
     pacing_str = "0 to +8.0 ms (adaptive)" if rollback_present_pacing else "0.0 ms (disabled)"
     offline_name = target_emulator.strip() or "Project+ Dolphin"
@@ -847,7 +908,7 @@ def build_brawl_online_projections(
             projected_with_host_decode_ms=offline_avg80_ms,
             present_pacing_range_ms="0.0 ms (offline)",
             vs_crt_delta_ms=offline_avg80_ms - crt_reference_ms,
-            notes=f"Direct photodiode measurement ({stage_label}) with 0-frame payload parity.",
+            notes=f"Direct photodiode measurement ({stage_label}) at 0-frame XFB parity with fighter actions (2f Brawl engine).",
         )
     )
 
@@ -873,8 +934,8 @@ def build_brawl_online_projections(
     for label, d_frames, note in scenarios:
         raw_add = d_frames * FRAME_MS
         no_hd = offline_avg80_ms + raw_add
-        # PadsHostDecoded saves up to ~1 frame on GC adapters online
-        with_hd = offline_avg80_ms + (d_frames - 1) * FRAME_MS
+        # LoopTop pacing + PadsHostDecoded -> (D + 1)f total vs offline's 2f = offline + (D - 1)f
+        with_hd = max(0.0, offline_avg80_ms + (d_frames - 1) * FRAME_MS)
         rows.append(
             OnlineProjectionRow(
                 scenario=label,
@@ -1188,7 +1249,7 @@ def render_html_report(report: FullLagReport) -> str:
           <div style="flex:1;">
             <div style="font-weight:700;font-size:1.02rem;color:#f8fafc;">{esc(g.summary)}</div>
             <div class="muted" style="margin-top:3px;">
-              0f Baseline: <code>{g.base_0f_ms:.2f} ms</code> |
+              System 0f Score: <code>{g.base_0f_ms:.2f} ms</code>{f" | Brawl/P+ Engine: <code>+{g.engine_pipeline_ms:.2f} ms</code>" if g.engine_pipeline_ms > 0.0 else ""} |
               Recommended CRT-Matching Delay: <code>{g.recommended_crt_delay_frames}f</code>
               ({g.projected_at_recommended_delay_ms:.1f} ms, {rec_sign}{g.delta_at_recommended_delay_ms:.1f} ms vs {g.crt_reference_ms:.1f} ms CRT)
             </div>
@@ -1277,6 +1338,13 @@ def render_html_report(report: FullLagReport) -> str:
     breakdown_html = ""
     if report.breakdown is not None:
         b = report.breakdown
+        engine_row_html = (
+            f"<tr><td>Brawl / Project+ Engine Pipeline ({b.engine_pipeline_frames}f)</td>"
+            f"<td>{b.engine_pipeline_ms:.2f} ms</td>"
+            f"<td>{'update -> VIWaitForRetrace -> render -> next-field GXCopyDisp (2f offline)' if b.engine_pipeline_frames == 2 else 'render -> next-field GXCopyDisp (1f w/ LoopTop pacing)'}</td></tr>"
+            if b.engine_pipeline_ms > 0.0
+            else ""
+        )
         delay_row_html = (
             f"<tr><td>Active Rollback / Added Input Delay</td><td>{b.added_delay_ms:.2f} ms</td>"
             f"<td>{b.added_delay_ms / FRAME_MS:.1f}f configured delay</td></tr>"
@@ -1289,6 +1357,7 @@ def render_html_report(report: FullLagReport) -> str:
           <thead><tr><th>Component</th><th>Contribution</th><th>Notes</th></tr></thead>
           <tbody>
             <tr><td>59.94 Hz Game Frame Quantization</td><td>{b.game_quantization_ms:.2f} ms</td><td>Average half-frame phase (16.683 / 2)</td></tr>
+            {engine_row_html}
             <tr><td>Display Scanout ({b.refresh_hz} Hz, center)</td><td>{b.display_scanout_ms:.2f} ms</td><td>500 / {b.refresh_hz} Hz</td></tr>
             <tr><td>Display Pixel Response (0% to 80%)</td><td>{b.pixel_response_ms:.2f} ms</td><td>Estimated from 10% / 60% / 80% thresholds</td></tr>
             <tr><td>Adapter USB Polling ({b.polling_rate_hz:.0f} Hz)</td><td>{b.usb_polling_ms:.2f} ms</td><td>500 / {b.polling_rate_hz:.0f} Hz</td></tr>
@@ -1334,9 +1403,9 @@ def render_html_report(report: FullLagReport) -> str:
             )
             proj_html = f"""
         <h2>Brawl Online Effective Latency Projections</h2>
-        <p class="muted">Brawl Online runs 0f added delay offline. Online GC matches enable host-decoded inputs (saving up to 1f vs Brawl's native async pad queue), add GekkoNet local delay by ping/profile, and optionally add 0 to 8 ms adaptive present pacing.</p>
+        <p class="muted">Offline Project+ 3.2.1 runs with a 2-frame internal Brawl engine pipeline (update -&gt; VIWaitForRetrace -&gt; render -&gt; GXCopyDisp). Online GC matches pace at LoopTop (removing the update-&gt;render VIWait sleep) with host-decoded inputs, so Delay D costs (D + 1) frames total (Delay 1 ~= offline, Delay 2 ~= offline + 1f), plus optional 0 to 8 ms adaptive present pacing.</p>
         <table>
-          <thead><tr><th>Scenario</th><th>Delay</th><th>Est. Online (w/ Host Decode)</th><th>Conservative (+D Raw)</th><th>Present Pacing</th><th>vs CRT Ref</th><th>Notes</th></tr></thead>
+          <thead><tr><th>Scenario</th><th>Delay</th><th>Est. Online (w/ Host Decode)</th><th>No Host Decode (+D Raw)</th><th>Present Pacing</th><th>vs CRT Ref</th><th>Notes</th></tr></thead>
           <tbody>{rows}</tbody>
         </table>
         """

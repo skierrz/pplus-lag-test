@@ -1516,7 +1516,7 @@ class MockAdapterClient:
     def __init__(
         self,
         *,
-        mean_latency_ms: float = 34.5,
+        mean_latency_ms: float = 56.5,
         polling_rate_hz: float = 1000.0,
         sample_count: int = 100,
     ) -> None:
@@ -1613,13 +1613,15 @@ class MockAdapterClient:
             total_length_of_a_steady_state_iteration_in_us=150000,
         )
 
-        # Generate synthetic 600-sample (60 ms @ 100 us) photodiode rise curves.
+        # Generate synthetic photodiode rise curves (at least 600 samples / 60 ms @ 100 us,
+        # auto-extended so 50-70 ms P+ mock latencies display the complete rise transition).
         # Matches real firmware's 16x-oversampled 12-bit ADC sums (690*16 .. 2850*16).
+        wf_len = max(600, int(round(self.mean_latency_ms * 10.0)) + 160)
         waveforms: list[list[int]] = []
         for shift in (-40, -10, 15, 45):
             rise_start = int(round(self.mean_latency_ms * 10.0)) + shift - 25
             curve: list[int] = []
-            for t in range(600):
+            for t in range(wf_len):
                 if t < rise_start:
                     adc = 690 * 16
                 elif t < rise_start + 35:
