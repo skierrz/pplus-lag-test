@@ -12,8 +12,10 @@
 #   +0x0C: u32 quad_draws      (count of full-screen quads rendered)
 #   +0x10: u32 last_buttons    (last ports 0..3 gfPadStatus button mask read)
 #   +0x14: u32 rumble_pulses   (count of PADControlMotor on-bursts issued)
+#   +0x18: u32 in_melee_active (1 while in started scMelee, 0 otherwise)
+#   +0x1C: f32 cam_fov_scratch (scratch float slot for camera FOV override)
 #
-# Four conditional hook sites (RSBE01 rev 2):
+# Six conditional hook sites (RSBE01 rev 2):
 #   1. 0x8002D644 (gfSceneManager::setNextSequence + 4, orig 0x7C0802A6 mflr r0):
 #      b hook_set_next_seq       - boot straight into sqVsMelee (placed +4 past
 #                                  prologue so Syringe hooks at 0x8002D640 stay intact)
@@ -22,12 +24,17 @@
 #   3. 0x80110310..0x80110314 (scMelee pause input check, orig 0x3CA08046, 0x38A5D908):
 #      li r3, 0; blr             - suppress pause against adapter setup macro
 #   4. 0x80023FE0 (bl GXCopyDisp in fn_80023ECC, orig 0x481CDD45):
-#      bl hook_gx_copy_disp      - boot-ready rumble + frame-accurate white/black quad
+#      bl hook_gx_copy_disp      - boot-ready rumble + stage-visible white/black background
+#   5. 0x80019438 (gfCamera::setG3DCamera, orig 0xEC200072 fmuls f1,f0,f1):
+#      b hook_cam_g3d_fov        - zoom out 3D stage camera (80 deg) keeping all draw calls
+#   6. 0x80018E80 (gfCamera::setGX, orig 0xEC210032 fmuls f1,f1,f0):
+#      b hook_cam_gx_fov         - keep direct-GX 3D camera aligned with zoomed-out stage
 
 .equ PAYLOAD_BASE,          0x80003900
 .equ STATE_BASE,            0x80003F80
 
 # Verified RSBE01 rev 2 global data pointers (function targets in lag_test_payload.ld)
+.equ G_GF_CAMERA_MANAGER,   0x8059FFC0
 .equ G_GF_PAD_SYSTEM,       0x805A0040
 .equ G_GF_SCENE_MANAGER,    0x805A0060
 .equ G_GAME_GLOBAL,         0x805A00E0
@@ -191,6 +198,12 @@ hook_gx_copy_disp:
     stw     r30, 0x60(r1)
     stw     r31, 0x64(r1)
 
+    # Default in_melee_active = 0 until verified inside started scMelee
+    lis     r28, STATE_BASE@h
+    ori     r28, r28, STATE_BASE@l
+    li      r0, 0
+    stw     r0, 0x18(r28)
+
     # Check if current scene is started scMelee
     lis     r11, G_GF_SCENE_MANAGER@ha
     lwz     r11, G_GF_SCENE_MANAGER@l(r11)
@@ -224,9 +237,9 @@ hook_gx_copy_disp:
     cmpwi   r0, 0
     beq     .Ldo_copy_disp
 
-    # State pointer in r28
-    lis     r28, STATE_BASE@h
-    ori     r28, r28, STATE_BASE@l
+    # Mark started scMelee active so camera zoom-out hooks engage cleanly
+    li      r0, 1
+    stw     r0, 0x18(r28)
 
     # --- Step A: Read all 4 GameCube ports via gfPadSystem::getGamePadStatus ---
     li      r29, 0                      # merged button bits (ports 0..3)
@@ -317,7 +330,7 @@ hook_gx_copy_disp:
     addi    r11, r11, 1
     stw     r11, 0x0C(r28)
 
-    # --- Step C: Stage-visible white/black background + side photodiode bands + 50% ticks ---
+    # --- Step C: Zoomed-out stage-visible pure white/black background (zero colored bars) ---
     bl      FN_DRAW_PRIM_ENV
 
     li      r3, 0                       # GX_BM_NONE (direct overwrite)
@@ -406,9 +419,9 @@ hook_gx_copy_disp:
     stw     r8, 0(r12)
     stw     r30, 0(r12)
 
-    # Pass 2: Guaranteed unobstructed pure white/black side photodiode bands (0..124,
-    # 516..640) and upper sky trim (0..56), plus crisp 50% vertical-center ticks on the
-    # outermost left (0..14) & right (626..640) edges at y=238..242.
+    # Pass 2: Pure white/black outer perimeter cleanup (Left 0..150, Right 490..640,
+    # Top 0..136, Bottom 424..480) to erase wide-FOV skybox dome rims with ZERO colored
+    # overlays or contamination while keeping the zoomed-out 3D stage & fighters intact.
     li      r3, 0                       # compare_enable = false
     li      r4, 7                       # GX_ALWAYS
     li      r5, 1                       # update_enable = true (keeps copy-clear Z working)
@@ -416,39 +429,79 @@ hook_gx_copy_disp:
 
     li      r3, 0x80                    # GX_QUADS
     li      r4, 1                       # GX_VTXFMT1
-    li      r5, 20                      # 5 quads * 4 vertices
+    li      r5, 16                      # 4 quads * 4 vertices
     bl      FN_GX_BEGIN
 
     lis     r12, GX_FIFO_HI
     ori     r12, r12, GX_FIFO_LO
     lis     r8, 0xC000                  # -2.0f
+    li      r9, 0                       #  0.0f
 
-    # Quad 1: Left photodiode band (0..124, 0..480)
-    li      r5, 0                       #   0.0f
-    lis     r6, 0x42F8                  # 124.0f
+    # Quad 1: Left border (0..150, 0..480)
+    lis     r6, 0x4316                  # 150.0f
+    lis     r7, 0x43F0                  # 480.0f
+    stw     r9, 0(r12)
+    stw     r9, 0(r12)
+    stw     r8, 0(r12)
+    stw     r30, 0(r12)
+    stw     r6, 0(r12)
+    stw     r9, 0(r12)
+    stw     r8, 0(r12)
+    stw     r30, 0(r12)
+    stw     r6, 0(r12)
+    stw     r7, 0(r12)
+    stw     r8, 0(r12)
+    stw     r30, 0(r12)
+    stw     r9, 0(r12)
+    stw     r7, 0(r12)
+    stw     r8, 0(r12)
+    stw     r30, 0(r12)
+
+    # Quad 2: Right border (490..640, 0..480)
+    lis     r5, 0x43F5                  # 490.0f
+    lis     r6, 0x4420                  # 640.0f
+    stw     r5, 0(r12)
+    stw     r9, 0(r12)
+    stw     r8, 0(r12)
+    stw     r30, 0(r12)
+    stw     r6, 0(r12)
+    stw     r9, 0(r12)
+    stw     r8, 0(r12)
+    stw     r30, 0(r12)
+    stw     r6, 0(r12)
+    stw     r7, 0(r12)
+    stw     r8, 0(r12)
+    stw     r30, 0(r12)
+    stw     r5, 0(r12)
+    stw     r7, 0(r12)
+    stw     r8, 0(r12)
+    stw     r30, 0(r12)
+
+    # Quad 3: Top border (150..490, 0..136)
+    lis     r5, 0x4316                  # 150.0f
+    lis     r6, 0x43F5                  # 490.0f
+    lis     r7, 0x4308                  # 136.0f
+    stw     r5, 0(r12)
+    stw     r9, 0(r12)
+    stw     r8, 0(r12)
+    stw     r30, 0(r12)
+    stw     r6, 0(r12)
+    stw     r9, 0(r12)
+    stw     r8, 0(r12)
+    stw     r30, 0(r12)
+    stw     r6, 0(r12)
+    stw     r7, 0(r12)
+    stw     r8, 0(r12)
+    stw     r30, 0(r12)
+    stw     r5, 0(r12)
+    stw     r7, 0(r12)
+    stw     r8, 0(r12)
+    stw     r30, 0(r12)
+
+    # Quad 4: Bottom border (150..490, 424..480)
+    lis     r9, 0x43D4                  # 424.0f
     lis     r7, 0x43F0                  # 480.0f
     stw     r5, 0(r12)
-    stw     r5, 0(r12)
-    stw     r8, 0(r12)
-    stw     r30, 0(r12)
-    stw     r6, 0(r12)
-    stw     r5, 0(r12)
-    stw     r8, 0(r12)
-    stw     r30, 0(r12)
-    stw     r6, 0(r12)
-    stw     r7, 0(r12)
-    stw     r8, 0(r12)
-    stw     r30, 0(r12)
-    stw     r5, 0(r12)
-    stw     r7, 0(r12)
-    stw     r8, 0(r12)
-    stw     r30, 0(r12)
-
-    # Quad 2: Right photodiode band (516..640, 0..480)
-    lis     r5, 0x4401                  # 516.0f
-    lis     r6, 0x4420                  # 640.0f
-    li      r9, 0                       #   0.0f
-    stw     r5, 0(r12)
     stw     r9, 0(r12)
     stw     r8, 0(r12)
     stw     r30, 0(r12)
@@ -464,72 +517,6 @@ hook_gx_copy_disp:
     stw     r7, 0(r12)
     stw     r8, 0(r12)
     stw     r30, 0(r12)
-
-    # Quad 3: Top sky trim (124..516, 0..56)
-    lis     r5, 0x42F8                  # 124.0f
-    lis     r6, 0x4401                  # 516.0f
-    lis     r7, 0x4260                  #  56.0f
-    stw     r5, 0(r12)
-    stw     r9, 0(r12)
-    stw     r8, 0(r12)
-    stw     r30, 0(r12)
-    stw     r6, 0(r12)
-    stw     r9, 0(r12)
-    stw     r8, 0(r12)
-    stw     r30, 0(r12)
-    stw     r6, 0(r12)
-    stw     r7, 0(r12)
-    stw     r8, 0(r12)
-    stw     r30, 0(r12)
-    stw     r5, 0(r12)
-    stw     r7, 0(r12)
-    stw     r8, 0(r12)
-    stw     r30, 0(r12)
-
-    # Quad 4 & 5: Outer-edge 50% vertical-center ticks (cyan #22D3EEFF, y=238..242)
-    lis     r10, 0x22D3
-    ori     r10, r10, 0xEEFF
-    lis     r9, 0x436E                  # 238.0f
-    lis     r7, 0x4372                  # 242.0f
-
-    li      r5, 0                       #   0.0f
-    lis     r6, 0x4160                  #  14.0f
-    stw     r5, 0(r12)
-    stw     r9, 0(r12)
-    stw     r8, 0(r12)
-    stw     r10, 0(r12)
-    stw     r6, 0(r12)
-    stw     r9, 0(r12)
-    stw     r8, 0(r12)
-    stw     r10, 0(r12)
-    stw     r6, 0(r12)
-    stw     r7, 0(r12)
-    stw     r8, 0(r12)
-    stw     r10, 0(r12)
-    stw     r5, 0(r12)
-    stw     r7, 0(r12)
-    stw     r8, 0(r12)
-    stw     r10, 0(r12)
-
-    lis     r5, 0x441C                  # 626.0f (0x441C8000)
-    ori     r5, r5, 0x8000
-    lis     r6, 0x4420                  # 640.0f
-    stw     r5, 0(r12)
-    stw     r9, 0(r12)
-    stw     r8, 0(r12)
-    stw     r10, 0(r12)
-    stw     r6, 0(r12)
-    stw     r9, 0(r12)
-    stw     r8, 0(r12)
-    stw     r10, 0(r12)
-    stw     r6, 0(r12)
-    stw     r7, 0(r12)
-    stw     r8, 0(r12)
-    stw     r10, 0(r12)
-    stw     r5, 0(r12)
-    stw     r7, 0(r12)
-    stw     r8, 0(r12)
-    stw     r10, 0(r12)
 
 .Ldo_copy_disp:
     lwz     r3, 0x50(r1)
@@ -544,6 +531,52 @@ hook_gx_copy_disp:
     mtlr    r0
     addi    r1, r1, 0x80
     blr
+
+# ----------------------------------------------------------------------------
+# Hook 5: gfCamera::setG3DCamera perspective FOV multiply (0x80019438, orig 0xEC200072)
+# r30 = stack copy of gfCamera; Camera 0 uses far >= 100000.0f (300000.0f on stages,
+# vs 60000.0f on secondary cameras). Widens vertical FOV to 80 deg while keeping all
+# 3D stage & fighter draw calls running normally.
+# ----------------------------------------------------------------------------
+.globl hook_cam_g3d_fov
+hook_cam_g3d_fov:
+    fmuls   f1, f0, f1                  # displaced original instruction
+    lis     r11, STATE_BASE@h
+    ori     r11, r11, STATE_BASE@l
+    lwz     r0, 0x18(r11)               # in_melee_active
+    cmpwi   r0, 0
+    beq     .Lg3d_fov_done
+    lwz     r0, 0xE0(r30)               # cam->far float bits
+    lis     r12, 0x47C3                 # ~100000.0f
+    cmplw   r0, r12
+    blt     .Lg3d_fov_done
+    lis     r0, 0x42A0                  # 80.0f vertical FOV
+    stw     r0, 0x1C(r11)
+    lfs     f1, 0x1C(r11)
+.Lg3d_fov_done:
+    b       FN_CAM_G3D_CONT
+
+# ----------------------------------------------------------------------------
+# Hook 6: gfCamera::setGX perspective FOV multiply (0x80018E80, orig 0xEC210032)
+# Keeps direct-GX 3D elements aligned with zoomed-out Camera 0.
+# ----------------------------------------------------------------------------
+.globl hook_cam_gx_fov
+hook_cam_gx_fov:
+    fmuls   f1, f1, f0                  # displaced original instruction
+    lis     r11, STATE_BASE@h
+    ori     r11, r11, STATE_BASE@l
+    lwz     r0, 0x18(r11)               # in_melee_active
+    cmpwi   r0, 0
+    beq     .Lgx_fov_done
+    lis     r12, G_GF_CAMERA_MANAGER@ha
+    lwz     r12, G_GF_CAMERA_MANAGER@l(r12)
+    cmpw    r31, r12                    # Camera 0 only
+    bne     .Lgx_fov_done
+    lis     r0, 0x42A0                  # 80.0f vertical FOV
+    stw     r0, 0x1C(r11)
+    lfs     f1, 0x1C(r11)
+.Lgx_fov_done:
+    b       FN_CAM_GX_CONT
 
 str_sqVsMelee:
     .asciz  "sqVsMelee"

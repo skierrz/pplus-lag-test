@@ -778,7 +778,7 @@
         </div>
 
         <div class="warn-banner" style="margin-bottom:0;">
-          <strong>How to measure:</strong> Click <em>Start Project+ Lag Test</em> -> wait ~6s after the match loads with a white background until the adapter LED turns <strong>solid white</strong> -> hold the photodiode hole flat against the white area at the cyan 50% ticks (left, right, or clear center) -> press the adapter button <strong>once</strong> (slower calibration flashes, then fast >10x/s; look away if photosensitive) -> hold ~25s -> press <strong>again</strong> to stop -> close the emulator (<code>Alt+F4</code>).
+          <strong>How to measure:</strong> Click <em>Start Project+ Lag Test</em> -> wait ~6s after the zoomed-out stage appears while the adapter runs its setup macro (brief slow black/white toggles, then settles steady white &amp; adapter LED turns <strong>solid white</strong>) -> hold the photodiode hole flat against the white area at vertical center (left/right/above stage) -> press the <strong>physical button on the adapter ONCE</strong> to start flashing (slower calibration, then fast >10x/s; look away if photosensitive) -> hold ~25s -> press <strong>AGAIN</strong> to stop -> close the emulator (<code>Alt+F4</code>).
         </div>
 
         <!-- Per-Run Tuning Overrides Drawer (strictly isolated, never touches real saved config) -->
@@ -1051,13 +1051,13 @@
           </div>
           <div id="flow-s2" class="flow-step">
             <div class="flow-step-num">STEP 2</div>
-            <div class="flow-step-title">Wait for Stage &amp; White BG</div>
-            <div class="flow-step-desc">Match auto-boots with pure white background; wait ~6s until adapter LED turns solid white.</div>
+            <div class="flow-step-title">Wait for Adapter LED White</div>
+            <div class="flow-step-desc">Stage zooms out on white BG; brief ~6s setup toggles finish &amp; adapter LED turns solid white.</div>
           </div>
           <div id="flow-s3" class="flow-step">
             <div class="flow-step-num">STEP 3</div>
-            <div class="flow-step-title">Hold &amp; Flash (~25s)</div>
-            <div class="flow-step-desc">Hold sensor on white area at cyan 50% ticks -> press button ONCE (slow then fast flashes) -> wait ~25s -> press AGAIN -> close emulator.</div>
+            <div class="flow-step-title">Press Button &amp; Flash (~25s)</div>
+            <div class="flow-step-desc">Hold sensor on white area at vertical center -> press adapter button ONCE -> wait ~25s -> press AGAIN -> close emulator.</div>
           </div>
           <div id="flow-s4" class="flow-step">
             <div class="flow-step-num">STEP 4</div>
@@ -1367,7 +1367,7 @@
             <li>Installed at unused MEM1 <code>0x80003900</code> via conditional Dolphin <code>[OnFrame]</code> patches (<code>RSBE01.ini</code> / <code>ID-&lt;launcher&gt;.ini</code>) or conditional Gecko binary codes appended to an isolated EmissaryRecomp <code>RSBE01.gct</code>.</li>
             <li>Uses a Syringe-safe hook at <code>0x8002D644</code> (compatible with both offline P+ and Brawl Online <code>PPOnline.rel</code>) to auto-boot straight into a 2P Human 99-stock infinite-time Versus match on your chosen stage preset (default: low-variance Battlefield Duel 64 via ASL <code>0x4000</code>, with Training Greenscreen and HD tournament stages selectable).</li>
             <li>Issues a boot-ready <code>PADControlMotor(0..3, 1)</code> rumble pulse on match start for up to 600 frames (10s, matching Melee), stopping early cleanly as soon as the adapter begins sending inputs after 0.5s.</li>
-            <li>Replaces the stage background with pure white (<code>X</code>) or pure black (<code>A</code>, polling all 4 GC ports) via Z-tested GX passes plus unobstructed left/right photodiode bands and outer-edge cyan 50% vertical-center ticks right before <code>GXCopyDisp</code> so the live 3D stage, fighters, and HUD stay visible - verified live at exact 0-frame parity with fighter JumpSquat (<code>0x0A</code>) on Brawl Online Dolphin and EmissaryRecomp.</li>
+            <li>Zooms out the 3D match camera (<code>80 deg</code> vertical FOV via <code>gfCamera::setG3DCamera</code> / <code>setGX</code>) while keeping all real stage and fighter draw calls intact, and replaces the sky/perimeter with pure white (<code>X</code>) or pure black (<code>A</code>, polling all 4 GC ports) right before <code>GXCopyDisp</code> with zero colored bars - verified live at exact 0-frame parity with fighter JumpSquat (<code>0x0A</code>) on Brawl Online Dolphin and EmissaryRecomp.</li>
           </ul>
         </div>
       </div>

@@ -60,14 +60,15 @@ STATUS_KIND = 0x34
 STATUS_WAIT = 0x00
 STATUS_JUMPSQUAT = 0x0A  # Brawl/P+ ftStatus::JumpSquat (0x0B is airborne JumpF)
 
-# Normalized ROIs for the stage-visible white/black layout (640x480 logical coords):
-#   Left band:  0..124 (tick at 0..14)  -> sample 0.04..0.17 x 0.35..0.65
-#   Right band: 516..640 (tick 626..640)-> sample 0.83..0.96 x 0.35..0.65
-#   Top strip:  124..516 x 0..56        -> sample 0.35..0.65 x 0.02..0.10
-#   Full frame: entire viewport (must contain visible stage/fighter/HUD pixels)
-ROI_LEFT = (0.04, 0.35, 0.17, 0.65)
-ROI_RIGHT = (0.83, 0.35, 0.96, 0.65)
-ROI_TOP = (0.35, 0.02, 0.65, 0.10)
+# Normalized ROIs for the zoomed-out stage-visible white/black layout (640x480 logical coords):
+#   Left perimeter:  0..150  -> sample 0.02..0.22 x 0.25..0.75
+#   Right perimeter: 490..640 -> sample 0.78..0.98 x 0.25..0.75
+#   Top perimeter:   0..136  -> sample 0.15..0.85 x 0.02..0.25
+#   Stage center:    zoomed-out 3D stage & fighters (must stay drawn with real draw calls!)
+ROI_LEFT = (0.02, 0.25, 0.22, 0.75)
+ROI_RIGHT = (0.78, 0.25, 0.98, 0.75)
+ROI_TOP = (0.15, 0.02, 0.85, 0.25)
+ROI_STAGE = (0.32, 0.42, 0.68, 0.82)
 ROI_FULL = (0.0, 0.0, 1.0, 1.0)
 
 
@@ -75,21 +76,22 @@ def assert_stage_bg_color(path: Path, expect_white: bool, label: str) -> dict[st
     l_left = shots.mean_luma(path, box=ROI_LEFT)
     l_right = shots.mean_luma(path, box=ROI_RIGHT)
     l_top = shots.mean_luma(path, box=ROI_TOP)
+    l_stage = shots.mean_luma(path, box=ROI_STAGE)
     l_full = shots.mean_luma(path, box=ROI_FULL)
-    metrics = {"left": l_left, "right": l_right, "top": l_top, "full": l_full}
+    metrics = {"left": l_left, "right": l_right, "top": l_top, "stage": l_stage, "full": l_full}
     if expect_white:
         assert l_left >= 254.0 and l_right >= 254.0 and l_top >= 254.0, (
-            f"{label}: expected pure white (>=254) on bands/top, got {metrics}"
+            f"{label}: expected pure white (>=254) on left/right/top, got {metrics}"
         )
-        assert l_full < 245.0, (
-            f"{label}: full-frame luma {l_full:.2f} too close to solid white (stage/fighters hidden!)"
+        assert l_stage < 235.0 and l_full < 252.0, (
+            f"{label}: stage/full luma too close to solid white (zoomed stage hidden!): {metrics}"
         )
     else:
         assert l_left <= 1.0 and l_right <= 1.0 and l_top <= 1.0, (
-            f"{label}: expected pure black (<=1) on bands/top, got {metrics}"
+            f"{label}: expected pure black (<=1) on left/right/top, got {metrics}"
         )
-        assert l_full > 10.0, (
-            f"{label}: full-frame luma {l_full:.2f} too close to solid black (stage/fighters hidden!)"
+        assert l_stage > 8.0 and l_full > 1.5, (
+            f"{label}: stage/full luma too close to solid black (zoomed stage hidden!): {metrics}"
         )
     return metrics
 

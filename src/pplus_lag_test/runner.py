@@ -1947,13 +1947,14 @@ def run_lag_test(
                 )
                 log(
                     f"Step 3/4: Launching {emu_name}.{rb_note}\n"
-                    f"  1. Wait {boot_hint} for the match to load with a pure white background behind the stage,\n"
-                    "     then ~6s for boot-rumble handshake & init (adapter LED turns solid WHITE when ready;\n"
-                    "     background may briefly toggle black/white during init).\n"
-                    "  2. Hold the back of the adapter (photodiode hole) flat against a white/black flashing\n"
-                    "     area at the cyan 50% vertical-center ticks (left band, right band, or clear center).\n"
-                    "  3. Press the adapter button ONCE to start (starts with slower calibration flashes, then\n"
-                    "     fast >10x/s flashing; look away if photosensitive). Hold steady for 20+ seconds.\n"
+                    f"  1. Wait {boot_hint} for the zoomed-out stage on a pure white background, then ~6s for\n"
+                    "     the adapter's boot-rumble setup macro (background toggles black/white slowly during\n"
+                    "     setup, then settles on steady white and the adapter LED turns solid WHITE).\n"
+                    "  2. Hold the back of the adapter (photodiode hole) flat against the pure white area\n"
+                    "     next to or above the zoomed-out stage at vertical center (50% height).\n"
+                    "  3. Press the physical button on the Lossless Adapter ONCE to start the lag test\n"
+                    "     (initial calibration flashes, then fast >10x/s flashing; look away if photosensitive).\n"
+                    "     Hold steady for 20+ seconds.\n"
                     "  4. Press the adapter button AGAIN to stop flashing and save the run.\n"
                     f"  5. Close {emu_name} to collect results and generate your JSON + HTML report."
                 )

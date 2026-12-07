@@ -15,6 +15,8 @@ from pplus_lag_test.payload import (  # noqa: E402
     DEFAULT_STAGE_PRESET,
     GCT_FOOTER,
     GCT_HEADER,
+    HOOK_CAM_G3D_FOV_ADDR,
+    HOOK_CAM_GX_FOV_ADDR,
     HOOK_GX_COPY_DISP_ADDR,
     HOOK_PATCHES,
     HOOK_SET_NEXT_SEQ_ADDR,
@@ -52,6 +54,8 @@ class PayloadTests(unittest.TestCase):
         self.assertEqual(syms["hook_set_next_seq"], HOOK_SET_NEXT_SEQ_ADDR)
         self.assertEqual(syms["hook_sqvsmelee_state15"], HOOK_SQVSMELEE_STATE15_ADDR)
         self.assertEqual(syms["hook_gx_copy_disp"], HOOK_GX_COPY_DISP_ADDR)
+        self.assertEqual(syms["hook_cam_g3d_fov"], HOOK_CAM_G3D_FOV_ADDR)
+        self.assertEqual(syms["hook_cam_gx_fov"], HOOK_CAM_GX_FOV_ADDR)
         self.assertEqual(
             (syms["patch_asl_mask"] - PAYLOAD_BASE) // 4,
             ASL_MASK_WORD_INDEX,
@@ -73,6 +77,14 @@ class PayloadTests(unittest.TestCase):
         self.assertEqual(
             encode_ppc_branch(0x80023FE0, HOOK_GX_COPY_DISP_ADDR, link=True),
             HOOK_PATCHES[4].new_word,
+        )
+        self.assertEqual(
+            encode_ppc_branch(0x80019438, HOOK_CAM_G3D_FOV_ADDR, link=False),
+            HOOK_PATCHES[5].new_word,
+        )
+        self.assertEqual(
+            encode_ppc_branch(0x80018E80, HOOK_CAM_GX_FOV_ADDR, link=False),
+            HOOK_PATCHES[6].new_word,
         )
         with self.assertRaises(ValueError):
             encode_ppc_branch(0x80000000, 0x80000002)
