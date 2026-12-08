@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pplus-lag-test"
-version = "0.1.0"
+version = "0.1.1"
 description = "Project+ display and emulator latency tester for Input Integrity's Lossless Adapter (Brawl Online, Brawlback, EmissaryRecomp, and Project+ Dolphin)."
 readme = "README.md"
 license = { text = "GPL-3.0-or-later" }
