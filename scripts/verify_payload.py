@@ -5,14 +5,15 @@ installed (read-only sd.raw, virtual GC controller only, never opens USB adapter
 and verifies:
   1. Automatic zero-input boot straight into 2P Versus scMelee (Mario vs Fox,
      both Human on GC Ports 1 & 2, 99 stocks, infinite time, no items, selected
-     stage preset - default Battlefield Duel 64 via ASL 0x4000).
+     stage preset - default Dream Land HD).
   2. Boot-ready rumble pulse fires on match start (up to 600 frames / 10s,
      stopping early cleanly on first button press after 30 frames).
   3. Pause suppression blocks Start / Start+B / L+R+A+Start on P1 and P2.
-  4. Stage-visible white/black background: left band, right band, top strip,
-     and clear center render pure white (#FFFFFF) on boot / X and pure black
-     (#000000) on A across all 4 GC ports, while the 3D stage, fighters, and
-     HUD remain drawn on top.
+  4. Origin-centered normal-FOV zoom-out + stage-above white/black background:
+     Camera 0 eye sits at (0, 0, +1536) looking at (0, 0, 0) with stock FOV
+     untouched; left, right, top, and bottom bands render pure white (#FFFFFF)
+     on boot / X and pure black (#000000) on A across all 4 GC ports, while the
+     miniature 3D stage and fighters remain drawn cleanly at origin.
   5. Exact 0-frame parity: pressing X from grounded Wait flips BOTH Mario's
      soStatusModule action state (to JumpSquat) AND the rendered background
      from black to white on the exact same game frame.
@@ -60,36 +61,47 @@ STATUS_KIND = 0x34
 STATUS_WAIT = 0x00
 STATUS_JUMPSQUAT = 0x0A  # Brawl/P+ ftStatus::JumpSquat (0x0B is airborne JumpF)
 
-# Normalized ROIs for the zoomed-out normal-FOV stage-above white/black background:
-#   hook_cam_calc pulls Camera 0's eye back (+Z=640, Y=160, normal FOV untouched) and
-#   hook_post_render draws a Camera-0 Z-plane behind the full stage (Z=-120) so dead-center
-#   (50%, 50%), left, right, and upper sky are pure #FFFFFF / #000000 while the full
-#   un-chopped 3D stage, platforms, and fighters stay visibly rendered at the lower center.
-ROI_TOP = (0.15, 0.02, 0.85, 0.35)
-ROI_CENTER = (0.35, 0.35, 0.65, 0.60)
-ROI_STAGE = (0.25, 0.65, 0.75, 1.00)
+# Normalized ROIs for the origin-centered normal-FOV stage-above white/black background:
+#   hook_cam_calc pulls Camera 0 straight back from origin (+Z=1536, Y=0, stock FOV untouched)
+#   and hook_post_render draws a Camera-0 Z-plane behind the stage (Z=-120) plus 4 outer
+#   world-space matte quads at Z=0 so left, right (at vertical center y=50%), top, and bottom
+#   are 100% pure #FFFFFF / #000000 while the miniature 3D stage & fighters sit cleanly at origin.
+ROI_LEFT = (0.02, 0.35, 0.36, 0.65)
+ROI_RIGHT = (0.64, 0.35, 0.98, 0.65)
+ROI_TOP = (0.10, 0.02, 0.90, 0.28)
+ROI_BOTTOM = (0.10, 0.72, 0.90, 0.98)
+ROI_STAGE = (0.42, 0.34, 0.58, 0.60)
 ROI_FULL = (0.0, 0.0, 1.0, 1.0)
 
 
 def assert_stage_bg_color(path: Path, expect_white: bool, label: str) -> dict[str, float]:
+    l_left = shots.mean_luma(path, box=ROI_LEFT)
+    l_right = shots.mean_luma(path, box=ROI_RIGHT)
     l_top = shots.mean_luma(path, box=ROI_TOP)
-    l_center = shots.mean_luma(path, box=ROI_CENTER)
+    l_bot = shots.mean_luma(path, box=ROI_BOTTOM)
     l_stage = shots.mean_luma(path, box=ROI_STAGE)
     l_full = shots.mean_luma(path, box=ROI_FULL)
-    metrics = {"top": l_top, "center": l_center, "stage": l_stage, "full": l_full}
+    metrics = {
+        "left": l_left,
+        "right": l_right,
+        "top": l_top,
+        "bottom": l_bot,
+        "stage": l_stage,
+        "full": l_full,
+    }
     if expect_white:
-        assert l_top >= 254.0 and l_center >= 254.0, (
-            f"{label}: expected pure white sky/center (>=254), got {metrics}"
+        assert min(l_left, l_right, l_top, l_bot) >= 254.0, (
+            f"{label}: expected pure white left/right/top/bottom (>=254), got {metrics}"
         )
-        assert l_stage < 252.0 and l_full < 254.0, (
-            f"{label}: expected zoomed-out 3D stage & fighters visible above white background, got {metrics}"
+        assert l_stage < 254.0, (
+            f"{label}: expected origin-centered 3D stage & fighters visible above white background, got {metrics}"
         )
     else:
-        assert l_top <= 1.0 and l_center <= 1.0, (
-            f"{label}: expected pure black sky/center (<=1), got {metrics}"
+        assert max(l_left, l_right, l_top, l_bot) <= 1.0, (
+            f"{label}: expected pure black left/right/top/bottom (<=1), got {metrics}"
         )
-        assert l_stage > 2.0 and l_full > 0.8, (
-            f"{label}: expected zoomed-out 3D stage & fighters visible above black background, got {metrics}"
+        assert l_stage > 0.1, (
+            f"{label}: expected origin-centered 3D stage & fighters visible above black background, got {metrics}"
         )
     return metrics
 
@@ -218,9 +230,17 @@ def main() -> int:
             emu.h.call("pause")
             tel = read_telemetry(emu)
             rumble_on = emu.h.call("rumble_status")
+            cam0 = emu.u32(0x8059FFC0)
+            cam_tgt = (emu.f32(cam0 + 0x60), emu.f32(cam0 + 0x64), emu.f32(cam0 + 0x68))
+            cam_eye = (emu.f32(cam0 + 0x6C), emu.f32(cam0 + 0x70), emu.f32(cam0 + 0x74))
+            cam_fov = emu.f32(cam0 + 0xD8)
             emu.h.call("resume")
             print(f"[2] Initial telemetry: { {k: hex(v) for k, v in tel.items()} }")
             print(f"[2b] Dolphin SI rumble_status (ON): {rumble_on}")
+            print(f"[2c] Camera 0: eye={cam_eye}, tgt={cam_tgt}, fov={cam_fov:.4f} rad")
+            assert cam_tgt == (0.0, 0.0, 0.0), f"expected origin target (0,0,0), got {cam_tgt}"
+            assert cam_eye == (0.0, 0.0, 1536.0), f"expected origin zoom eye (0,0,1536), got {cam_eye}"
+            assert 0.45 <= cam_fov <= 0.60, f"expected unmodified stock FOV (~0.52 rad), got {cam_fov}"
             assert tel["boot_redirected"] == 1, f"boot_redirected={tel['boot_redirected']}"
             assert tel["rumble_pulses"] >= 1, f"rumble did not fire: {tel}"
             assert all(p["on"] and p["starts"] >= 1 for p in rumble_on["pads"]), (
@@ -366,7 +386,8 @@ def main() -> int:
             )
             print(
                 f"[6b] Port 2 (Fox Human) toggle & 0-frame parity PASS "
-                f"(A->{p2_black_m['center']:.1f}, X->{p2_white_m['center']:.1f}, jump_gf={p2_jump_gf})"
+                f"(A->{p2_black_m['left']:.1f}/{p2_black_m['right']:.1f}, "
+                f"X->{p2_white_m['left']:.1f}/{p2_white_m['right']:.1f}, jump_gf={p2_jump_gf})"
             )
 
             # 4c. Verify Ports 3 & 4 also toggle black/white and X takes precedence over A

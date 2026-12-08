@@ -11,15 +11,17 @@
 #     2. renderNormal (0x8001789C) -> fn_80023AE4 (VIWaitForRetrace + GXCopyDisp of PREVIOUS EFB)
 #        -> gfTaskScheduler::render (draws CURRENT frame into EFB) -> gfKeepFrameBuffer::render
 #   Latching button state synchronously right after ipPad::update (0x800176A4),
-#   pulling Camera 0's eye position back in +Z inside gfCamera::calc (0x80018778,
-#   keeping Camera 0's FOV completely unmodified), and drawing a Camera-0 3D
-#   Z-tested pure white/black background plane behind the playable stage at the
-#   end of renderNormal (0x800179B4, AFTER all 3D stage, skybox, fighter, lighting,
-#   VFX, and HUD draw calls render into EFB) keeps the full un-chopped 3D stage
-#   and fighters visibly rendered at the lower center above pure #FFFFFF / #000000
-#   with dead-center (50%, 50%) and upper sky 100% clear, while guaranteeing exact
-#   delta = 0 frame parity with fighter actions (JumpSquat, Shield, Fox Shine, HUD)
-#   across offline Dolphin, Brawl Online rollback, EmissaryRecomp, Brawlback, and Wii.
+#   pulling Camera 0's eye straight back from origin along +Z inside gfCamera::calc
+#   (0x80018778, eye = (0, 0, +1536), target = (0, 0, 0), keeping Camera 0's FOV
+#   completely unmodified), and drawing a Camera-0 3D Z-tested pure white/black
+#   background plane behind the playable stage plus 4 outer world-space matte quads
+#   at the end of renderNormal (0x800179B4, AFTER all 3D stage, skybox, fighter,
+#   lighting, VFX, and HUD draw calls render into EFB) keeps the full un-chopped
+#   miniature 3D stage and fighters centered at origin above ~99% pure #FFFFFF /
+#   #000000 (including wide unobstructed vertical-center left/right bands), while
+#   guaranteeing exact delta = 0 frame parity with fighter actions (JumpSquat,
+#   Shield, Fox Shine) across offline Dolphin, Brawl Online rollback,
+#   EmissaryRecomp, Brawlback, and Wii.
 #
 # Runtime state block at 0x80003F80 (untouched by [OnFrame], zero-initialized):
 #   +0x00: u32 boot_redirected (0 -> 1 after sqBoot redirects to sqVsMelee)
@@ -60,11 +62,14 @@
 
 .equ RUMBLE_HOLD_FRAMES,    600        # Up to 10.0 s boot-ready rumble (stops early on first button input)
 .equ RUMBLE_MIN_FRAMES,     30         # Minimum 0.5 s rumble before early-stop on button input
-.equ STAGE_DEFAULT,         0x01       # Battlefield (with ASL MR -> Battlefield Duel 64)
-.equ STAGE_ASL_DEFAULT,     0x4000     # MR alt mask -> STGBATTLEFIELD_MR_BF_DUEL.pac
+.equ STAGE_DEFAULT,         0x2D       # Dream Land HD (Default)
+.equ STAGE_ASL_DEFAULT,     0x0000     # Default HD stage (no ASL alt)
 .equ BG_Z_PLANE_HI_DEFAULT, 0xC2F0     # -120.0f IEEE-754 hi16 (behind full stage & Whispy)
-.equ CAM_EYE_Z_HI,          0x4420     # +640.0f IEEE-754 hi16 (debug camera +Z zoom-out)
-.equ CAM_PAN_Y_HI,          0x4320     # +160.0f IEEE-754 hi16 (frames full stage at lower center)
+.equ CAM_EYE_Z_HI,          0x44C0     # +1536.0f IEEE-754 hi16 (origin +Z zoom-out, normal FOV)
+.equ MATTE_X_NEG_HI,        0xC300     # -128.0f world X left edge of centered stage window
+.equ MATTE_X_POS_HI,        0x4300     # +128.0f world X right edge of centered stage window
+.equ MATTE_Y_TOP_HI,        0x4320     # +160.0f world Y top edge of centered stage window
+.equ MATTE_Y_BOT_HI,        0xC2A0     # -80.0f  world Y bottom edge of centered stage window
 .equ CHAR_MARIO,            0x00
 .equ CHAR_FOX,              0x07
 .equ VERSUS_STOCKS,         99         # 99 stocks (matches standard lag-test ruleset)
@@ -412,10 +417,12 @@ hook_post_render:
     # --- Step B: Pure white/black background plane BEHIND the 3D stage & fighters ---
     # All normal-FOV 3D stage, skybox, fighter, lighting, VFX, and HUD draw calls have
     # already rendered into EFB. Using Camera 0's unmodified 3D projection & view matrix
-    # (gfCamera::setGX), draw one Z-tested quad (GX_LESS, Z-write OFF) at Z_world behind
-    # the playable stage (default -60.0f; -15.0f on Dream Land to clear Whispy's canopy).
-    # Skyboxes and distant scenery become pure #FFFFFF / #000000 while the 3D stage,
-    # platforms, fighters, and HUD stay rendered cleanly on top with zero FOV distortion.
+    # (gfCamera::setGX), draw one Z-tested quad (GX_LESS, Z-write OFF) at Z = -120.0f
+    # behind the playable stage, followed by four Z-test-OFF world-space matte quads at
+    # Z = 0.0f outside the centered stage cutout (X in [-128, +128], Y in [-80, +160]).
+    # Skyboxes, distant islands/ocean, outer stadium bleachers, and HUD outside the
+    # miniature centered stage become pure #FFFFFF / #000000 with zero FOV distortion
+    # while 100% of the stage's real 3D GPU workload still executes every frame.
     bl      FN_DRAW_PRIM_ENV
 
     li      r3, 0                       # GX_BM_NONE (direct overwrite)
@@ -512,6 +519,56 @@ bg_z_plane_insn:
     stw     r8, 0(r12)
     stw     r30, 0(r12)
 
+    # Step B2: Four Z-test-OFF world-space matte quads at Z = 0.0f around the centered
+    # playable stage cutout (X in [-128, +128], Y in [-80, +160]).
+    li      r3, 0                       # compare_enable = false
+    li      r4, 7                       # GX_ALWAYS
+    li      r5, 0                       # update_enable = false
+    bl      FN_GX_SET_Z_MODE
+
+    li      r3, 0x80                    # GX_QUADS
+    li      r4, 1                       # GX_VTXFMT1
+    li      r5, 16                      # 4 quads * 4 vertices
+    bl      FN_GX_BEGIN
+
+    lis     r12, GX_FIFO_HI
+    ori     r12, r12, GX_FIFO_LO
+    lis     r7, 0xC743                  # -50000.0f
+    ori     r7, r7, 0x5000
+    lis     r8, 0x4743                  # +50000.0f
+    ori     r8, r8, 0x5000
+    lis     r9, MATTE_X_NEG_HI          # -128.0f
+    lis     r10, MATTE_X_POS_HI         # +128.0f
+    li      r11, 0                      # Z = 0.0f
+
+    # Left matte: X in [-50000, -128], Y in [-50000, +50000]
+    mr      r3, r7
+    mr      r4, r9
+    mr      r5, r8
+    mr      r6, r7
+    bl      emit_quad_z0
+
+    # Right matte: X in [+128, +50000], Y in [-50000, +50000]
+    mr      r3, r10
+    mr      r4, r8
+    mr      r5, r8
+    mr      r6, r7
+    bl      emit_quad_z0
+
+    # Top matte: X in [-128, +128], Y in [+160, +50000]
+    mr      r3, r9
+    mr      r4, r10
+    mr      r5, r8
+    lis     r6, MATTE_Y_TOP_HI
+    bl      emit_quad_z0
+
+    # Bottom matte: X in [-128, +128], Y in [-50000, -80]
+    mr      r3, r9
+    mr      r4, r10
+    lis     r5, MATTE_Y_BOT_HI
+    mr      r6, r7
+    bl      emit_quad_z0
+
 .Lpr_restore_z:
     # Restore Z-write enabled so next frame's GXCopyDisp EFB Z-clear works cleanly
     li      r3, 0
@@ -530,11 +587,40 @@ bg_z_plane_insn:
     blr
 
 # ----------------------------------------------------------------------------
+# Internal leaf helper: emit_quad_z0
+# Emits 4 XYZ+RGBA8 vertices for one GX_QUADS rectangle at Z = r11 (0.0f).
+# Args: r3 = x0, r4 = x1, r5 = y_top, r6 = y_bot, r11 = z, r12 = GX_FIFO, r30 = rgba.
+# Clobbers nothing (leaf helper; preserves r7..r12, r30).
+# ----------------------------------------------------------------------------
+emit_quad_z0:
+    stw     r3, 0(r12)
+    stw     r5, 0(r12)
+    stw     r11, 0(r12)
+    stw     r30, 0(r12)
+
+    stw     r4, 0(r12)
+    stw     r5, 0(r12)
+    stw     r11, 0(r12)
+    stw     r30, 0(r12)
+
+    stw     r4, 0(r12)
+    stw     r6, 0(r12)
+    stw     r11, 0(r12)
+    stw     r30, 0(r12)
+
+    stw     r3, 0(r12)
+    stw     r6, 0(r12)
+    stw     r11, 0(r12)
+    stw     r30, 0(r12)
+    blr
+
+# ----------------------------------------------------------------------------
 # Hook 6: gfCamera::calc entry (0x80018778, orig 0x9421FE70 `stwu r1, -400(r1)`)
 # Args: r3 = gfCamera*
-# Pulls Camera 0 eye position back to (0, +160, +640) looking at (0, +160, 0)
-# during active scMelee without modifying FOV (+0xD8). Keeps the full 3D stage
-# and fighters cleanly framed in the lower center above pure white/black sky.
+# Pulls Camera 0 eye straight back from origin to (0, 0, +1536) looking at
+# (0, 0, 0) during active scMelee without modifying FOV (+0xD8). Keeps the full
+# miniature 3D stage and fighters cleanly centered at origin above ~99% pure
+# white/black background.
 # ----------------------------------------------------------------------------
 .globl hook_cam_calc
 hook_cam_calc:
@@ -551,15 +637,13 @@ hook_cam_calc:
 
     li      r11, 0                      # 0.0f
     stw     r11, 0x60(r3)               # m_targetPos.x = 0.0f
+    stw     r11, 0x64(r3)               # m_targetPos.y = 0.0f
     stw     r11, 0x68(r3)               # m_targetPos.z = 0.0f
     stw     r11, 0x6C(r3)               # m_centerPos.x = 0.0f
+    stw     r11, 0x70(r3)               # m_centerPos.y = 0.0f
 
-    lis     r11, CAM_PAN_Y_HI           # +160.0f
-    stw     r11, 0x64(r3)               # m_targetPos.y = +160.0f
-    stw     r11, 0x70(r3)               # m_centerPos.y = +160.0f (level eye)
-
-    lis     r11, CAM_EYE_Z_HI           # +640.0f
-    stw     r11, 0x74(r3)               # m_centerPos.z = +640.0f (zoomed out)
+    lis     r11, CAM_EYE_Z_HI           # +1536.0f
+    stw     r11, 0x74(r3)               # m_centerPos.z = +1536.0f (origin zoom-out)
 
     # Clear cached-dir (0x04) & rotate (0x20) bits and set target+center (0x03)
     # so gfCamera::calc computes the exact look-at matrix with unmodified FOV

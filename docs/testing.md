@@ -28,7 +28,7 @@ Copy `local.mk.example` to `local.mk` (git-ignored) and fill in your local paths
 make check-host
 
 # Live headless D3D verification of the P+ 3.2.1 lag-test payload:
-# auto-boot -> Battlefield Duel 64 (ASL 0x4000) -> rumble -> pause suppression -> A/X white/black -> 0-frame JumpSquat parity
+# auto-boot -> Dream Land HD (default) -> stock FOV origin zoom -> rumble -> pause suppression -> A/X white/black -> 0-frame JumpSquat parity
 make verify-payload
 
 # Headless boot smoke test into stock Project+ 3.2.1 Training CSS

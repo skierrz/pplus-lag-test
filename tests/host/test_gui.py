@@ -171,9 +171,12 @@ class GuiServerTests(unittest.TestCase):
         self.assertIn("brawl_online", info)
         self.assertIn("emissary_recomp", info)
         self.assertIn("stage_presets", info)
-        self.assertEqual(info["default_stage_preset"], "battlefield_duel_64")
-        preset_keys = {p["key"] for p in info["stage_presets"]}
-        self.assertIn("battlefield_duel_64", preset_keys)
+        self.assertEqual(info["default_stage_preset"], "dream_land_hd")
+        preset_keys = [p["key"] for p in info["stage_presets"]]
+        self.assertEqual(
+            preset_keys[:4],
+            ["dream_land_hd", "pokemon_stadium_2", "final_destination", "battlefield_duel_64"],
+        )
         self.assertIn("training_greenscreen", preset_keys)
 
     def test_emissary_audit_and_stage_preset_validation(self):

@@ -41,7 +41,7 @@ HOOK_SET_NEXT_SEQ_ADDR = PAYLOAD_BASE + 0x0000
 HOOK_SQVSMELEE_STATE15_ADDR = PAYLOAD_BASE + 0x005C
 HOOK_IP_PAD_UPDATE_ADDR = PAYLOAD_BASE + 0x0174
 HOOK_POST_RENDER_ADDR = PAYLOAD_BASE + 0x0254
-HOOK_CAM_CALC_ADDR = PAYLOAD_BASE + 0x0478
+HOOK_CAM_CALC_ADDR = PAYLOAD_BASE + 0x0550
 
 # Patchable instruction word indices in PAYLOAD_WORDS (verified against devkitPPC symbols)
 ASL_MASK_WORD_INDEX = 53    # ori r5, r25, STAGE_ASL_DEFAULT (0x63250000 | asl_mask)
@@ -63,27 +63,40 @@ class StagePreset:
     description: str
 
 
-DEFAULT_STAGE_PRESET = "battlefield_duel_64"
+DEFAULT_STAGE_PRESET = "dream_land_hd"
 
 STAGE_PRESETS: dict[str, StagePreset] = {
+    "dream_land_hd": StagePreset(
+        key="dream_land_hd",
+        label="Dream Land HD (Default - HD Tournament)",
+        stage_id=0x2D,
+        asl_mask=0x0000,
+        description=(
+            "Standard HD Project+ Dream Land (realistic heavy shader and Whispy animation load)."
+        ),
+    ),
+    "pokemon_stadium_2": StagePreset(
+        key="pokemon_stadium_2",
+        label="Pokemon Stadium 2 (HD Tournament)",
+        stage_id=0x2E,
+        asl_mask=0x0000,
+        description="Standard HD Project+ Pokemon Stadium 2 (realistic tournament stage load).",
+    ),
+    "final_destination": StagePreset(
+        key="final_destination",
+        label="Final Destination (HD Tournament)",
+        stage_id=0x02,
+        asl_mask=0x0000,
+        description="Standard HD Project+ Final Destination (heavier GPU load and higher frame-time variance).",
+    ),
     "battlefield_duel_64": StagePreset(
         key="battlefield_duel_64",
-        label="Battlefield Duel 64 (Default - Low Variance)",
+        label="Battlefield Duel 64 (Low Variance)",
         stage_id=0x01,
         asl_mask=0x4000,  # MR alt -> STGBATTLEFIELD_MR_BF_DUEL.pac (1,896 faces, static sky)
         description=(
-            "Low-poly N64-style stage with static sky and zero hazards. Matches Melee "
-            "Dream Land 64's minimal render jitter without Whispy wind."
-        ),
-    ),
-    "training_greenscreen": StagePreset(
-        key="training_greenscreen",
-        label="Training Greenscreen (Absolute Min Render)",
-        stage_id=0x37,
-        asl_mask=0x8000,  # ML alt -> STGTRAININGROOM_ML_GREENSCREEN.pac (1,364 faces, 1 obj/shader)
-        description=(
-            "Minimal 1-object / 1-shader stage in Project+ 3.2.1. Best for isolating "
-            "pure hardware and display floor latency with near-zero GPU variance."
+            "Low-poly N64-style stage with static sky and zero hazards. Minimal render jitter "
+            "without Whispy wind or heavy HD shaders."
         ),
     ),
     "dream_land_64": StagePreset(
@@ -100,26 +113,15 @@ STAGE_PRESETS: dict[str, StagePreset] = {
         asl_mask=0x8000,  # ML alt -> STGFINAL_ML_FD_64.pac
         description="Low-poly 64-style Final Destination alt without animated HD background.",
     ),
-    "final_destination": StagePreset(
-        key="final_destination",
-        label="Final Destination (HD Tournament)",
-        stage_id=0x02,
-        asl_mask=0x0000,
-        description="Standard HD Project+ Final Destination (heavier GPU load and higher frame-time variance).",
-    ),
-    "pokemon_stadium_2": StagePreset(
-        key="pokemon_stadium_2",
-        label="Pokemon Stadium 2 (HD Tournament)",
-        stage_id=0x2E,
-        asl_mask=0x0000,
-        description="Standard HD Project+ Pokemon Stadium 2 (realistic tournament stage load).",
-    ),
-    "dream_land_hd": StagePreset(
-        key="dream_land_hd",
-        label="Dream Land HD (HD Tournament)",
-        stage_id=0x2D,
-        asl_mask=0x0000,
-        description="Standard HD Project+ Dream Land (heavy shader/animation load).",
+    "training_greenscreen": StagePreset(
+        key="training_greenscreen",
+        label="Training Greenscreen (Absolute Min Render)",
+        stage_id=0x37,
+        asl_mask=0x8000,  # ML alt -> STGTRAININGROOM_ML_GREENSCREEN.pac (1,364 faces, 1 obj/shader)
+        description=(
+            "Minimal 1-object / 1-shader stage in Project+ 3.2.1. Best for isolating "
+            "pure hardware and display floor latency with near-zero GPU variance."
+        ),
     ),
 }
 
@@ -194,7 +196,7 @@ HOOK_PATCHES: tuple[HookPatch, ...] = (
         address=0x80018778,
         new_word=encode_ppc_branch(0x80018778, HOOK_CAM_CALC_ADDR, link=False),
         original_word=0x9421FE70,  # stwu r1, -400(r1) at gfCamera::calc entry
-        description="gfCamera::calc -> pull Camera 0 eye back in +Z (normal FOV untouched)",
+        description="gfCamera::calc -> pull Camera 0 straight back from origin in +Z (normal FOV untouched)",
     ),
 )
 
@@ -202,12 +204,12 @@ HOOK_PATCHES: tuple[HookPatch, ...] = (
 PAYLOAD_WORDS: tuple[int, ...] = (
     0x3D608000, 0x616B3F80, 0x818B0000, 0x2C0C0000, 0x40820044, 0x81830010, 0x2C0C0000, 0x41820038,
     0x818C0000, 0x2C0C0000, 0x4182002C, 0x800C0000, 0x3D807371, 0x618C426F, 0x7C006000, 0x40820018,
-    0x38000001, 0x900B0000, 0x3C808000, 0x60843DD8, 0x38A00000, 0x7C0802A6, 0x48029CF0, 0x480496B5,
+    0x38000001, 0x900B0000, 0x3C808000, 0x60843EAC, 0x38A00000, 0x7C0802A6, 0x48029CF0, 0x480496B5,
     0x807600E0, 0x80830010, 0x38A00000, 0x98A400B8, 0x9B2400B9, 0x9B2400BD, 0x38A00001, 0x98A400BF,
     0x38A00007, 0x98A40114, 0x9B240115, 0x9B240119, 0x38A00002, 0x98A4011B, 0x8083001C, 0x38A00001,
     0x98A40002, 0x38A00063, 0x98A40004, 0x9B240005, 0x38A0000A, 0x98A40006, 0x9B240008, 0x38A00001,
-    0x98A40009, 0x9B24000A, 0x4804AC05, 0x9B230000, 0x3D60800C, 0x63254000, 0xB0AB9EA2, 0x7DE37B78,
-    0x38800001, 0x486D94B1, 0x91CF0008, 0x3A000001, 0x486D9480, 0x38600000, 0x3D60805A, 0x816B0060,
+    0x98A40009, 0x9B24000A, 0x4804AC05, 0x9B230000, 0x3D60800C, 0x63250000, 0xB0AB9EA2, 0x7DE37B78,
+    0x3880002D, 0x486D94B1, 0x91CF0008, 0x3A000001, 0x486D9480, 0x38600000, 0x3D60805A, 0x816B0060,
     0x2C0B0000, 0x4D820020, 0x818B0004, 0x2C0C0000, 0x4D820020, 0x816C0000, 0x2C0B0000, 0x4D820020,
     0x800B0000, 0x3D807363, 0x618C4D65, 0x7C006000, 0x4C820020, 0x800B0004, 0x3D806C65, 0x618C6500,
     0x7C006000, 0x4C820020, 0x3D80805A, 0x818C0060, 0x818C0004, 0x816C0054, 0x2C0B0000, 0x4D820020,
@@ -220,26 +222,32 @@ PAYLOAD_WORDS: tuple[int, ...] = (
     0x73A00100, 0x41820008, 0x3BC000FF, 0x93DC0008, 0x80610050, 0x83E10060, 0x83C1005C, 0x83A10058,
     0x83810054, 0x80010074, 0x7C0803A6, 0x38210070, 0x4E800020, 0x9421FFD0, 0x7C0802A6, 0x90010034,
     0x93810010, 0x93A10014, 0x93C10018, 0x93E1001C, 0x4803396D, 0x3F808000, 0x639C3F80, 0x4BFFFE79,
-    0x907C0018, 0x2C030000, 0x418201D0, 0x83BC0010, 0x83FC0004, 0x281F0258, 0x41810070, 0x41820048,
+    0x907C0018, 0x2C030000, 0x41820264, 0x83BC0010, 0x83FC0004, 0x281F0258, 0x41810070, 0x41820048,
     0x281F001E, 0x4180000C, 0x2C1D0000, 0x40820038, 0x381F0001, 0x901C0004, 0x817C0014, 0x396B0001,
     0x917C0014, 0x3BE00000, 0x7FE3FB78, 0x38800001, 0x482126D5, 0x3BFF0001, 0x2C1F0004, 0x4180FFEC,
     0x48000028, 0x38000259, 0x901C0004, 0x3BE00000, 0x7FE3FB78, 0x38800000, 0x482126AD, 0x3BFF0001,
     0x2C1F0004, 0x4180FFEC, 0x83DC0008, 0x2C1E0000, 0x4082000C, 0x3BC0FFFF, 0x93DC0008, 0x817C000C,
     0x396B0001, 0x917C000C, 0x48016999, 0x38600000, 0x38800001, 0x38A00000, 0x38C00000, 0x481F0A91,
     0x38600001, 0x481F0AD9, 0x38600001, 0x481F0AFD, 0x38600000, 0x481ED719, 0x3C60805A, 0x8063FFC0,
-    0x2C030000, 0x418200E4, 0x4801517D, 0x38600000, 0x38800000, 0x38A00280, 0x38C00210, 0x481F1885,
+    0x2C030000, 0x41820178, 0x4801517D, 0x38600000, 0x38800000, 0x38A00280, 0x38C00210, 0x481F1885,
     0x481EBE91, 0x38600009, 0x38800001, 0x481EB5F5, 0x3860000B, 0x38800001, 0x481EB5E9, 0x38600001,
     0x38800009, 0x38A00001, 0x38C00004, 0x38E00000, 0x481EBE95, 0x38600001, 0x3880000B, 0x38A00001,
     0x38C00005, 0x38E00000, 0x481EBE7D, 0x38600001, 0x38800001, 0x38A00000, 0x481F0A9D, 0x38600098,
     0x38800001, 0x38A00004, 0x481ED3A1, 0x3D80CC00, 0x618C8000, 0x3CA0C743, 0x60A55000, 0x3CC04743,
     0x60C65000, 0x3D00C2F0, 0x90AC0000, 0x90CC0000, 0x910C0000, 0x93CC0000, 0x90AC0000, 0x90AC0000,
     0x910C0000, 0x93CC0000, 0x90CC0000, 0x90CC0000, 0x910C0000, 0x93CC0000, 0x90CC0000, 0x90AC0000,
-    0x910C0000, 0x93CC0000, 0x38600000, 0x38800007, 0x38A00001, 0x481F0A21, 0x83E1001C, 0x83C10018,
-    0x83A10014, 0x83810010, 0x80010034, 0x7C0803A6, 0x38210030, 0x4E800020, 0x3D608000, 0x616B3F80,
-    0x818B0018, 0x2C0C0000, 0x41820048, 0x3D80805A, 0x818CFFC0, 0x7C036000, 0x40820038, 0x39600000,
-    0x91630060, 0x91630068, 0x9163006C, 0x3D604320, 0x91630064, 0x91630070, 0x3D604420, 0x91630074,
-    0xA16300F8, 0x716BFFDB, 0x616B0003, 0xB16300F8, 0x9421FE70, 0x480149A8, 0x73715673, 0x4D656C65,
-    0x65000000,
+    0x910C0000, 0x93CC0000, 0x38600000, 0x38800007, 0x38A00000, 0x481F0A21, 0x38600080, 0x38800001,
+    0x38A00010, 0x481ED325, 0x3D80CC00, 0x618C8000, 0x3CE0C743, 0x60E75000, 0x3D004743, 0x61085000,
+    0x3D20C300, 0x3D404300, 0x39600000, 0x7CE33B78, 0x7D244B78, 0x7D054378, 0x7CE63B78, 0x48000071,
+    0x7D435378, 0x7D044378, 0x7D054378, 0x7CE63B78, 0x4800005D, 0x7D234B78, 0x7D445378, 0x7D054378,
+    0x3CC04320, 0x48000049, 0x7D234B78, 0x7D445378, 0x3CA0C2A0, 0x7CE63B78, 0x48000035, 0x38600000,
+    0x38800007, 0x38A00001, 0x481F098D, 0x83E1001C, 0x83C10018, 0x83A10014, 0x83810010, 0x80010034,
+    0x7C0803A6, 0x38210030, 0x4E800020, 0x906C0000, 0x90AC0000, 0x916C0000, 0x93CC0000, 0x908C0000,
+    0x90AC0000, 0x916C0000, 0x93CC0000, 0x908C0000, 0x90CC0000, 0x916C0000, 0x93CC0000, 0x906C0000,
+    0x90CC0000, 0x916C0000, 0x93CC0000, 0x4E800020, 0x3D608000, 0x616B3F80, 0x818B0018, 0x2C0C0000,
+    0x41820044, 0x3D80805A, 0x818CFFC0, 0x7C036000, 0x40820034, 0x39600000, 0x91630060, 0x91630064,
+    0x91630068, 0x9163006C, 0x91630070, 0x3D6044C0, 0x91630074, 0xA16300F8, 0x716BFFDB, 0x616B0003,
+    0xB16300F8, 0x9421FE70, 0x480148D4, 0x73715673, 0x4D656C65, 0x65000000,
 )
 
 

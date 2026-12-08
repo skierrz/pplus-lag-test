@@ -12,7 +12,7 @@ Input Integrity's Lossless Adapter Manager 2 provides an automated lag test for 
 2. Plug in your Lossless Adapter (direct rear motherboard USB port recommended) and close any running Dolphin, Brawlback, EmissaryRecomp, or Lossless Adapter Manager windows.
 3. Double-click `ProjectPlusLagTest.exe` and select your target client (`Brawl Online`, `Emissary Recomp`, `Brawlback`, or `Regular P+`).
 4. Click **Start Project+ Lag Test** (the button updates to **Start EmissaryRecomp Lag Test** or **Start Brawlback Lag Test** when those targets are selected). The app switches the adapter into stock Lag Test mode, boots Project+ straight into a 2-player 99-stock match with a zoomed-out stage above a pure white/black background, and sends the boot-ready rumble signal.
-5. When the adapter LED turns solid white, hold the photodiode flat against **vertical dead-center (`50%, 50%`)** of your monitor and press the adapter button to start sampling. Hold steady for ~20-30 seconds (or ~45 seconds for ~250 samples), press the button again to stop and save the run, then close the emulator to view your report. If the app switched the adapter mode automatically, it restores your previous mode (such as Switch/Dolphin) afterward.
+5. When the adapter LED turns solid white, hold the photodiode flat at **vertical center (`50%` height)** to the left or right of the tiny centered stage and press the adapter button to start sampling. Hold steady for ~20-30 seconds (or ~45 seconds for ~250 samples), press the button again to stop and save the run, then close the emulator to view your report. If the app switched the adapter mode automatically, it restores your previous mode (such as Switch/Dolphin) afterward.
 
 ### Running From Source (Python 3.10+)
 
@@ -59,26 +59,26 @@ Selectable in the GUI or via `--stage <key>` (patched via Project+ 3.2.1's Alt S
 
 | Preset Key | Stage | ID / ASL Mask | Best Used For |
 | --- | --- | --- | --- |
-| `battlefield_duel_64` | Battlefield Duel 64 (Default) | `0x01` / `0x4000` | Low-poly static-sky baseline with low frame-time variance |
-| `training_greenscreen` | Training Greenscreen | `0x37` / `0x8000` | Minimal 1-object / 1-shader hardware floor test |
+| `dream_land_hd` | Dream Land HD (Default) | `0x2D` / `0x0000` | Realistic HD tournament stage load (heavy shaders and Whispy animations) |
+| `pokemon_stadium_2` | Pokemon Stadium 2 (HD) | `0x2E` / `0x0000` | Standard HD tournament stage load |
+| `final_destination` | Final Destination (HD) | `0x02` / `0x0000` | Heavy HD tournament stage load |
+| `battlefield_duel_64` | Battlefield Duel 64 | `0x01` / `0x4000` | Low-poly static-sky baseline with low frame-time variance |
 | `dream_land_64` | Dream Land 64 | `0x2D` / `0x4000` | N64 Dream Land alt with Whispy animations |
 | `fd_64` | Final Destination 64 | `0x02` / `0x8000` | Low-poly FD without animated HD background |
-| `final_destination` | Final Destination (HD) | `0x02` / `0x0000` | Heavy HD tournament stage load |
-| `pokemon_stadium_2` | Pokemon Stadium 2 (HD) | `0x2E` / `0x0000` | Standard HD tournament stage load |
-| `dream_land_hd` | Dream Land HD | `0x2D` / `0x0000` | Heavy HD shader and animation load |
+| `training_greenscreen` | Training Greenscreen | `0x37` / `0x8000` | Minimal 1-object / 1-shader hardware floor test |
 
 <details>
 <summary><strong>Technical Architecture and Hardware Safety</strong></summary>
 
 ### Project+ 3.2.1 PowerPC Payload (`src/pplus_lag_test/ppc/lag_test_payload.s`)
 
-Assembled into unused MEM1 scratch space (`0x80003900`, 313 words) and applied via 7 conditional RSBE01 rev 2 hooks:
+Assembled into unused MEM1 scratch space (`0x80003900`, 366 words) and applied via 7 conditional RSBE01 rev 2 hooks:
 
-- **Auto-boot (`0x8002D644`, `0x806DCE28`):** Syringe-safe hook (`+4` past prologue so `PPOnline.rel` hooks stay intact) redirects `sqBoot` straight to `sqVsMelee` -> `scMelee` (2P Human Mario vs Fox on GC Ports 1 & 2, 99 stocks, infinite time, no items, selected stage + ASL mask).
+- **Auto-boot (`0x8002D644`, `0x806DCE28`):** Syringe-safe hook (`+4` past prologue so `PPOnline.rel` hooks stay intact) redirects `sqBoot` straight to `sqVsMelee` -> `scMelee` (2P Human Mario vs Fox on GC Ports 1 & 2, 99 stocks, infinite time, no items, selected stage + ASL mask; defaults to Dream Land HD).
 - **Pause suppression (`0x80110310..0x80110314`):** Blocks in-match pause so the adapter's stock setup macro cannot open pause menus.
 - **Synchronous input latch (`0x800176A4`):** Latches Ports 1-4 buttons right after `ipPad::update` during `gfApplication::update` (`X` = pure white `#FFFFFF`, `A` = pure black `#000000`, `X` takes precedence).
-- **Normal-FOV debug-camera zoom-out (`0x80018778`):** Pulls Camera 0's eye position back in `+Z` (`eye = (0, +160, +640)`, `target = (0, +160, 0)`) inside `gfCamera::calc` without touching Camera 0's FOV (`+0xD8`). The full un-chopped 3D stage and fighters sit cleanly in the lower center while dead-center `(50%, 50%)` and upper sky stay unobstructed.
-- **Stage-above Z-tested background & boot rumble (`0x800179B4`):** Runs at the end of `renderNormal` after all 3D stage, skybox, fighter, lighting, VFX, and HUD draw calls execute. Emits the boot-ready rumble pulse on Ports 1-4 (up to 10s, stopping early once test inputs arrive) and draws a Camera-0 Z-tested (`GX_LESS`, Z-write off) `#FFFFFF` / `#000000` plane at `Z = -120.0f` behind the playable stage. Verified at exact `delta = 0` EFB-to-XFB frame parity with P1 Mario JumpSquat (`0x0A`) and P2 Fox JumpSquat (`0x0A`).
+- **Normal-FOV origin camera zoom-out (`0x80018778`):** Pulls Camera 0's eye straight back from origin in `+Z` (`eye = (0, 0, +1536)`, `target = (0, 0, 0)`) inside `gfCamera::calc` without touching Camera 0's stock FOV (`+0xD8`). The miniature 3D stage and fighters sit cleanly centered at origin while wide left, right, top, and bottom regions (including vertical center `y = 50%` on both sides) stay unobstructed.
+- **Stage-above Z-tested background, outer matte & boot rumble (`0x800179B4`):** Runs at the end of `renderNormal` after all 3D stage, skybox, fighter, lighting, VFX, and HUD draw calls execute. Emits the boot-ready rumble pulse on Ports 1-4 (up to 10s, stopping early once test inputs arrive), draws a Camera-0 Z-tested (`GX_LESS`, Z-write off) `#FFFFFF` / `#000000` plane at `Z = -120.0f` behind the playable stage, and frames the centered stage window (`X in [-128, +128]`, `Y in [-80, +160]`) with 4 Z-test-off world-space matte quads at `Z = 0.0f` so outer skyboxes, distant islands, stadium bleachers, and HUD stay pure white/black while 100% of the stage's GPU workload still runs. Verified at exact `delta = 0` RAM + MEM2 XFB frame parity on P1 Mario JumpSquat (`0x0A`) and exact `delta = 0` RAM latch + screenshot parity on P2 Fox JumpSquat (`0x0A`).
 
 ### Lossless Adapter USB Safety (`src/pplus_lag_test/usb_protocol.py`)
 
@@ -122,7 +122,7 @@ pplus-lag-test bench --pacing-only --display-mode exclusive --duration 15 --pres
 pplus-lag-test bench --mock --targets brawl_online,emissary_recomp,brawlback
 
 # Export raw Dolphin [OnFrame] INI files (writes into <user_dir>/GameSettings) or patched Gecko RSBE01.gct
-pplus-lag-test emit-ini path/to/User --stage battlefield_duel_64
+pplus-lag-test emit-ini path/to/User --stage dream_land_hd
 pplus-lag-test emit-gct path/to/NETPLAY.GCT out.gct
 ```
 
@@ -136,7 +136,7 @@ For regular Project+ Dolphin, choose **Regular P+** in the GUI or pass `--kind p
 - **Verified on real hardware (Windows, Lossless Adapter rev 3.8 / program 5.2 + Brawl Online Dolphin 0.2.34, Exclusive Fullscreen Vulkan, 165 Hz, PresentMon ETW):**
   - Full automatic mode switch -> auto-boot -> rumble handshake -> white LED -> 250-sample Dream Land HD capture (`0` outliers, `999.2 Hz` USB polling, `41.75 ms` average80, `2.93 ms` 0-80% response, `5.11 ms` phase-sweep unwrapped spread, `99.9%` `Hardware: Independent Flip`) -> automatic restore to Switch/Dolphin mode.
 - **Verified in isolated headless / automated emulator runs:**
-  - **Brawl Online Dolphin (D3D):** Live `verify_payload.py` on Battlefield Duel 64 and Dream Land HD (auto-boot, SI rumble ON->OFF on Ports 1-4, pause suppression on P1/P2, pure `255.0 / 0.0` center & sky above full zoomed-out stage, exact `delta = 0` RAM + MEM2 XFB JumpSquat parity on P1, RAM JumpSquat parity + screenshot toggle check on P2, and Ports 3-4 toggle with `X > A` precedence). All 7 stage presets visually verified via Dolphin screenshots.
+  - **Brawl Online Dolphin (D3D):** Live `verify_payload.py` on Dream Land HD, Pokemon Stadium 2, Final Destination, and Battlefield Duel 64 (auto-boot, stock FOV + origin `eye = (0, 0, +1536)` check, SI rumble ON->OFF on Ports 1-4, pause suppression on P1/P2, pure `255.0 / 0.0` left/right/top/bottom regions around the centered miniature stage, exact `delta = 0` RAM + MEM2 XFB JumpSquat parity on P1, RAM JumpSquat parity + screenshot toggle check on P2, and Ports 3-4 toggle with `X > A` precedence). All 7 stage presets visually verified via Dolphin screenshots.
   - **Brawlback Dolphin (v1.0.0 client, Vulkan + D3D):** Isolated boot from `Project+ Offline Launcher.dol` preserving `GPUDeterminismMode = fake-completion` and `MMU = False`, read-only `sd.raw`, direct boot to Battlefield Duel 64.
   - **EmissaryRecomp (v0.7.7 extracted disc & v0.7.10 direct `.iso`, Aurora Vulkan):** Zero-copy hard-linked launch with conditional GCT injection, pause suppression, P1/P2 white/black toggle, rumble completion, exact 0-frame JumpSquat parity, Aurora `KBND` v3 virtual keyboard config, and PresentMon v2.6.0 ETW sidecar capture.
 - **Verified on host (`make check-host`):** 80 unit tests covering devkitPPC payload byte-for-byte re-assembly, stage/ASL patching, INI and GCT binary patching, config auditing across all 4 targets, USB protocol struct codecs and safety guards, latency math, nits calibration, phase sweep, diagnostics, PresentMon parsing, software bench, HTML reporting, and local GUI server security.

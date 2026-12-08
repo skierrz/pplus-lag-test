@@ -859,7 +859,7 @@
         </div>
 
         <div class="warn-banner" style="margin-bottom:0;">
-          <strong>How to measure:</strong> Click <em>Start Project+ Lag Test</em> -> wait ~6s after the pure white screen appears while the adapter runs its setup sequence (brief black/white toggles, then settles steady white &amp; adapter LED turns <strong>solid white</strong>) -> hold the photodiode hole flat against the <strong>vertical center (50%, 50%)</strong> of your screen -> press the <strong>physical button on the adapter ONCE</strong> to start flashing (slower calibration, then fast &gt;10x/s; look away if photosensitive) -> hold ~25s -> press <strong>AGAIN</strong> to stop -> close the emulator (<code>Alt+F4</code>).
+          <strong>How to measure:</strong> Click <em>Start Project+ Lag Test</em> -> wait ~6s after the pure white screen appears while the adapter runs its setup sequence (brief black/white toggles, then settles steady white &amp; adapter LED turns <strong>solid white</strong>) -> hold the photodiode hole flat at <strong>vertical center (50% height)</strong> to the left or right of the tiny centered stage -> press the <strong>physical button on the adapter ONCE</strong> to start flashing (slower calibration, then fast &gt;10x/s; look away if photosensitive) -> hold ~25s -> press <strong>AGAIN</strong> to stop -> close the emulator (<code>Alt+F4</code>).
         </div>
 
         <!-- Per-Run Tuning Overrides Drawer (strictly isolated, never touches real saved config) -->
@@ -1206,7 +1206,7 @@
           </div>
           <label class="check-row" style="margin-top:6px;">
             <input id="bench-add-hd" type="checkbox" />
-            <span>Also sweep Dream Land HD in the same matrix (compare floor vs HD stage variance)</span>
+            <span>Also sweep Battlefield Duel 64 in the same matrix (compare HD vs low-poly stage variance)</span>
           </label>
         </div>
 
@@ -1535,9 +1535,9 @@
           <div class="panel-head"><h2 class="panel-title">Project+ 3.2.1 Payload (0-Frame Parity)</h2></div>
           <ul style="margin:0;padding-left:18px;color:var(--muted);line-height:1.7;">
             <li>Installed at unused MEM1 <code>0x80003900</code> via conditional Dolphin <code>[OnFrame]</code> patches (<code>RSBE01.ini</code> / <code>ID-&lt;launcher&gt;.ini</code>) or conditional Gecko binary codes appended to an isolated EmissaryRecomp <code>RSBE01.gct</code>.</li>
-            <li>Uses a Syringe-safe hook at <code>0x8002D644</code> (compatible with both offline P+ and Brawl Online <code>PPOnline.rel</code>) to auto-boot straight into a 2P Human 99-stock infinite-time Versus match on your chosen stage preset (default: low-variance Battlefield Duel 64 via ASL <code>0x4000</code>, with Training Greenscreen and HD tournament stages selectable).</li>
+            <li>Uses a Syringe-safe hook at <code>0x8002D644</code> (compatible with both offline P+ and Brawl Online <code>PPOnline.rel</code>) to auto-boot straight into a 2P Human 99-stock infinite-time Versus match on your chosen stage preset (default: Dream Land HD, stage <code>0x2D</code> / ASL <code>0x0000</code>, with Pokemon Stadium 2, Final Destination, Battlefield Duel 64, Dream Land 64, FD 64, and Training Greenscreen selectable).</li>
             <li>Issues a boot-ready <code>PADControlMotor(0..3, 1)</code> rumble pulse on match start for up to 600 frames (10s, matching Melee), stopping early cleanly as soon as the adapter begins sending inputs after 0.5s.</li>
-            <li>Pulls Camera 0 back in <code>+Z</code> inside <code>gfCamera::calc</code> (<code>0x80018778</code>, keeping normal FOV completely untouched) and draws a Camera-0 3D Z-tested pure white (<code>X</code>) or pure black (<code>A</code>, polling all 4 GC ports) background plane behind the full stage at the end of <code>renderNormal</code> (<code>0x800179B4</code>) after latching inputs synchronously at <code>ipPad::update</code> (<code>0x800176A4</code>) - keeping the full un-chopped 3D stage and fighters visibly rendered in the lower center with pure white/black coverage at dead-center (50%, 50%) and exact 0-frame XFB parity with fighter JumpSquat (<code>0x0A</code>), Fox Frame-1 Shine, and Shield.</li>
+            <li>Pulls Camera 0 straight back from origin in <code>+Z</code> inside <code>gfCamera::calc</code> (<code>0x80018778</code>, <code>eye = (0, 0, +1536)</code>, <code>target = (0, 0, 0)</code>, keeping stock FOV completely untouched) and draws a Camera-0 3D Z-tested pure white (<code>X</code>) or pure black (<code>A</code>, polling all 4 GC ports) background plane at <code>Z = -120</code> plus 4 outer world-space matte quads at <code>Z = 0</code> at the end of <code>renderNormal</code> (<code>0x800179B4</code>) after latching inputs synchronously at <code>ipPad::update</code> (<code>0x800176A4</code>) - keeping the miniature 3D stage and fighters centered at origin above ~99% pure white/black coverage (with wide unobstructed left/right vertical-center bands) and exact 0-frame XFB parity with fighter JumpSquat (<code>0x0A</code>), Fox Frame-1 Shine, and Shield.</li>
           </ul>
         </div>
       </div>
@@ -2030,10 +2030,11 @@ async function startBench(isMock) {
     alert("Select at least one target emulator to benchmark.");
     return;
   }
-  const primaryStage = document.getElementById("bench-stage").value || "battlefield_duel_64";
+  const primaryStage = document.getElementById("bench-stage").value || "dream_land_hd";
   const stages = [primaryStage];
-  if (document.getElementById("bench-add-hd").checked && primaryStage !== "dream_land_hd") {
-    stages.push("dream_land_hd");
+  if (document.getElementById("bench-add-hd").checked) {
+    const compareStage = primaryStage === "battlefield_duel_64" ? "dream_land_hd" : "battlefield_duel_64";
+    if (!stages.includes(compareStage)) stages.push(compareStage);
   }
   const flashes = Math.max(5, Math.min(500, parseInt(document.getElementById("bench-flashes").value, 10) || 80));
   const displayMode = document.getElementById("bench-display").value || "borderless";
