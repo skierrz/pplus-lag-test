@@ -31,9 +31,11 @@ Hardware safety:
 
 from __future__ import annotations
 
+import atexit
 import csv
 import ctypes
 import html
+import itertools
 import json
 import math
 import os
@@ -43,8 +45,10 @@ import statistics
 import struct
 import subprocess
 import tempfile
+import threading
 import time
 import uuid
+import weakref
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Sequence
@@ -501,13 +505,162 @@ def parse_presentmon_csv(
     )
 
 
+_PRESENTMON_SESSION_SEQ = itertools.count(1)
+_ACTIVE_PRESENTMON_LOCK = threading.Lock()
+_ACTIVE_PRESENTMON_RECORDERS: weakref.WeakSet[PresentMonRecorder] = weakref.WeakSet()
+_JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS = 9
+_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+
+
+def _hidden_subprocess_kwargs() -> dict[str, Any]:
+    """Return Windows subprocess kwargs that suppress console windows."""
+    if os.name != "nt":
+        return {}
+    kwargs: dict[str, Any] = {
+        "creationflags": int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)),
+    }
+    if hasattr(subprocess, "STARTUPINFO"):
+        si = subprocess.STARTUPINFO()
+        si.dwFlags |= int(getattr(subprocess, "STARTF_USESHOWWINDOW", 0x00000001))
+        si.wShowWindow = 0  # SW_HIDE
+        kwargs["startupinfo"] = si
+    return kwargs
+
+
+def _read_text_auto(path: Path) -> str:
+    """Read a text log that may be UTF-16 (Windows console tools) or UTF-8."""
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return ""
+    if not raw:
+        return ""
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")) or (b"\x00" in raw[:256]):
+        try:
+            return raw.decode("utf-16", errors="replace").replace("\x00", "").strip()
+        except UnicodeError:
+            pass
+    return raw.decode("utf-8-sig", errors="replace").strip()
+
+
+def _attach_kill_on_close_job(proc: subprocess.Popen[Any]) -> int | None:
+    """Attach a Windows child process to a KILL_ON_JOB_CLOSE Job Object (best-effort)."""
+    if os.name != "nt":
+        return None
+    proc_handle = getattr(proc, "_handle", None)
+    if not isinstance(proc_handle, int) or proc_handle <= 0:
+        return None
+    try:
+        from ctypes import wintypes
+
+        class _JobBasicLimit(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_int64),
+                ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", wintypes.DWORD),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", wintypes.DWORD),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", wintypes.DWORD),
+                ("SchedulingClass", wintypes.DWORD),
+            ]
+
+        class _IoCounters(ctypes.Structure):
+            _fields_ = [
+                ("ReadOperationCount", ctypes.c_uint64),
+                ("WriteOperationCount", ctypes.c_uint64),
+                ("OtherOperationCount", ctypes.c_uint64),
+                ("ReadTransferCount", ctypes.c_uint64),
+                ("WriteTransferCount", ctypes.c_uint64),
+                ("OtherTransferCount", ctypes.c_uint64),
+            ]
+
+        class _JobExtendedLimit(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", _JobBasicLimit),
+                ("IoInfo", _IoCounters),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+        kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+        kernel32.SetInformationJobObject.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_int,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+        ]
+        kernel32.SetInformationJobObject.restype = wintypes.BOOL
+        kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        job = kernel32.CreateJobObjectW(None, None)
+        if not job:
+            return None
+        info = _JobExtendedLimit()
+        info.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        ok_set = kernel32.SetInformationJobObject(
+            job,
+            _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+            ctypes.byref(info),
+            ctypes.sizeof(info),
+        )
+        ok_assign = bool(ok_set) and bool(
+            kernel32.AssignProcessToJobObject(job, wintypes.HANDLE(proc_handle))
+        )
+        if not ok_assign:
+            kernel32.CloseHandle(job)
+            return None
+        return int(job)
+    except Exception:
+        return None
+
+
+def _close_job_handle(job_handle: int | None) -> None:
+    """Close a Win32 Job Object handle safely."""
+    if os.name != "nt" or not job_handle:
+        return
+    try:
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        kernel32.CloseHandle(wintypes.HANDLE(job_handle))
+    except Exception:
+        pass
+
+
+def _cleanup_active_presentmon_recorders() -> None:
+    """Gracefully stop any active PresentMon sidecars on interpreter exit."""
+    with _ACTIVE_PRESENTMON_LOCK:
+        active = list(_ACTIVE_PRESENTMON_RECORDERS)
+    for rec in active:
+        try:
+            rec.stop_and_parse()
+        except Exception:
+            pass
+
+
+atexit.register(_cleanup_active_presentmon_recorders)
+
+
 class PresentMonRecorder:
     """Best-effort read-only PresentMon ETW sidecar attached to an emulator PID.
 
-    Uses a private ``--session_name`` so existing user ETW telemetry tools are
-    never disrupted, drains stderr to a temporary log file instead of a pipe,
-    and waits for ``--terminate_on_proc_exit`` to flush CSV cleanly before ever
-    forcing termination.
+    Runs silently with ``CREATE_NO_WINDOW`` / ``SW_HIDE`` on Windows, uses a
+    private ``--session_name`` so existing user ETW telemetry tools are never
+    disrupted, binds the sidecar to a ``KILL_ON_JOB_CLOSE`` Windows Job Object
+    as a crash safety net, drains stderr to a temporary log file instead of a
+    pipe, and shuts down cleanly via ``--terminate_existing_session`` as soon
+    as the target emulator exits.
     """
 
     def __init__(
@@ -518,12 +671,14 @@ class PresentMonRecorder:
     ) -> None:
         self.exe = find_presentmon_exe(presentmon_exe)
         self.skip_initial_seconds = max(0.0, float(skip_initial_seconds))
+        self._lock = threading.Lock()
         self._tmp_ctx: tempfile.TemporaryDirectory[str] | None = None
         self._csv_path: Path | None = None
         self._stderr_path: Path | None = None
         self._stderr_fh: Any | None = None
         self._session_name: str = ""
         self._proc: subprocess.Popen[bytes] | None = None
+        self._job_handle: int | None = None
         self.status_message: str = ""
 
     @property
@@ -531,12 +686,17 @@ class PresentMonRecorder:
         return self.exe is not None
 
     def _cleanup_resources(self) -> None:
+        with _ACTIVE_PRESENTMON_LOCK:
+            _ACTIVE_PRESENTMON_RECORDERS.discard(self)
         if self._stderr_fh is not None:
             try:
                 self._stderr_fh.close()
             except OSError:
                 pass
             self._stderr_fh = None
+        if self._job_handle is not None:
+            _close_job_handle(self._job_handle)
+            self._job_handle = None
         if self._tmp_ctx is not None:
             try:
                 self._tmp_ctx.cleanup()
@@ -545,6 +705,7 @@ class PresentMonRecorder:
             self._tmp_ctx = None
         self._csv_path = None
         self._stderr_path = None
+        self._session_name = ""
 
     def start(self, target_pid: int) -> bool:
         if self.exe is None:
@@ -553,111 +714,153 @@ class PresentMonRecorder:
                 "for kernel PresentMode and GPU/display-queue telemetry."
             )
             return False
-        self._cleanup_resources()
-        self._tmp_ctx = tempfile.TemporaryDirectory(prefix="pplus-presentmon-", ignore_cleanup_errors=True)
-        tmp_dir = Path(self._tmp_ctx.name)
-        self._csv_path = tmp_dir / "presentmon.csv"
-        self._stderr_path = tmp_dir / "presentmon.stderr.log"
-        self._session_name = f"pplus-lag-test-{os.getpid()}-{int(target_pid)}"
-        cmd = [
-            str(self.exe),
-            "--session_name",
-            self._session_name,
-            "--process_id",
-            str(int(target_pid)),
-            "--output_file",
-            str(self._csv_path),
-            "--terminate_on_proc_exit",
-            "--no_console_stats",
-        ]
-        try:
-            self._stderr_fh = open(self._stderr_path, "wb")
-            self._proc = subprocess.Popen(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=self._stderr_fh,
+        with self._lock:
+            if self._proc is not None:
+                self._stop_proc_locked()
+            self._cleanup_resources()
+            self._tmp_ctx = tempfile.TemporaryDirectory(prefix="pplus-presentmon-", ignore_cleanup_errors=True)
+            tmp_dir = Path(self._tmp_ctx.name)
+            self._csv_path = tmp_dir / "presentmon.csv"
+            self._stderr_path = tmp_dir / "presentmon.stderr.log"
+            self._session_name = (
+                f"pplus-lag-test-{os.getpid()}-{int(target_pid)}-{next(_PRESENTMON_SESSION_SEQ)}"
             )
-            # Brief check to catch immediate permission/argument errors (ETW requires Admin or Performance Log Users)
-            time.sleep(0.25)
-            rc = self._proc.poll()
-            if rc is not None:
-                if self._stderr_fh is not None:
-                    try:
-                        self._stderr_fh.flush()
-                        self._stderr_fh.close()
-                    except OSError:
-                        pass
-                    self._stderr_fh = None
-                err_txt = ""
-                if self._stderr_path is not None and self._stderr_path.is_file():
-                    err_txt = self._stderr_path.read_text(encoding="utf-8", errors="replace").strip()
-                self.status_message = (
-                    f"PresentMon exited immediately (rc={rc}): "
-                    f"{err_txt or 'ETW access denied (run elevated or join Performance Log Users)'}."
+            cmd = [
+                str(self.exe),
+                "--session_name",
+                self._session_name,
+                "--process_id",
+                str(int(target_pid)),
+                "--output_file",
+                str(self._csv_path),
+                "--terminate_on_proc_exit",
+                "--no_console_stats",
+            ]
+            try:
+                self._stderr_fh = open(self._stderr_path, "wb")
+                self._proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=self._stderr_fh,
+                    **_hidden_subprocess_kwargs(),
                 )
-                self._proc = None
+                self._job_handle = _attach_kill_on_close_job(self._proc)
+                with _ACTIVE_PRESENTMON_LOCK:
+                    _ACTIVE_PRESENTMON_RECORDERS.add(self)
+                # Brief check to catch immediate permission/argument errors (ETW requires Admin or Performance Log Users)
+                time.sleep(0.25)
+                rc = self._proc.poll()
+                if rc is not None:
+                    if self._stderr_fh is not None:
+                        try:
+                            self._stderr_fh.flush()
+                            self._stderr_fh.close()
+                        except OSError:
+                            pass
+                        self._stderr_fh = None
+                    err_txt = ""
+                    if self._stderr_path is not None and self._stderr_path.is_file():
+                        err_txt = _read_text_auto(self._stderr_path)
+                    self.status_message = (
+                        f"PresentMon exited immediately (rc={rc}): "
+                        f"{err_txt or 'ETW access denied (run elevated or join Performance Log Users)'}."
+                    )
+                    self._proc = None
+                    self._cleanup_resources()
+                    return False
+                self.status_message = f"PresentMon ETW recording attached to PID {target_pid} ({self.exe.name})."
+                return True
+            except OSError as exc:
+                self.status_message = f"Could not start PresentMon: {exc}"
+                self._stop_proc_locked()
                 self._cleanup_resources()
                 return False
-            self.status_message = f"PresentMon ETW recording attached to PID {target_pid} ({self.exe.name})."
-            return True
-        except OSError as exc:
-            self.status_message = f"Could not start PresentMon: {exc}"
+            except BaseException:
+                self._stop_proc_locked()
+                self._cleanup_resources()
+                raise
+
+    def _stop_proc_locked(self) -> None:
+        proc = self._proc
+        if proc is None:
+            return
+        try:
+            # 1. Brief grace window for --terminate_on_proc_exit (elevated runs self-exit quickly;
+            #    non-elevated Performance Log Users runs do not trigger --terminate_on_proc_exit).
+            if proc.poll() is None:
+                try:
+                    proc.wait(timeout=0.2)
+                except subprocess.TimeoutExpired:
+                    # 2. Request graceful, hidden teardown of our private ETW session only
+                    if self.exe is not None and self._session_name:
+                        try:
+                            subprocess.run(
+                                [
+                                    str(self.exe),
+                                    "--session_name",
+                                    self._session_name,
+                                    "--terminate_existing_session",
+                                ],
+                                stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                                timeout=3.0,
+                                check=False,
+                                **_hidden_subprocess_kwargs(),
+                            )
+                        except (OSError, subprocess.TimeoutExpired):
+                            pass
+                    try:
+                        proc.wait(timeout=2.5)
+                    except subprocess.TimeoutExpired:
+                        # 3. Last resort fallback if PresentMon hung
+                        try:
+                            proc.terminate()
+                        except OSError:
+                            pass
+                        try:
+                            proc.wait(timeout=2.0)
+                        except subprocess.TimeoutExpired:
+                            try:
+                                proc.kill()
+                            except OSError:
+                                pass
+                            try:
+                                proc.wait(timeout=2.0)
+                            except subprocess.TimeoutExpired:
+                                pass
+            else:
+                try:
+                    proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    pass
+        finally:
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+                except Exception:
+                    pass
             self._proc = None
-            self._cleanup_resources()
-            return False
 
     def stop_and_parse(self) -> PresentTelemetrySummary | None:
-        try:
-            if self._proc is not None:
-                # 1. Give --terminate_on_proc_exit a brief window to exit automatically (elevated runs)
-                if self._proc.poll() is None:
-                    try:
-                        self._proc.wait(timeout=1.5)
-                    except subprocess.TimeoutExpired:
-                        # 2. Request graceful teardown of our private session only (needed when non-elevated
-                        #    via Performance Log Users, where --terminate_on_proc_exit does not trigger)
-                        if self.exe is not None and self._session_name:
-                            try:
-                                subprocess.run(
-                                    [
-                                        str(self.exe),
-                                        "--session_name",
-                                        self._session_name,
-                                        "--terminate_existing_session",
-                                    ],
-                                    stdin=subprocess.DEVNULL,
-                                    stdout=subprocess.DEVNULL,
-                                    stderr=subprocess.DEVNULL,
-                                    timeout=4.0,
-                                    check=False,
-                                )
-                            except (OSError, subprocess.TimeoutExpired):
-                                pass
-                        try:
-                            self._proc.wait(timeout=4.0)
-                        except subprocess.TimeoutExpired:
-                            # 3. Last resort fallback if PresentMon hung
-                            self._proc.terminate()
-                            try:
-                                self._proc.wait(timeout=3.0)
-                            except subprocess.TimeoutExpired:
-                                self._proc.kill()
-                                self._proc.wait(timeout=3.0)
-                else:
-                    self._proc.wait(timeout=2.0)
-                self._proc = None
-            if self._csv_path is None:
+        with self._lock:
+            if self._proc is None and self._csv_path is None:
                 return None
-            summary = parse_presentmon_csv(
-                self._csv_path,
-                skip_initial_seconds=self.skip_initial_seconds,
-            )
-            if summary is None and not self.status_message.startswith("PresentMon exited"):
-                self.status_message = "PresentMon captured 0 frames (check ETW permissions or display output)."
-            return summary
-        finally:
-            self._cleanup_resources()
+            try:
+                self._stop_proc_locked()
+                if self._csv_path is None:
+                    return None
+                summary = parse_presentmon_csv(
+                    self._csv_path,
+                    skip_initial_seconds=self.skip_initial_seconds,
+                )
+                if summary is None and not self.status_message.startswith("PresentMon exited"):
+                    self.status_message = "PresentMon captured 0 frames (check ETW permissions or display output)."
+                return summary
+            finally:
+                self._cleanup_resources()
 
 
 def present_telemetry_diagnostics(telemetry: PresentTelemetrySummary) -> list[dict[str, str]]:
@@ -2054,6 +2257,7 @@ def run_software_benchmark(
         peak_mib = 0.0
         latency_stats: SoftwareLatencyStats | None = None
         dxgi_pacing: PresentTelemetrySummary | None = None
+        presentmon_summary: PresentTelemetrySummary | None = None
         err_msg = ""
 
         try:
@@ -2313,10 +2517,14 @@ def run_software_benchmark(
                     except subprocess.TimeoutExpired:
                         proc.kill()
                         proc.wait(timeout=5)
+            if pm_rec is not None:
+                try:
+                    presentmon_summary = pm_rec.stop_and_parse()
+                except Exception as exc:
+                    log(f"  Warning: PresentMon teardown error ({exc}).")
             if timer_started:
                 winmm.timeEndPeriod(1)
 
-        presentmon_summary = pm_rec.stop_and_parse() if pm_rec is not None else None
         diags: list[dict[str, str]] = []
         if presentmon_summary is not None:
             diags.extend(present_telemetry_diagnostics(presentmon_summary))

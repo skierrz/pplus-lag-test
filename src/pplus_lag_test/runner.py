@@ -2225,6 +2225,22 @@ def run_lag_test(
                         try:
                             if proc_peer.poll() is None:
                                 proc_peer.terminate()
+                        except OSError:
+                            pass
+                    if pm_rec is not None:
+                        try:
+                            present_telemetry = pm_rec.stop_and_parse()
+                            if present_telemetry is not None:
+                                log(
+                                    f"  PresentMon: {present_telemetry.primary_present_mode or 'n/a'} | "
+                                    f"{present_telemetry.avg_fps:.1f} FPS (1% low {present_telemetry.fps_1pct_low:.1f}) | "
+                                    f"p99 {present_telemetry.frame_time_p99_ms:.2f} ms"
+                                )
+                        except Exception as exc:
+                            log(f"  Warning: PresentMon teardown error ({exc}).")
+                    if proc_peer is not None:
+                        try:
+                            if proc_peer.poll() is None:
                                 try:
                                     proc_peer.wait(timeout=5)
                                 except subprocess.TimeoutExpired:
@@ -2240,17 +2256,6 @@ def run_lag_test(
                             rb_thread.join(timeout=3.5)
                         except RuntimeError:
                             pass
-                    if pm_rec is not None:
-                        try:
-                            present_telemetry = pm_rec.stop_and_parse()
-                            if present_telemetry is not None:
-                                log(
-                                    f"  PresentMon: {present_telemetry.primary_present_mode or 'n/a'} | "
-                                    f"{present_telemetry.avg_fps:.1f} FPS (1% low {present_telemetry.fps_1pct_low:.1f}) | "
-                                    f"p99 {present_telemetry.frame_time_p99_ms:.2f} ms"
-                                )
-                        except Exception as exc:
-                            log(f"  Warning: PresentMon teardown error ({exc}).")
             else:
                 log("Step 3/4: Skipping emulator launch (mock/dry-run mode).")
         finally:

@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import json
+import os
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -19,10 +22,13 @@ sys.path.insert(0, str(ROOT / "src"))
 from pplus_lag_test.analysis import render_html_report  # noqa: E402
 from pplus_lag_test.bench import (  # noqa: E402
     BenchConfig,
+    PresentMonRecorder,
     PresentTelemetrySummary,
     SDL_SCANCODE_C,
     SDL_SCANCODE_X,
+    _hidden_subprocess_kwargs,
     _normalize_emissary_backend,
+    _read_text_auto,
     analyze_software_samples,
     build_emissary_keyboard_bindings_dat,
     compute_frame_pacing_summary,
@@ -263,6 +269,169 @@ class BenchUnitTests(unittest.TestCase):
                 ]
             )
             self.assertEqual(rc_excl_bad, 2)
+
+    def test_presentmon_recorder_silent_launch_and_graceful_stop(self):
+        with tempfile.TemporaryDirectory() as td:
+            fake_exe = Path(td) / "PresentMon-2.6.0-x64.exe"
+            fake_exe.write_bytes(b"MZ")
+
+            popen_calls: list[tuple[list[str], dict]] = []
+            run_calls: list[tuple[list[str], dict]] = []
+
+            class FakeProc:
+                def __init__(self, cmd: list[str], kwargs: dict) -> None:
+                    self.cmd = cmd
+                    self.kwargs = kwargs
+                    self._handle = None
+                    self.alive = True
+                    self.terminated = False
+                    self.killed = False
+                    self._wait_calls = 0
+
+                def poll(self):
+                    return None if self.alive else 0
+
+                def wait(self, timeout=None):
+                    self._wait_calls += 1
+                    if self.alive:
+                        raise subprocess.TimeoutExpired(self.cmd, timeout or 0)
+                    return 0
+
+                def terminate(self):
+                    self.terminated = True
+                    self.alive = False
+
+                def kill(self):
+                    self.killed = True
+                    self.alive = False
+
+            holder: dict[str, FakeProc] = {}
+
+            def fake_popen(cmd, **kwargs):
+                popen_calls.append((list(cmd), dict(kwargs)))
+                fp = FakeProc(list(cmd), dict(kwargs))
+                holder["proc"] = fp
+                return fp
+
+            def fake_run(cmd, **kwargs):
+                run_calls.append((list(cmd), dict(kwargs)))
+                # Simulate PresentMon flushing CSV and exiting on --terminate_existing_session
+                out_idx = holder["proc"].cmd.index("--output_file") + 1
+                csv_path = Path(holder["proc"].cmd[out_idx])
+                csv_path.write_text(
+                    "TimeInMs,MsBetweenPresents,PresentMode,Dropped,MsGPUTime,MsUntilDisplayed\n"
+                    "100.0,16.68,Hardware: Independent Flip,0,2.10,2.50\n"
+                    "116.68,16.68,Hardware: Independent Flip,0,2.20,2.60\n",
+                    encoding="utf-8",
+                )
+                holder["proc"].alive = False
+                return subprocess.CompletedProcess(cmd, 0)
+
+            rec = PresentMonRecorder(presentmon_exe=fake_exe, skip_initial_seconds=0.0)
+            with (
+                mock.patch("pplus_lag_test.bench.subprocess.Popen", side_effect=fake_popen),
+                mock.patch("pplus_lag_test.bench.subprocess.run", side_effect=fake_run),
+                mock.patch("pplus_lag_test.bench.time.sleep", return_value=None),
+            ):
+                self.assertTrue(rec.start(4242))
+                summary = rec.stop_and_parse()
+                # Repeated stop_and_parse() is strictly idempotent
+                self.assertIsNone(rec.stop_and_parse())
+
+            self.assertIsNotNone(summary)
+            assert summary is not None
+            self.assertEqual(summary.frames_captured, 2)
+            self.assertEqual(summary.primary_present_mode, "Hardware: Independent Flip")
+            self.assertEqual(len(popen_calls), 1)
+            self.assertEqual(len(run_calls), 1)
+            self.assertIn("--terminate_existing_session", run_calls[0][0])
+
+            if os.name == "nt":
+                hidden = _hidden_subprocess_kwargs()
+                self.assertEqual(hidden["creationflags"], getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))
+                self.assertEqual(hidden["startupinfo"].wShowWindow, 0)
+                for _cmd, kw in (popen_calls[0], run_calls[0]):
+                    self.assertEqual(kw.get("creationflags"), getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))
+                    self.assertIsNotNone(kw.get("startupinfo"))
+                    self.assertEqual(kw["startupinfo"].wShowWindow, 0)
+
+    def test_presentmon_recorder_force_kills_hung_process_and_decodes_utf16_stderr(self):
+        with tempfile.TemporaryDirectory() as td:
+            fake_exe = Path(td) / "PresentMon-2.6.0-x64.exe"
+            fake_exe.write_bytes(b"MZ")
+
+            # 1. UTF-16LE stderr decoding (matches PresentMon 2.6.0 console output)
+            utf16_log = Path(td) / "err_utf16.log"
+            utf16_log.write_bytes("error: access denied".encode("utf-16"))
+            self.assertEqual(_read_text_auto(utf16_log), "error: access denied")
+
+            class HungProc:
+                def __init__(self, cmd: list[str]) -> None:
+                    self.cmd = cmd
+                    self._handle = None
+                    self.alive = True
+                    self.terminated = False
+                    self.killed = False
+
+                def poll(self):
+                    return None if self.alive else 1
+
+                def wait(self, timeout=None):
+                    if self.alive:
+                        raise subprocess.TimeoutExpired(self.cmd, timeout or 0)
+                    return 1
+
+                def terminate(self):
+                    self.terminated = True
+
+                def kill(self):
+                    self.killed = True
+                    self.alive = False
+
+            hung_holder: dict[str, HungProc] = {}
+
+            def fake_popen_hung(cmd, **kwargs):
+                hp = HungProc(list(cmd))
+                hung_holder["proc"] = hp
+                return hp
+
+            rec = PresentMonRecorder(presentmon_exe=fake_exe, skip_initial_seconds=0.0)
+            with (
+                mock.patch("pplus_lag_test.bench.subprocess.Popen", side_effect=fake_popen_hung),
+                mock.patch(
+                    "pplus_lag_test.bench.subprocess.run",
+                    return_value=subprocess.CompletedProcess([], 1),
+                ),
+                mock.patch("pplus_lag_test.bench.time.sleep", return_value=None),
+            ):
+                self.assertTrue(rec.start(9999))
+                self.assertIsNone(rec.stop_and_parse())
+            self.assertTrue(hung_holder["proc"].terminated)
+            self.assertTrue(hung_holder["proc"].killed)
+
+            # 2. Immediate exit with UTF-16LE stderr produces readable status_message
+            class FailedProc:
+                _handle = None
+
+                def poll(self):
+                    return 2
+
+                def wait(self, timeout=None):
+                    return 2
+
+            def fake_popen_fail(cmd, **kwargs):
+                stderr_fh = kwargs["stderr"]
+                stderr_fh.write("error: ETW privilege required".encode("utf-16"))
+                stderr_fh.flush()
+                return FailedProc()
+
+            rec_fail = PresentMonRecorder(presentmon_exe=fake_exe)
+            with (
+                mock.patch("pplus_lag_test.bench.subprocess.Popen", side_effect=fake_popen_fail),
+                mock.patch("pplus_lag_test.bench.time.sleep", return_value=None),
+            ):
+                self.assertFalse(rec_fail.start(1234))
+            self.assertIn("ETW privilege required", rec_fail.status_message)
 
 
 class BenchGuiApiTests(unittest.TestCase):
