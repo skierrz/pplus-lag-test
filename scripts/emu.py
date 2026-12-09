@@ -43,7 +43,7 @@ DOLPHIN_INI = {
     "AutoUpdate": {"CheckForUpdates": "False"},
     "Interface": {"ConfirmStop": "False"},
     "Display": {"Fullscreen": "False"},
-    "Online": {"UPnP": "False"},
+    "Online": {"UPnP": "False", "OfflineInputDelay": "0"},
     "NetPlay": {"UseUPNP": "False"},
     "Core": {
         "WiiSDCard": "True",

@@ -17,8 +17,10 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 
 from pplus_lag_test.analysis import (
+    BRAWL_NO_HOST_DECODE_ENGINE_FRAMES,
     BRAWL_OFFLINE_ENGINE_FRAMES,
     BRAWL_ONLINE_ENGINE_FRAMES,
+    BRAWL_ONLINE_FRAME_END_ENGINE_FRAMES,
     FRAME_MS,
     MELEE_CRT_REFERENCE_MS,
     PPLUS_CRT_REFERENCE_ESTIMATE_MS,
@@ -112,10 +114,11 @@ class SetupGradeAndDiagnosticsTests(unittest.TestCase):
             self.assertEqual(g.grade, expected, f"Expected {expected} for {ms} ms, got {g.grade}")
 
     def test_pplus_crt_shift_and_host_decode_active_rollback_normalization(self) -> None:
-        # Offline P+ 3.2.1 on Dolphin (ImmediateXFB + Rush) / EmissaryRecomp v0.7.7+ (Relatch):
-        # 1 host engine frame (16.683 ms EFB-to-next-pass-GXCopyDisp).
-        # 39.98 ms total (23.3 ms system 0f + 16.68 ms 1f EFB) -> base_0f_ms = 23.3 ms -> Grade S,
-        # while CRT parity compares full pipeline against 67.2 ms P+ Wii + CRT.
+        # Offline P+ 3.2.1 on Brawl Online 0.2.35+ (0xFFE0 Frame-End Present, OfflineInputDelay=0):
+        # 1 host engine frame (16.683 ms gfPadReadThread).
+        # 39.98 ms total (23.3 ms system 0f + 16.68 ms 1f) -> base_0f_ms = 23.3 ms -> Grade S.
+        # Online with GC Host Decode has 0 extra engine frames (base_0f + D*f), so analog CRT
+        # delay = (67.2 - 23.3) / 16.683 = 2.63f -> recommended 3f!
         g_pplus = compute_setup_grade(
             _make_analysis(23.3 + 1.0 * FRAME_MS),
             crt_reference_ms=PPLUS_CRT_REFERENCE_ESTIMATE_MS,
@@ -127,10 +130,23 @@ class SetupGradeAndDiagnosticsTests(unittest.TestCase):
         self.assertEqual(g_pplus.grade, "S")
         self.assertAlmostEqual(g_pplus.base_0f_ms, 23.3, places=2)
         self.assertAlmostEqual(g_pplus.engine_pipeline_ms, 1.0 * FRAME_MS, places=2)
-        self.assertEqual(g_pplus.recommended_crt_delay_frames, 2)
+        self.assertEqual(g_pplus.recommended_crt_delay_frames, 3)
         self.assertIn("If online delay were analog", g_pplus.analog_crt_summary)
 
-        # Breakdown isolates 1f Brawl EFB pipeline cleanly from unattributed PC/monitor lag
+        # Brawlback (whole-machine rollback, no Host Decode / 0xFFE0): online retains 1f engine
+        # pipeline -> analog CRT delay = (67.2 - 39.98) / 16.683 = 1.63f -> recommended 2f.
+        g_bb = compute_setup_grade(
+            _make_analysis(23.3 + 1.0 * FRAME_MS),
+            crt_reference_ms=PPLUS_CRT_REFERENCE_ESTIMATE_MS,
+            engine_pipeline_frames=BRAWL_OFFLINE_ENGINE_FRAMES,
+            vsync_enabled=False,
+            install_kind="brawlback",
+        )
+        assert g_bb is not None
+        self.assertEqual(g_bb.grade, "S")
+        self.assertEqual(g_bb.recommended_crt_delay_frames, 2)
+
+        # Breakdown isolates 1f Brawl engine pipeline cleanly from unattributed PC/monitor lag
         bd_pplus = compute_breakdown(
             _make_analysis(23.3 + 1.0 * FRAME_MS),
             refresh_hz=165.0,
@@ -141,8 +157,8 @@ class SetupGradeAndDiagnosticsTests(unittest.TestCase):
         bd_0f = compute_breakdown(_make_analysis(23.3), refresh_hz=165.0, engine_pipeline_frames=0)
         self.assertAlmostEqual(bd_pplus.unattributed_system_ms, bd_0f.unattributed_system_ms, places=2)
 
-        # Fast 360 Hz OLED P+ setup (14.5 ms system 0f + 1f EFB = 31.18 ms):
-        # Grade SSS and deoptimize_to_crt at Brawl Online 2f delay (64.55 ms vs 67.2 ms CRT = -2.65 ms)
+        # Fast 360 Hz OLED P+ setup (14.5 ms system 0f + 1f offline = 31.18 ms):
+        # Grade SSS and deoptimize_to_crt at Brawl Online 2f delay (47.87 ms vs 67.2 ms CRT = -19.33 ms)
         g_fast = compute_setup_grade(
             _make_analysis(14.5 + 1.0 * FRAME_MS),
             crt_reference_ms=PPLUS_CRT_REFERENCE_ESTIMATE_MS,
@@ -178,20 +194,37 @@ class SetupGradeAndDiagnosticsTests(unittest.TestCase):
         self.assertEqual(g_melee.recommended_crt_delay_frames, 2)
         self.assertEqual(g_melee.tuning_direction, "at_crt_parity")
 
-        # Active Rollback on Brawl Online (2f delay + host_decode_active=True -> 1f engine + 2f delay = 3f):
-        # 66.0 ms measured - 3f (50.05 ms) = 15.95 ms 0f base -> SS (NOT false X!)
+        # Active Rollback on Brawl Online 0.2.35+ (2f delay + host_decode_active=True -> 0f engine + 2f delay):
+        # 50.0 ms measured - 2f (33.37 ms) = 16.63 ms 0f base -> SS (NOT false X!)
         g_bo_rb = compute_setup_grade(
-            _make_analysis(66.0),
+            _make_analysis(50.0),
             crt_reference_ms=PPLUS_CRT_REFERENCE_ESTIMATE_MS,
             measured_delay_frames=2,
             host_decode_active=True,
-            engine_pipeline_frames=BRAWL_ONLINE_ENGINE_FRAMES,
+            is_active_rollback=True,
+            engine_pipeline_frames=BRAWL_ONLINE_FRAME_END_ENGINE_FRAMES,
             install_kind="brawl_online",
         )
         assert g_bo_rb is not None
         self.assertEqual(g_bo_rb.grade, "SS")
-        self.assertAlmostEqual(g_bo_rb.base_0f_ms, 66.0 - 3.0 * FRAME_MS, places=2)
-        self.assertEqual(g_bo_rb.recommended_crt_delay_frames, 2)
+        self.assertAlmostEqual(g_bo_rb.base_0f_ms, 50.0 - 2.0 * FRAME_MS, places=2)
+        self.assertEqual(g_bo_rb.recommended_crt_delay_frames, 3)
+
+        # Active Rollback on Brawl Online WITHOUT Host Decode at delay=0f (real Wii Remote):
+        # is_active_rollback=True + host_decode_active=False -> online_base_engine_f=1 -> proj == measured!
+        g_bo_wii0 = compute_setup_grade(
+            _make_analysis(40.0),
+            crt_reference_ms=PPLUS_CRT_REFERENCE_ESTIMATE_MS,
+            measured_delay_frames=0,
+            configured_online_delay_frames=0,
+            host_decode_active=False,
+            is_active_rollback=True,
+            engine_pipeline_frames=BRAWL_NO_HOST_DECODE_ENGINE_FRAMES,
+            install_kind="brawl_online",
+        )
+        assert g_bo_wii0 is not None
+        self.assertAlmostEqual(g_bo_wii0.base_0f_ms, 40.0 - FRAME_MS, places=2)
+        self.assertAlmostEqual(g_bo_wii0.projected_at_configured_delay_ms, 40.0, places=2)
 
         # High-latency setup triggers optimize_lower tips and preserves signed negative analog CRT delay
         g_slow = compute_setup_grade(
@@ -215,9 +248,9 @@ class SetupGradeAndDiagnosticsTests(unittest.TestCase):
         self.assertIn("Vulkan", joined)
         self.assertIn("WASAPI", joined)
 
-        # Slower than CRT offline -> signed negative analog_crt_delay_frames preserved (not clamped to 0)
+        # Slower than CRT even at 0f online -> signed negative analog_crt_delay_frames preserved
         g_very_slow = compute_setup_grade(
-            _make_analysis(75.0),
+            _make_analysis(90.0),
             crt_reference_ms=PPLUS_CRT_REFERENCE_ESTIMATE_MS,
             engine_pipeline_frames=BRAWL_OFFLINE_ENGINE_FRAMES,
             install_kind="brawl_online",
@@ -235,7 +268,7 @@ class SetupGradeAndDiagnosticsTests(unittest.TestCase):
         )
         assert g_custom is not None
         self.assertEqual(g_custom.grade, "S")
-        self.assertEqual(g_custom.recommended_crt_delay_frames, 3)
+        self.assertEqual(g_custom.recommended_crt_delay_frames, 4)
 
         # EmissaryRecomp "Vulkan (Auto)" must NOT trigger "test Vulkan" tip
         g_em = compute_setup_grade(
@@ -598,6 +631,16 @@ class OverridesAndRollbackTests(unittest.TestCase):
             self.assertEqual(rep_rt.setup_grade.grade, rep.setup_grade.grade)
 
             # Brawl Online delay=0 active rollback mock preview shifts down -1f (host_decode_active) cleanly
+            # and must yield the EXACT same base_0f_ms, Grade, AND offline projection row as 2f & offline!
+            rep_off, _, _ = run_lag_test(
+                RunOptions(
+                    install_kind="brawl_online",
+                    rollback_mode="offline",
+                    mock_adapter=True,
+                    output_dir=out,
+                ),
+                log=lambda _: None,
+            )
             rep_d0, _, _ = run_lag_test(
                 RunOptions(
                     install_kind="brawl_online",
@@ -608,8 +651,39 @@ class OverridesAndRollbackTests(unittest.TestCase):
                 ),
                 log=lambda _: None,
             )
-            assert rep_d0.setup_grade is not None
+            assert rep_off.setup_grade is not None and rep_d0.setup_grade is not None
             self.assertEqual(rep_d0.setup_grade.grade, rep.setup_grade.grade)
+            self.assertEqual(rep_off.setup_grade.grade, rep.setup_grade.grade)
+            self.assertAlmostEqual(rep_d0.setup_grade.base_0f_ms, rep_off.setup_grade.base_0f_ms, delta=0.15)
+            self.assertAlmostEqual(rep.setup_grade.base_0f_ms, rep_off.setup_grade.base_0f_ms, delta=0.15)
+            self.assertAlmostEqual(
+                rep_d0.online_projections[0].projected_with_host_decode_ms,
+                rep_off.online_projections[0].projected_with_host_decode_ms,
+                delta=0.15,
+            )
+            self.assertAlmostEqual(
+                rep.online_projections[0].projected_with_host_decode_ms,
+                rep_off.online_projections[0].projected_with_host_decode_ms,
+                delta=0.15,
+            )
+
+            # Re-importing a pre-0.2.35 saved JSON (which stored breakdown.engine_pipeline_frames=1 on
+            # Active Rollback with host_decode_active=True) or legacy JSON without engine_pipeline_frames
+            # must re-derive eff_engine_frames consistently so setup_grade and online_projections agree!
+            from pplus_lag_test.gui import GuiAppState
+
+            legacy_obj = json.loads(j_path.read_text(encoding="utf-8"))
+            legacy_obj["breakdown"]["engine_pipeline_frames"] = 1
+            gui_state = GuiAppState(output_dir=out)
+            rep_imp, _ = gui_state.import_capture_text(json.dumps(legacy_obj), source_name="legacy_rb.json")
+            assert rep_imp.setup_grade is not None and rep_imp.breakdown is not None
+            self.assertEqual(rep_imp.breakdown.engine_pipeline_frames, 0)
+            self.assertEqual(rep_imp.setup_grade.grade, rep.setup_grade.grade)
+            self.assertAlmostEqual(
+                rep_imp.setup_grade.projected_at_configured_delay_ms,
+                rep_imp.run_analyses[0].average80_ms,
+                delta=0.15,
+            )
 
             # Unverified rollback_session (verified_running=False, mock_preview=False) must NOT subtract delay
             rep_unv = build_report_from_capture(

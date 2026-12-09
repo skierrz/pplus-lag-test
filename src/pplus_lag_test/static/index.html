@@ -1334,7 +1334,7 @@
             <div class="kpi-val" id="kpi-resp">--</div>
             <div class="kpi-sub" id="kpi-resp-sub">--</div>
           </div>
-          <div class="kpi" title="Measured total minus quantization, Project+ 1f EFB pipeline, monitor scanout, pixel response, USB polling, and GCC wire time. Includes frame render time, OS/GPU queue, and monitor processing.">
+          <div class="kpi" title="Measured total minus quantization, Project+ 1f engine pipeline, monitor scanout, pixel response, USB polling, and GCC wire time. Includes frame render time, OS/GPU queue, and monitor processing.">
             <div class="kpi-label">Unattributed System Lag</div>
             <div class="kpi-val" id="kpi-unattr">--</div>
             <div class="kpi-sub" id="kpi-unattr-sub">--</div>
@@ -1458,11 +1458,11 @@
             <h2 id="proj-title" class="panel-title">Brawl Online Effective Latency Projections (Gprb::Session)</h2>
           </div>
           <p id="proj-desc" style="margin:0 0 10px;font-size:12.5px;color:var(--muted);">
-            Offline Project+ 3.2.1 on Dolphin (ImmediateXFB + Rush) and EmissaryRecomp (v0.7.7+ Relatch) runs at 1 host engine frame (16.683 ms). Online GC matches with Host Decode add +D frames directly (Delay D = offline + D * 16.683 ms), plus optional 0 to 8 ms adaptive present pacing when <code>RollbackPresentPacing = True</code>.
+            With <code>0xFFE0</code> Frame-End Present (Brawl Online 0.2.35+ / EmissaryRecomp v0.7.15+), raw offline play (<code>OfflineInputDelay = 0</code>) carries 1f (16.683 ms) from Brawl's <code>gfPadReadThread</code>. Online GC / host-decoded matches read right after loop-top pacing, so 1f online matches raw offline and Delay D = raw offline + (D - 1) * 16.683 ms (plus optional 0 to 8 ms adaptive present pacing when <code>RollbackPresentPacing = True</code>). Automatic profiles add +1f (<code>Engine::ProfileDelayFrames()</code>) on host-decoded controllers; Fixed delays stay as set. Real Wii Remotes (No Host Decode) keep the 1f pad thread without the +1f auto-profile bump (<code>EngineProfileFrames = 0</code>), so Automatic profiles match GC Host Decode while Fixed delays add +Df over raw offline.
           </p>
           <table>
             <thead>
-              <tr id="proj-thead"><th>Scenario</th><th class="num">Delay</th><th class="num">Est. w/ Host Decode</th><th class="num">No Host Decode (+(D+1)f)</th><th>Present Pacing</th><th class="num">vs CRT Ref</th><th>Notes</th></tr>
+              <tr id="proj-thead"><th>Scenario</th><th class="num">Delay</th><th class="num">Est. w/ Host Decode</th><th class="num">No Host Decode (Wii Remote)</th><th>Present Pacing</th><th class="num">vs CRT Ref</th><th>Notes</th></tr>
             </thead>
             <tbody id="proj-tbody"></tbody>
           </table>
@@ -1495,7 +1495,7 @@
         <h3>Reclaiming System Latency (Lower Unattributed Lag)</h3>
         <ul>
           <li><strong>Graphics Backend:</strong> Compare Vulkan, Direct3D 11, and Direct3D 12 in Per-Run Tuning Overrides (Vulkan is usually lowest latency on modern NVIDIA/AMD GPUs).</li>
-          <li><strong>Exclusive Fullscreen + Windows Fullscreen Optimizations:</strong> Use Exclusive Fullscreen (Borderless Off, Render to Main Window Off), and on the emulator <code>.exe</code> Properties -> Compatibility check <em>Disable fullscreen optimizations</em> (often saves 3 to 4 ms).</li>
+          <li><strong>Fullscreen &amp; Windows Flip Model:</strong> Avoid windowed mode (DWM composition adds 1 to 2+ frames). On Windows 10/11 with VSync Off, Borderless Fullscreen (default on Brawl Online 0.2.35+ and EmissaryRecomp, avoiding D3D/Vulkan exclusive-fullscreen close hangs) uses <code>Hardware: Independent Flip</code>; check PresentMon telemetry or compare Exclusive Fullscreen in Per-Run Overrides (and optionally test <em>Disable fullscreen optimizations</em> on the emulator <code>.exe</code>).</li>
           <li><strong>Dolphin Pacing Hacks:</strong> Keep <code>ImmediateXFBEnable = True</code>, <code>RushFramePresentation = True</code>, <code>SmoothEarlyPresentation = False</code>, and <code>VSync = False</code>.</li>
           <li><strong>GPU Driver Control Panel:</strong> Disable Triple Buffering, disable forced driver VSync, and test NVIDIA Low Latency Mode (On / Ultra) or AMD Anti-Lag.</li>
           <li><strong>Monitor OSD:</strong> Enable Instant Mode / Low Latency / Game Mode, verify Windows is set to maximum refresh rate, and set Overdrive / AMA to your monitor's recommended fast level (avoid reverse ghosting; turn off backlight strobing like DyAc if verifying clean rise curves).</li>
@@ -2283,12 +2283,14 @@ function renderAudit(rep) {
   const auditDrawer = document.getElementById("audit-drawer");
   if (auditDrawer) auditDrawer.open = (counts.fail > 0 || counts.warn > 0);
 
+  const offDelayN = Math.trunc(num(rep.online_offline_input_delay, 0));
+  const offDelayMeta = offDelayN > 0 ? ` | Offline Delay: ${offDelayN}f` : "";
   if (rep.install_kind === "emissary_recomp") {
     const interpStr = (num(rep.frame_interpolation_fps, 0) <= 0)
       ? "Off (60 FPS)"
       : `${rep.frame_interpolation_fps} FPS (${rep.frame_interpolation_mode})`;
     document.getElementById("audit-meta").textContent =
-      `emissary_recomp ${rep.dolphin_version || ""} | GFX: ${rep.gfx_backend} | Display: ${rep.display_mode} | V-Sync: ${rep.vsync_mode} | Interp: ${interpStr} | Online Delay: ${rep.online_input_delay_label} | UserData: ${rep.user_dir}`;
+      `emissary_recomp ${rep.dolphin_version || ""} | GFX: ${rep.gfx_backend} | Display: ${rep.display_mode} | V-Sync: ${rep.vsync_mode} | Interp: ${interpStr} | Online Delay: ${rep.online_input_delay_label}${offDelayMeta} | UserData: ${rep.user_dir}`;
   } else if (rep.install_kind === "brawlback") {
     const resNum = Math.trunc(num(rep.brawlback_internal_resolution, 1));
     const resLabel = resNum === 0 ? "Auto" : `${resNum}x`;
@@ -2296,7 +2298,7 @@ function renderAudit(rep) {
       `brawlback ${rep.dolphin_version || ""} | GFX: ${rep.gfx_backend} | Res: ${resLabel} | Audio: ${rep.audio_backend} | Online Latency: ${rep.online_input_delay_label} | User: ${rep.user_dir}`;
   } else {
     document.getElementById("audit-meta").textContent =
-      `${rep.install_kind} ${rep.dolphin_version || ""} | GFX: ${rep.gfx_backend} | Audio: ${rep.audio_backend} | Online Delay: ${rep.online_input_delay_label} | User: ${rep.user_dir}`;
+      `${rep.install_kind} ${rep.dolphin_version || ""} | GFX: ${rep.gfx_backend} | Audio: ${rep.audio_backend} | Online Delay: ${rep.online_input_delay_label}${offDelayMeta} | User: ${rep.user_dir}`;
   }
 
   const tbody = document.getElementById("audit-tbody");
@@ -2845,7 +2847,7 @@ function renderResults() {
     const recDelta = num(sg.delta_at_recommended_delay_ms);
     const recSign = recDelta >= 0 ? "+" : "";
     const engMs = num(sg.engine_pipeline_ms, 0);
-    const engPart = engMs > 0.05 ? ` | Project+ EFB Pipeline: +${engMs.toFixed(2)} ms` : "";
+    const engPart = engMs > 0.05 ? ` | Project+ Engine Pipeline: +${engMs.toFixed(2)} ms` : "";
     const analogPart = Number.isFinite(Number(sg.analog_crt_delay_frames))
       ? ` | Analog CRT Delay: ${fmt(sg.analog_crt_delay_frames, 2)}f`
       : "";
@@ -2960,11 +2962,11 @@ function renderResults() {
     if (num(bd.engine_pipeline_ms) > 0.05) {
       const ef = Math.trunc(num(bd.engine_pipeline_frames, Math.round(num(bd.engine_pipeline_ms) / FRAME_MS)));
       parts.push({
-        label: `Project+ EFB Pipeline (${ef}f)`,
+        label: `Project+ Engine Pipeline (${ef}f)`,
         ms: num(bd.engine_pipeline_ms),
         color: "#2dd4bf",
         desc: ef === 1
-          ? "render(F) -> next-pass GXCopyDisp(F) EFB boundary (1f host frame)"
+          ? "Brawl gfPadReadThread / EFB frame pipeline (1f host frame)"
           : "async pad-thread + EFB render pipeline (2f)",
       });
     }
@@ -3051,9 +3053,9 @@ function renderResults() {
       document.getElementById("proj-title").textContent =
         "Brawl Online Effective Latency Projections (Gprb::Session)";
       document.getElementById("proj-desc").innerHTML =
-        "Offline Project+ 3.2.1 on Dolphin (ImmediateXFB + Rush) and EmissaryRecomp (v0.7.7+ Relatch) runs at 1 host engine frame (16.683 ms). Online GC matches with Host Decode add +D frames directly (Delay D = offline + D * 16.683 ms), plus optional 0 to 8 ms adaptive present pacing when <code>RollbackPresentPacing = True</code>.";
+        "With <code>0xFFE0</code> Frame-End Present (Brawl Online 0.2.35+ / EmissaryRecomp v0.7.15+), raw offline play (<code>OfflineInputDelay = 0</code>) carries 1f (16.683 ms) from Brawl's <code>gfPadReadThread</code>. Online GC / host-decoded matches read right after loop-top pacing, so 1f online matches raw offline and Delay D = raw offline + (D - 1) * 16.683 ms (plus optional 0 to 8 ms adaptive present pacing when <code>RollbackPresentPacing = True</code>). Automatic profiles add +1f (<code>Engine::ProfileDelayFrames()</code>) on host-decoded controllers; Fixed delays stay as set. Real Wii Remotes (No Host Decode) keep the 1f pad thread without the +1f auto-profile bump (<code>EngineProfileFrames = 0</code>), so Automatic profiles match GC Host Decode while Fixed delays add +Df over raw offline.";
       document.getElementById("proj-thead").innerHTML =
-        '<th>Scenario</th><th class="num">Delay</th><th class="num">Est. w/ Host Decode</th><th class="num">No Host Decode (+(D+1)f)</th><th>Present Pacing</th><th class="num">vs CRT Ref</th><th>Notes</th>';
+        '<th>Scenario</th><th class="num">Delay</th><th class="num">Est. w/ Host Decode</th><th class="num">No Host Decode (Wii Remote)</th><th>Present Pacing</th><th class="num">vs CRT Ref</th><th>Notes</th>';
       document.getElementById("proj-tbody").innerHTML = projs.map(r => {
         const vsCrt = num(r.vs_crt_delta_ms);
         return `<tr>

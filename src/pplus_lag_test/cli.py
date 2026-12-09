@@ -70,11 +70,16 @@ def _print_audit(report: AuditReport) -> None:
             if report.frame_interpolation_fps <= 0
             else f"{report.frame_interpolation_fps} FPS ({report.frame_interpolation_mode})"
         )
+        off_str = (
+            f" | OfflineDelay={report.online_offline_input_delay}f"
+            if report.online_offline_input_delay > 0
+            else ""
+        )
         print(
             f"Summary: GFX={report.gfx_backend} | Display={report.display_mode} | "
             f"VSync={report.vsync_mode} | Interp={interp_str} | "
             f"Quality={report.resolution_multiplier:g}x {report.msaa}xMSAA | "
-            f"OnlineDelay={report.online_input_delay_label}"
+            f"OnlineDelay={report.online_input_delay_label}{off_str}"
         )
     elif report.install_kind == "brawlback":
         res_str = (
@@ -89,11 +94,16 @@ def _print_audit(report: AuditReport) -> None:
             f"OnlineLatency={report.online_input_delay_label}"
         )
     else:
+        off_str = (
+            f" | OfflineDelay={report.online_offline_input_delay}f"
+            if report.online_offline_input_delay > 0
+            else ""
+        )
         print(
             f"Summary: GFX={report.gfx_backend} | Audio={report.audio_backend} | "
             f"VSync={report.vsync} | ImmXFB={report.immediate_xfb} | "
             f"Fullscreen={report.fullscreen} (Borderless={report.borderless_fullscreen}) | "
-            f"OnlineDelay={report.online_input_delay_label}"
+            f"OnlineDelay={report.online_input_delay_label}{off_str}"
         )
     print("")
     for f in report.findings:
@@ -146,7 +156,7 @@ def _cmd_audit(args: argparse.Namespace) -> int:
     else:
         install = (
             detect_brawl_online_install()
-            if (not args.user_dir and args.kind == "brawl_online")
+            if (args.kind == "brawl_online")
             else None
         )
         user_dir = Path(args.user_dir) if args.user_dir else (install.user_dir if install else None)
@@ -157,11 +167,20 @@ def _cmd_audit(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 2
+        bo_ver = ""
+        bo_settings: Path | None = None
+        if args.kind == "brawl_online":
+            resolved_u = user_dir.resolve()
+            if install is not None and install.user_dir is not None and install.user_dir.resolve() == resolved_u:
+                bo_ver = install.version
+                bo_settings = install.launcher_settings_path
+            elif resolved_u.parent.name.lower() == "netplay" and (resolved_u.parent.parent / "Settings").is_file():
+                bo_settings = resolved_u.parent.parent / "Settings"
         report = audit_dolphin_setup(
             user_dir,
             install_kind=args.kind,
-            dolphin_version=install.version if install else "",
-            launcher_settings_path=install.launcher_settings_path if install else None,
+            dolphin_version=bo_ver,
+            launcher_settings_path=bo_settings,
         )
     if args.json:
         print(json.dumps(report.to_dict(), indent=2, allow_nan=False))
@@ -252,7 +271,17 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
     audit = None
     if args.user_dir:
         if eff_kind == "emissary_recomp":
-            audit = audit_emissary_setup(Path(args.user_dir))
+            em_u, em_ver, em_game, em_online, em_settings = resolve_emissary_metadata(
+                Path(args.user_dir)
+            )
+            if em_u is not None and em_u.is_dir():
+                audit = audit_emissary_setup(
+                    em_u,
+                    emissary_version=em_ver,
+                    emissary_game_dir=em_game,
+                    online_user_dir=em_online,
+                    launcher_settings_path=em_settings,
+                )
         elif eff_kind == "brawlback":
             bb_u, bb_ver, bb_settings = resolve_brawlback_metadata(Path(args.user_dir))
             if bb_u is not None and bb_u.is_dir():
@@ -263,7 +292,17 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
                     launcher_settings_path=bb_settings,
                 )
         else:
-            audit = audit_dolphin_setup(Path(args.user_dir), install_kind=eff_kind)
+            u_path = Path(args.user_dir)
+            bo_settings_a: Path | None = None
+            if eff_kind == "brawl_online":
+                ru = u_path.resolve()
+                if ru.parent.name.lower() == "netplay" and (ru.parent.parent / "Settings").is_file():
+                    bo_settings_a = ru.parent.parent / "Settings"
+            audit = audit_dolphin_setup(
+                u_path,
+                install_kind=eff_kind,
+                launcher_settings_path=bo_settings_a,
+            )
     elif saved_audit is not None and (args.kind is None or saved_audit.install_kind == args.kind):
         audit = saved_audit
 
@@ -292,20 +331,14 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
     saved_pt = PresentTelemetrySummary.from_dict(raw_saved.get("present_telemetry")) if raw_saved else None
     saved_overrides = raw_saved.get("overrides_applied") if isinstance(raw_saved.get("overrides_applied"), dict) else None
     saved_rb = raw_saved.get("rollback_session") if isinstance(raw_saved.get("rollback_session"), dict) else None
-    saved_bd = raw_saved.get("breakdown") if isinstance(raw_saved.get("breakdown"), dict) else None
-    if is_lam2:
-        saved_eng_frames: int | None = 0
-    elif saved_bd is not None:
-        raw_ef = saved_bd.get("engine_pipeline_frames", 0)
-        saved_eng_frames = int(raw_ef) if isinstance(raw_ef, int) and not isinstance(raw_ef, bool) else 0
-    else:
-        saved_eng_frames = None
+    is_lam2_saved = is_lam2 or saved_target.startswith("Imported LAM2")
+    saved_eng_frames: int | None = 0 if is_lam2_saved else None
 
     report = build_report_from_capture(
         capture,
         audit,
         target_emulator=target_label,
-        install_kind=(None if is_lam2 else eff_kind),
+        install_kind=(None if is_lam2_saved else eff_kind),
         crt_reference_ms=crt_ms,
         crt_reference_label=crt_label,
         include_online_projections=(

@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 
 from pplus_lag_test.config_audit import (  # noqa: E402
+    _CONFLICTING_ADAPTER_PROCESSES,
     DELAY_FIXED_ZERO,
     DELAY_PROFILE_AGGRESSIVE,
     DELAY_PROFILE_NORMAL,
@@ -21,6 +22,8 @@ from pplus_lag_test.config_audit import (  # noqa: E402
     audit_emissary_setup,
     brawl_online_delay_for_ping,
     brawl_online_delay_label,
+    brawl_online_offline_delay_frames,
+    brawl_online_profile_delay_from_game_rtt,
     brawlback_latency_label,
     detect_brawl_online_install,
     detect_brawlback_install,
@@ -32,28 +35,175 @@ from pplus_lag_test.config_audit import (  # noqa: E402
 
 class ConfigAuditTests(unittest.TestCase):
     def test_brawl_online_delay_thresholds(self):
-        # Normal Auto: GameRTT = ping + 16.683 ms; <90 -> 1f, <140 -> 2f, <190 -> 3f, <250 -> 4f
-        self.assertEqual(brawl_online_delay_for_ping(DELAY_PROFILE_NORMAL, 20.0), 1)
-        self.assertEqual(brawl_online_delay_for_ping(DELAY_PROFILE_NORMAL, 73.0), 1)
-        self.assertEqual(brawl_online_delay_for_ping(DELAY_PROFILE_NORMAL, 74.0), 2)
-        self.assertEqual(brawl_online_delay_for_ping(DELAY_PROFILE_NORMAL, 123.0), 2)
-        self.assertEqual(brawl_online_delay_for_ping(DELAY_PROFILE_NORMAL, 124.0), 3)
-        self.assertEqual(brawl_online_delay_for_ping(DELAY_PROFILE_NORMAL, 173.0), 3)
-        self.assertEqual(brawl_online_delay_for_ping(DELAY_PROFILE_NORMAL, 174.0), 4)
+        # Exact GameplaySession.h static_assert points for ProfileInputDelay(level, game_rtt_ms)
+        for rtt, expected in ((80, 1), (120, 2), (150, 3), (200, 4), (250, 4), (300, 6)):
+            self.assertEqual(brawl_online_profile_delay_from_game_rtt(DELAY_PROFILE_NORMAL, rtt), expected)
+        for rtt, expected in ((80, 1), (150, 1), (151, 2), (184, 3), (250, 4), (251, 5)):
+            self.assertEqual(brawl_online_profile_delay_from_game_rtt(DELAY_PROFILE_AGGRESSIVE, rtt), expected)
+        for rtt, expected in ((30, 1), (60, 2), (100, 3), (150, 4), (184, 4), (300, 7)):
+            self.assertEqual(brawl_online_profile_delay_from_game_rtt(DELAY_PROFILE_SMOOTH, rtt), expected)
+        self.assertEqual(brawl_online_profile_delay_from_game_rtt(DELAY_PROFILE_AGGRESSIVE, -1), 2)
+        self.assertEqual(brawl_online_profile_delay_from_game_rtt(DELAY_PROFILE_SMOOTH, -1), 2)
 
-        # Aggressive Auto: <115 -> 1f, <165 -> 2f
-        self.assertEqual(brawl_online_delay_for_ping(DELAY_PROFILE_AGGRESSIVE, 98.0), 1)
-        self.assertEqual(brawl_online_delay_for_ping(DELAY_PROFILE_AGGRESSIVE, 99.0), 2)
+        # Control RTT -> GameRoundTrip = ping + 16.683 ms; engine_profile_frames=0 vs +1 (Frame-End Present)
+        self.assertEqual(brawl_online_delay_for_ping(DELAY_PROFILE_NORMAL, 20.0, engine_profile_frames=0), 1)
+        self.assertEqual(brawl_online_delay_for_ping(DELAY_PROFILE_NORMAL, 73.0, engine_profile_frames=0), 1)
+        self.assertEqual(brawl_online_delay_for_ping(DELAY_PROFILE_NORMAL, 74.0, engine_profile_frames=0), 2)
+        self.assertEqual(brawl_online_delay_for_ping(DELAY_PROFILE_NORMAL, 123.0, engine_profile_frames=0), 2)
+        self.assertEqual(brawl_online_delay_for_ping(DELAY_PROFILE_NORMAL, 124.0, engine_profile_frames=0), 3)
+        self.assertEqual(brawl_online_delay_for_ping(DELAY_PROFILE_NORMAL, 173.0, engine_profile_frames=0), 3)
+        self.assertEqual(brawl_online_delay_for_ping(DELAY_PROFILE_NORMAL, 174.0, engine_profile_frames=0), 4)
 
-        # Smooth Auto: <45 -> 1f, <95 -> 2f
-        self.assertEqual(brawl_online_delay_for_ping(DELAY_PROFILE_SMOOTH, 28.0), 1)
-        self.assertEqual(brawl_online_delay_for_ping(DELAY_PROFILE_SMOOTH, 29.0), 2)
+        # Default engine_profile_frames=1 adds +1f on Automatic profiles (0.2.35+ Frame-End Present)
+        self.assertEqual(brawl_online_delay_for_ping(DELAY_PROFILE_NORMAL, 40.0), 2)
+        self.assertEqual(brawl_online_delay_for_ping(DELAY_PROFILE_NORMAL, 90.0), 3)
+        self.assertEqual(brawl_online_delay_for_ping(DELAY_PROFILE_NORMAL, 140.0), 4)
+        self.assertEqual(brawl_online_delay_for_ping(DELAY_PROFILE_AGGRESSIVE, 90.0), 2)
+        self.assertEqual(brawl_online_delay_for_ping(DELAY_PROFILE_SMOOTH, 40.0), 3)
 
-        # Fixed overrides
-        self.assertEqual(brawl_online_delay_for_ping(DELAY_FIXED_ZERO, 150.0), 0)
-        self.assertEqual(brawl_online_delay_for_ping(2, 10.0), 2)
+        # Fixed overrides are NEVER modified by engine_profile_frames; bool/out-of-range normalize to Auto Normal
+        self.assertEqual(brawl_online_delay_for_ping(DELAY_FIXED_ZERO, 150.0, engine_profile_frames=1), 0)
+        self.assertEqual(brawl_online_delay_for_ping(2, 10.0, engine_profile_frames=1), 2)
+        self.assertEqual(brawl_online_delay_for_ping(12, 40.0, engine_profile_frames=1), 2)
+        self.assertEqual(brawl_online_delay_for_ping(-4, 90.0, engine_profile_frames=1), 3)
+        self.assertEqual(brawl_online_delay_for_ping(True, 40.0, engine_profile_frames=1), 2)  # type: ignore[arg-type]
         self.assertEqual(brawl_online_delay_label(0), "Auto (Normal)")
         self.assertEqual(brawl_online_delay_label(-3), "Fixed 0 frames")
+
+        # OfflineInputDelay formula (launcher/src/common/input_delay.ts)
+        self.assertEqual(brawl_online_offline_delay_frames(2, True), 1)
+        self.assertEqual(brawl_online_offline_delay_frames(3, True), 2)
+        self.assertEqual(brawl_online_offline_delay_frames(1, True), 0)
+        self.assertEqual(brawl_online_offline_delay_frames(DELAY_FIXED_ZERO, True), 0)
+        self.assertEqual(brawl_online_offline_delay_frames(DELAY_PROFILE_NORMAL, True), 0)
+        self.assertEqual(brawl_online_offline_delay_frames(DELAY_PROFILE_SMOOTH, True), 1)
+        self.assertEqual(brawl_online_offline_delay_frames(DELAY_PROFILE_NORMAL, True, 3), 2)
+        self.assertEqual(brawl_online_offline_delay_frames(2, False), 0)
+        self.assertEqual(brawl_online_offline_delay_frames(True, True), 0)  # type: ignore[arg-type]
+
+    def test_brawl_online_0236_offline_delay_borderless_default_pponline_sd_and_wiicompiled(self):
+        # EmissaryRecomp's real executable name (WiiCompiled.exe) must be checked for USB conflicts
+        self.assertTrue(any(needle == "wiicompiled" for needle, _ in _CONFLICTING_ADAPTER_PROCESSES))
+
+        with tempfile.TemporaryDirectory() as td:
+            bo = Path(td)
+            netplay = bo / "netplay"
+            user = netplay / "User"
+            (user / "Config").mkdir(parents=True)
+            (user / "Launcher").mkdir(parents=True)
+            (netplay / "pponline-sd").mkdir(parents=True)
+            (netplay / "Dolphin.exe").write_bytes(b"exe")
+            (user / "Launcher" / "Project+ Offline Launcher.dol").write_bytes(b"dol")
+            # No User/Wii/sd.raw -> must fall back to netplay/pponline-sd/sd.raw
+            (netplay / "pponline-sd" / "sd.raw").write_bytes(b"sd")
+            (bo / "Settings").write_text(
+                '{"lastRunVersion": "0.2.36", "settings": {"inputDelay": 2}}',
+                encoding="utf-8",
+            )
+            inst = detect_brawl_online_install(bo)
+            self.assertIsNotNone(inst)
+            assert inst is not None
+            self.assertEqual(inst.version, "0.2.36")
+            self.assertIsNotNone(inst.sd_raw)
+            assert inst.sd_raw is not None
+            self.assertEqual(inst.sd_raw.parent.name, "pponline-sd")
+
+            # Omit BorderlessFullscreen from GFX.ini: 0.2.36 defaults to True and PASSES audit;
+            # OfflineInputDelay = 1 is reported as info (and isolated automatically during runs).
+            (user / "Config" / "Dolphin.ini").write_text(
+                "[Core]\nGFXBackend = Vulkan\nEmulationSpeed = 1.0\n"
+                "[Display]\nFullscreen = True\nRenderToMain = False\n"
+                "[DSP]\nBackend = WASAPI\n"
+                "[Online]\nInputDelay = 2\nOfflineInputDelay = 1\n",
+                encoding="utf-8",
+            )
+            (user / "Config" / "GFX.ini").write_text(
+                "[Hardware]\nVSync = False\n[Hacks]\nImmediateXFBEnable = True\n",
+                encoding="utf-8",
+            )
+            monitors = [MonitorInfo("DISPLAY1", "Test 240Hz", True, 1920, 1080, 240, 240)]
+            rep = audit_dolphin_setup(
+                user,
+                install_kind="brawl_online",
+                dolphin_version="0.2.36",
+                launcher_settings_path=bo / "Settings",
+                monitors=monitors,
+            )
+            self.assertTrue(rep.borderless_fullscreen)
+            self.assertEqual(rep.online_offline_input_delay, 1)
+            self.assertTrue(rep.online_offline_delay_enabled)
+            self.assertEqual([f for f in rep.findings if f.severity in ("fail", "warn")], [])
+            by_set = {f.setting: f for f in rep.findings}
+            self.assertEqual(by_set["Fullscreen Mode"].severity, "pass")
+            self.assertEqual(by_set["Fullscreen Mode"].actual, "Borderless Fullscreen")
+            self.assertEqual(by_set["Dolphin.ini [Online] OfflineInputDelay"].severity, "info")
+            self.assertIn("1f", by_set["Dolphin.ini [Online] OfflineInputDelay"].actual)
+
+            # AuditReport.from_dict roundtrip preserves offline input delay fields
+            rt = AuditReport.from_dict(rep.to_dict())
+            assert rt is not None
+            self.assertEqual(rt.online_offline_input_delay, 1)
+            self.assertTrue(rt.online_offline_delay_enabled)
+
+            # Older Brawl Online (< 0.2.35) defaults BorderlessFullscreen to False when omitted
+            rep_old = audit_dolphin_setup(
+                user,
+                install_kind="brawl_online",
+                dolphin_version="0.2.34",
+                monitors=monitors,
+            )
+            self.assertFalse(rep_old.borderless_fullscreen)
+
+            # Standalone Project+ Dolphin with BorderlessFullscreen = True still warns
+            (user / "Config" / "GFX.ini").write_text(
+                "[Hardware]\nVSync = False\n[Hacks]\nImmediateXFBEnable = True\n"
+                "[Settings]\nBorderlessFullscreen = True\n",
+                encoding="utf-8",
+            )
+            rep_pp = audit_dolphin_setup(user, install_kind="project_plus", monitors=monitors)
+            self.assertTrue(
+                any(f.setting == "GFX.ini [Settings] BorderlessFullscreen" and f.severity == "warn" for f in rep_pp.findings)
+            )
+
+            # Disagreement case A: Dolphin.ini OfflineInputDelay = 0 while Settings has offlineInputDelay=true & inputDelay=2
+            (user / "Config" / "Dolphin.ini").write_text(
+                "[Core]\nGFXBackend = Vulkan\nEmulationSpeed = 1.0\n"
+                "[Display]\nFullscreen = True\n"
+                "[Online]\nInputDelay = 2\nOfflineInputDelay = 0\n",
+                encoding="utf-8",
+            )
+            rep_dis_a = audit_dolphin_setup(
+                user,
+                install_kind="brawl_online",
+                dolphin_version="0.2.36",
+                launcher_settings_path=bo / "Settings",
+                monitors=monitors,
+            )
+            f_off_a = {f.setting: f for f in rep_dis_a.findings}["Dolphin.ini [Online] OfflineInputDelay"]
+            self.assertEqual(f_off_a.actual, "0f")
+            self.assertNotIn("<= 1f", f_off_a.actual)
+            self.assertIn("expects 1f on next launch", f_off_a.message)
+
+            # Disagreement case B: Dolphin.ini OfflineInputDelay = 2 while Settings explicitly disables offlineInputDelay
+            (bo / "Settings").write_text(
+                '{"lastRunVersion": "0.2.36", "settings": {"inputDelay": 2, "offlineInputDelay": false}}',
+                encoding="utf-8",
+            )
+            (user / "Config" / "Dolphin.ini").write_text(
+                "[Core]\nGFXBackend = Vulkan\nEmulationSpeed = 1.0\n"
+                "[Display]\nFullscreen = True\n"
+                "[Online]\nInputDelay = 2\nOfflineInputDelay = 2\n",
+                encoding="utf-8",
+            )
+            rep_dis_b = audit_dolphin_setup(
+                user,
+                install_kind="brawl_online",
+                dolphin_version="0.2.36",
+                launcher_settings_path=bo / "Settings",
+                monitors=monitors,
+            )
+            f_off_b = {f.setting: f for f in rep_dis_b.findings}["Dolphin.ini [Online] OfflineInputDelay"]
+            self.assertIn("while launcher 'Same delay offline' is off", f_off_b.message)
 
     def test_audit_flags_high_latency_traps(self):
         with tempfile.TemporaryDirectory() as td:

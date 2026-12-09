@@ -20,6 +20,7 @@ from typing import Any
 
 # NTSC 59.94 Hz frame duration (1000 * 1001 / 60000 ms)
 FRAME_MS = 1000.0 * 1001.0 / 60000.0
+ROUND_TRIP_FRAME_MS = 2.0 * FRAME_MS
 
 # Brawl Online [Online] InputDelay values (verified in GameplaySession.h):
 #   0 = Normal Auto, -1 = Aggressive Auto, -2 = Smooth Auto, -3 = Fixed 0f,
@@ -28,6 +29,9 @@ DELAY_PROFILE_NORMAL = 0
 DELAY_PROFILE_AGGRESSIVE = -1
 DELAY_PROFILE_SMOOTH = -2
 DELAY_FIXED_ZERO = -3
+# Offline Brawl/P+ pad thread reads 1 field before ipPad::update (~17.5 ms),
+# matching Online 1f with Host Decode (~17.6-17.9 ms; launcher input_delay.ts).
+OFFLINE_FEELS_LIKE_FRAMES = 1
 
 BRAWLBACK_VIDEO_BACKENDS = ("D3D", "D3D12", "Vulkan", "OGL", "Metal")
 _BRAWLBACK_BACKEND_CANONICAL = {
@@ -64,30 +68,60 @@ def normalize_brawlback_backend(raw: str | None) -> str | None:
         return None
     return _BRAWLBACK_BACKEND_CANONICAL.get(raw.strip().lower())
 
-# Brawl Online GameplaySession.h delay profiles: list of (max_game_rtt_ms, delay_frames).
-# Game RTT = control_rtt_ms + FRAME_MS (one frame cadence added in GameRoundTrip).
-_NORMAL_THRESHOLDS = (
-    (90.0, 1),
-    (140.0, 2),
-    (190.0, 3),
-    (250.0, 4),
-)
-_AGGRESSIVE_THRESHOLDS = (
-    (115.0, 1),
-    (165.0, 2),
-    (215.0, 3),
-    (265.0, 4),
-)
-_SMOOTH_THRESHOLDS = (
-    (45.0, 1),
-    (95.0, 2),
-    (145.0, 3),
-    (195.0, 4),
-)
+def _auto_input_delay(game_rtt_ms: float) -> int:
+    """Exact port of ``AutoInputDelay(rtt_ms)`` in Brawl Online's ``GameplaySession.h``."""
+    if game_rtt_ms < 90.0:
+        return 1
+    if game_rtt_ms < 140.0:
+        return 2
+    if game_rtt_ms < 190.0:
+        return 3
+    return 4
+
+
+def _delay_for_depth(game_rtt_ms: float, depth: float) -> int:
+    """Exact port of ``DelayForDepth(rtt_ms, depth)`` in Brawl Online's ``GameplaySession.h``."""
+    x = (game_rtt_ms / ROUND_TRIP_FRAME_MS) - 0.5 - depth
+    # C++ CeilFrames(x): smallest integer >= x; clamped to [1, 9].
+    return max(1, min(9, int(math.ceil(x))))
+
+
+def brawl_online_profile_delay_from_game_rtt(setting: int, game_rtt_ms: float) -> int:
+    """Exact port of ``ProfileInputDelay(DelayLevel(setting), game_rtt_ms)`` from ``GameplaySession.h``."""
+    if game_rtt_ms < 0.0:
+        return 2  # DEFAULT_INPUT_DELAY
+    aggressive = _delay_for_depth(game_rtt_ms, 3.0)
+    normal = max(_auto_input_delay(game_rtt_ms), aggressive)
+    if setting == DELAY_PROFILE_AGGRESSIVE:
+        return min(aggressive, normal)
+    if setting == DELAY_PROFILE_SMOOTH:
+        return max(normal, min(9, min(normal + 1, _delay_for_depth(game_rtt_ms, 0.0))))
+    return normal
+
+
+def normalize_brawl_online_input_delay(value: Any) -> int:
+    """Normalize a Brawl Online ``[Online] InputDelay`` value matching ``input_delay.ts``.
+
+    Valid values are profiles (``0`` Normal, ``-1`` Aggressive, ``-2`` Smooth)
+    and fixed frame counts (``-3`` = 0f, ``1..9`` = N frames). Booleans and
+    out-of-range values fall back to ``DELAY_PROFILE_NORMAL`` (0).
+    """
+    if isinstance(value, bool) or not isinstance(value, int):
+        return DELAY_PROFILE_NORMAL
+    if value in (
+        DELAY_PROFILE_NORMAL,
+        DELAY_PROFILE_AGGRESSIVE,
+        DELAY_PROFILE_SMOOTH,
+        DELAY_FIXED_ZERO,
+    ) or (1 <= value <= 9):
+        return value
+    return DELAY_PROFILE_NORMAL
 
 
 def brawl_online_delay_label(setting: int) -> str:
     """Human-readable name for a Brawl Online ``[Online] InputDelay`` value."""
+    if isinstance(setting, bool):
+        return "Auto (Normal)"
     if setting == DELAY_PROFILE_NORMAL:
         return "Auto (Normal)"
     if setting == DELAY_PROFILE_AGGRESSIVE:
@@ -101,34 +135,80 @@ def brawl_online_delay_label(setting: int) -> str:
     return f"Custom ({setting})"
 
 
-def brawl_online_delay_for_ping(setting: int, control_rtt_ms: float) -> int:
+def brawl_online_delay_for_ping(
+    setting: int,
+    control_rtt_ms: float,
+    *,
+    engine_profile_frames: int = 1,
+) -> int:
     """Compute Brawl Online GekkoNet local delay frames for a given ping RTT (ms).
 
-    Matches ``ProfileInputDelay(level, GameRoundTrip(control_rtt_ms))`` in
-    Brawl Online's ``GameplaySession.h``, where ``GameRoundTrip`` adds one
-    frame (16.683 ms) to the measured control-socket round-trip time.
+    Matches ``SettingInputDelay(control_rtt_ms)`` in Brawl Online's
+    ``GameplaySession.cpp``:
+      - Fixed settings (``-3`` = 0f, ``1..9`` = N frames) are returned verbatim.
+      - Automatic profiles (``0`` Normal, ``-1`` Aggressive, ``-2`` Smooth) run
+        ``ProfileInputDelay(level, GameRoundTrip(control_rtt_ms))`` (where
+        ``GameRoundTrip`` adds 1 frame = 16.683 ms when ``control_rtt_ms >= 0``)
+        plus ``engine_profile_frames`` (``Engine::ProfileDelayFrames()``, which
+        is ``+1`` on Brawl Online Dolphin with Frame-End Present / ImmediateXFB
+        and EmissaryRecomp for host-decoded controllers, and ``0`` for real Wii
+        Remotes or when Frame-End Present is inactive), clamped to ``0..9``.
     """
-    if setting == DELAY_FIXED_ZERO:
+    norm = normalize_brawl_online_input_delay(setting)
+    if norm == DELAY_FIXED_ZERO:
         return 0
-    if 1 <= setting <= 9:
-        return setting
-    if control_rtt_ms < 0:
-        return 1
+    if 1 <= norm <= 9:
+        return norm
+    game_rtt = -1.0 if control_rtt_ms < 0.0 else (control_rtt_ms + FRAME_MS)
+    base = brawl_online_profile_delay_from_game_rtt(norm, game_rtt)
+    eff_eng = max(0, min(9, int(engine_profile_frames)))
+    return max(0, min(9, base + eff_eng))
 
-    game_rtt = control_rtt_ms + FRAME_MS
-    if setting == DELAY_PROFILE_AGGRESSIVE:
-        table = _AGGRESSIVE_THRESHOLDS
-    elif setting == DELAY_PROFILE_SMOOTH:
-        table = _SMOOTH_THRESHOLDS
+
+def brawl_online_offline_delay_frames(
+    input_delay: int,
+    offline_enabled: bool,
+    last_online_delay: int | None = None,
+) -> int:
+    """Exact port of ``offlineDelayFrames()`` from Brawl Online's ``launcher/src/common/input_delay.ts``.
+
+    When ``offlineInputDelay`` ("Same delay offline") is enabled, Brawl Online
+    delays offline controller reads by ``max(0, onlineFramesToMatch - 1)``
+    frames because offline Brawl's pad thread already feels like 1f online
+    with Host Decode.
+    """
+    if not offline_enabled:
+        return 0
+    norm = normalize_brawl_online_input_delay(input_delay)
+    if norm == DELAY_FIXED_ZERO:
+        online_frames = 0
+    elif 1 <= norm <= 9:
+        online_frames = norm
+    elif (
+        last_online_delay is not None
+        and not isinstance(last_online_delay, bool)
+        and isinstance(last_online_delay, int)
+        and 0 <= last_online_delay <= 9
+    ):
+        online_frames = last_online_delay
+    elif norm == DELAY_PROFILE_SMOOTH:
+        online_frames = 2
     else:
-        table = _NORMAL_THRESHOLDS
+        online_frames = 1
+    return max(0, online_frames - OFFLINE_FEELS_LIKE_FRAMES)
 
-    for limit_ms, delay_frames in table:
-        if game_rtt < limit_ms:
-            return delay_frames
-    # Beyond the highest threshold, Brawl Online adds 1 frame per +50 ms (capped at 9)
-    extra = int((game_rtt - table[-1][0]) // 50.0) + 1
-    return min(9, table[-1][1] + extra)
+
+def _semver_at_least(version: str, target: tuple[int, int, int]) -> bool | None:
+    """Compare a ``vX.Y.Z`` version string against ``target``; returns None if unparseable."""
+    if not version:
+        return None
+    m = re.search(r"(\d+)\.(\d+)(?:\.(\d+))?", version.strip())
+    if not m:
+        return None
+    major = int(m.group(1))
+    minor = int(m.group(2))
+    patch = int(m.group(3) or 0)
+    return (major, minor, patch) >= target
 
 
 def brawlback_latency_label(
@@ -389,6 +469,9 @@ class AuditReport:
     online_input_delay_label: str
     monitors: list[MonitorInfo] = field(default_factory=list)
     findings: list[AuditFinding] = field(default_factory=list)
+    # Brawl Online 0.2.36+ offline input delay ("Same delay offline")
+    online_offline_input_delay: int = 0
+    online_offline_delay_enabled: bool = False
     # EmissaryRecomp-specific video telemetry (empty/zero on Dolphin)
     display_mode: str = ""
     vsync_mode: str = ""
@@ -522,6 +605,8 @@ class AuditReport:
             online_input_delay_label=_s("online_input_delay_label"),
             monitors=monitors,
             findings=findings,
+            online_offline_input_delay=max(0, min(9, _i("online_offline_input_delay", 0))),
+            online_offline_delay_enabled=_b("online_offline_delay_enabled", False),
             display_mode=_s("display_mode"),
             vsync_mode=_s("vsync_mode"),
             frame_interpolation_fps=_i("frame_interpolation_fps", 0),
@@ -807,6 +892,7 @@ def detect_monitors() -> list[MonitorInfo]:
 _CONFLICTING_ADAPTER_PROCESSES: tuple[tuple[str, str], ...] = (
     ("dolphin", "Dolphin"),
     ("brawlback-dolphin", "Brawlback Dolphin"),
+    ("wiicompiled", "EmissaryRecomp"),
     ("emissaryrecomp", "EmissaryRecomp"),
     ("losslessadaptermanager", "Lossless Adapter Manager"),
 )
@@ -944,6 +1030,8 @@ def detect_brawl_online_install(appdata_dir: Path | None = None) -> DolphinInsta
                 def_iso = _ini_get(dolphin_ini, "Core", "DefaultISO")
                 if def_iso and Path(def_iso).is_file():
                     iso_path = Path(def_iso)
+        if sd_raw is None and (netplay / "pponline-sd" / "sd.raw").is_file():
+            sd_raw = netplay / "pponline-sd" / "sd.raw"
 
         return DolphinInstall(
             kind="brawl_online",
@@ -1114,6 +1202,8 @@ def detect_emissary_recomp_install(
                         sd_raw = Path(sd_str)
                     elif (cand_online / "Wii" / "sd.raw").is_file():
                         sd_raw = cand_online / "Wii" / "sd.raw"
+            if sd_raw is None and (bo_root / "netplay" / "pponline-sd" / "sd.raw").is_file():
+                sd_raw = bo_root / "netplay" / "pponline-sd" / "sd.raw"
             cand_settings = bo_root / "Settings"
             if cand_settings.is_file():
                 settings_path = cand_settings
@@ -1517,6 +1607,91 @@ def _toml_float(section: dict[str, Any], key: str, default: float) -> float:
         return default
 
 
+def _read_brawl_online_delay_config(
+    online_user_dir: Path | None,
+    dolphin_ini: dict[str, dict[str, str]] | None,
+    launcher_settings_path: Path | None,
+    known_version: str = "",
+) -> tuple[int, int, bool, bool, str]:
+    """Read Brawl Online ``InputDelay`` and ``OfflineInputDelay`` across INI, JSON, and Settings.
+
+    Returns ``(input_delay, offline_input_delay, offline_delay_enabled, has_online_cfg, version)``.
+    """
+    ini = dolphin_ini
+    if ini is None and online_user_dir is not None and (online_user_dir / "Config" / "Dolphin.ini").is_file():
+        ini = parse_ini(online_user_dir / "Config" / "Dolphin.ini")
+    online_sec = ini.get("Online", {}) if ini else {}
+
+    input_delay = DELAY_PROFILE_NORMAL
+    has_online_cfg = False
+    if "InputDelay" in online_sec:
+        input_delay = _ini_int(ini or {}, "Online", "InputDelay", DELAY_PROFILE_NORMAL)
+        has_online_cfg = True
+
+    offline_delay: int | None = None
+    if "OfflineInputDelay" in online_sec:
+        offline_delay = max(0, min(9, _ini_int(ini or {}, "Online", "OfflineInputDelay", 0)))
+        has_online_cfg = True
+    elif online_user_dir is not None:
+        id_json = online_user_dir / "Online" / "input-delay.json"
+        if id_json.is_file():
+            try:
+                raw_id = json.loads(id_json.read_text(encoding="utf-8-sig", errors="replace"))
+                if isinstance(raw_id, dict):
+                    od = raw_id.get("offlineDelay")
+                    if isinstance(od, int) and not isinstance(od, bool):
+                        offline_delay = max(0, min(9, od))
+                        has_online_cfg = True
+            except (OSError, json.JSONDecodeError, TypeError):
+                pass
+
+    version = known_version
+    settings_loaded = False
+    explicit_offline_on: bool | None = None
+    last_online_delay: int | None = None
+    if launcher_settings_path and launcher_settings_path.is_file():
+        try:
+            raw = json.loads(launcher_settings_path.read_text(encoding="utf-8-sig", errors="replace"))
+            if isinstance(raw, dict):
+                settings_loaded = True
+                if not version:
+                    version = str(raw.get("lastRunVersion") or "")
+                settings_obj = raw.get("settings")
+                if isinstance(settings_obj, dict):
+                    if "InputDelay" not in online_sec:
+                        s_delay = settings_obj.get("inputDelay")
+                        if isinstance(s_delay, int) and not isinstance(s_delay, bool):
+                            input_delay = s_delay
+                            has_online_cfg = True
+                    s_off = settings_obj.get("offlineInputDelay")
+                    if isinstance(s_off, bool):
+                        explicit_offline_on = s_off
+                    s_last = settings_obj.get("lastOnlineInputDelay")
+                    if isinstance(s_last, int) and not isinstance(s_last, bool) and 0 <= s_last <= 9:
+                        last_online_delay = s_last
+        except (OSError, json.JSONDecodeError, TypeError, AttributeError):
+            pass
+
+    if explicit_offline_on is not None:
+        offline_enabled = explicit_offline_on
+    elif offline_delay is not None and offline_delay > 0:
+        offline_enabled = True
+    elif settings_loaded and _semver_at_least(version, (0, 2, 36)) is True:
+        # Brawl Online 0.2.36+ defaults settings.offlineInputDelay to true (omitted when default).
+        offline_enabled = True
+    else:
+        offline_enabled = False
+
+    if offline_delay is None:
+        if settings_loaded and offline_enabled:
+            offline_delay = brawl_online_offline_delay_frames(input_delay, True, last_online_delay)
+            has_online_cfg = True
+        else:
+            offline_delay = 0
+
+    return input_delay, offline_delay, offline_enabled, has_online_cfg, version
+
+
 def audit_emissary_setup(
     user_dir: Path,
     *,
@@ -1569,25 +1744,10 @@ def audit_emissary_setup(
     else:
         gfx_backend = gfx_api_raw
 
-    # Read Brawl Online [Online] InputDelay if paired with Brawl Online netplay/User
-    input_delay = DELAY_PROFILE_NORMAL
-    has_online_cfg = False
-    if online_user_dir is not None and (online_user_dir / "Config" / "Dolphin.ini").is_file():
-        d_ini = parse_ini(online_user_dir / "Config" / "Dolphin.ini")
-        if "InputDelay" in d_ini.get("Online", {}):
-            input_delay = _ini_int(d_ini, "Online", "InputDelay", DELAY_PROFILE_NORMAL)
-            has_online_cfg = True
-    if not has_online_cfg and launcher_settings_path and launcher_settings_path.is_file():
-        try:
-            raw = json.loads(launcher_settings_path.read_text(encoding="utf-8", errors="replace"))
-            if isinstance(raw, dict):
-                settings_obj = raw.get("settings")
-                s_delay = settings_obj.get("inputDelay") if isinstance(settings_obj, dict) else None
-                if isinstance(s_delay, int) and not isinstance(s_delay, bool):
-                    input_delay = s_delay
-                    has_online_cfg = True
-        except (OSError, json.JSONDecodeError, TypeError, AttributeError):
-            pass
+    # Read Brawl Online [Online] InputDelay & OfflineInputDelay if paired with Brawl Online netplay/User
+    input_delay, offline_input_delay, offline_delay_enabled, has_online_cfg, _ = (
+        _read_brawl_online_delay_config(online_user_dir, None, launcher_settings_path, "")
+    )
 
     if monitors is None:
         monitors = detect_monitors()
@@ -1637,9 +1797,10 @@ def audit_emissary_setup(
         )
     elif display_mode_raw == "borderless":
         add(
-            "warn", "Display", "Config.toml [video] display_mode", "borderless", "exclusive",
-            "Borderless fullscreen uses independent flip on modern Windows, but exclusive fullscreen "
-            "minimizes DWM fallback risk.",
+            "pass", "Display", "Config.toml [video] display_mode", "borderless", "borderless or exclusive",
+            "Borderless fullscreen is EmissaryRecomp's default and uses Windows flip-model "
+            "Hardware: Independent Flip when V-Sync is off. Verify PresentMon reports Hardware: Independent Flip "
+            "(or switch to exclusive if DWM composition occurs).",
         )
     else:
         add(
@@ -1747,16 +1908,56 @@ def audit_emissary_setup(
         )
 
     # 8. Brawl Online delay & pacing context
+    norm_delay = normalize_brawl_online_input_delay(input_delay)
+    is_auto_delay = norm_delay in (DELAY_PROFILE_NORMAL, DELAY_PROFILE_AGGRESSIVE, DELAY_PROFILE_SMOOTH)
     delay_label = brawl_online_delay_label(input_delay)
     if has_online_cfg:
-        d_low = brawl_online_delay_for_ping(input_delay, 40.0)
-        d_mid = brawl_online_delay_for_ping(input_delay, 90.0)
+        d_low = brawl_online_delay_for_ping(norm_delay, 40.0, engine_profile_frames=1)
+        d_mid = brawl_online_delay_for_ping(norm_delay, 90.0, engine_profile_frames=1)
+        auto_note = (
+            " (includes +1f Frame-End Present auto-profile adjustment; 1f online with GC Host Decode matches raw offline)"
+            if is_auto_delay
+            else " (fixed delay kept as set; 1f online with GC Host Decode matches raw offline)"
+        )
         add(
             "info", "Online", "Brawl Online [Online] InputDelay",
             f"{input_delay} ({delay_label})", "0 (Auto Normal) or Fixed 1 to 2f",
-            f"Online local input delay is {d_low}f at 40 ms ping and {d_mid}f at 90 ms ping "
-            "(offline lag test runs at 0f added delay).",
+            f"Online local input delay is {d_low}f at 40 ms ping and {d_mid}f at 90 ms ping{auto_note}.",
         )
+        if offline_input_delay > 0:
+            off_msg = (
+                f"Brawl Online 'Same delay offline' adds +{offline_input_delay}f "
+                f"(+{offline_input_delay * FRAME_MS:.2f} ms) during normal offline play so practice feels like online. "
+                "The lag test forces OfflineInputDelay = 0 in its isolated temp config to measure raw baseline latency."
+                if offline_delay_enabled
+                else f"Dolphin.ini currently sets OfflineInputDelay = {offline_input_delay}f "
+                f"(+{offline_input_delay * FRAME_MS:.2f} ms offline) while launcher 'Same delay offline' is off "
+                "(re-synced on next Brawl Online launch). The lag test forces OfflineInputDelay = 0 in its isolated temp config."
+            )
+            add(
+                "info",
+                "Online",
+                "Brawl Online [Online] OfflineInputDelay",
+                f"{offline_input_delay}f (+{offline_input_delay * FRAME_MS:.2f} ms offline)",
+                "0f for raw lag test (isolated automatically)",
+                off_msg,
+            )
+        else:
+            expected_off = brawl_online_offline_delay_frames(norm_delay, True) if offline_delay_enabled else 0
+            off_msg = (
+                f"Dolphin.ini currently has OfflineInputDelay = 0f (launcher 'Same delay offline' is enabled "
+                f"and expects {expected_off}f on next launch; lag tests always force 0f in their isolated temp config)."
+                if expected_off > 0
+                else "No artificial offline input delay is active in Dolphin.ini."
+            )
+            add(
+                "pass",
+                "Online",
+                "Brawl Online [Online] OfflineInputDelay",
+                "0f",
+                "0f for raw offline baseline",
+                off_msg,
+            )
     add(
         "info", "Online", "EmissaryRecomp Online Present Hold", "Adaptive (99th pct, 0 to 8 ms)",
         "Adaptive (online only)",
@@ -1786,6 +1987,8 @@ def audit_emissary_setup(
         online_input_delay_label=delay_label,
         monitors=monitors,
         findings=findings,
+        online_offline_input_delay=offline_input_delay,
+        online_offline_delay_enabled=offline_delay_enabled,
         display_mode=display_mode_raw or "borderless",
         vsync_mode=vsync_mode,
         frame_interpolation_fps=interp_fps,
@@ -1810,12 +2013,12 @@ def audit_dolphin_setup(
     gfx_ini = parse_ini(cfg_dir / "GFX.ini")
 
     is_brawlback = install_kind == "brawlback"
+    is_brawl_online = install_kind == "brawl_online"
     default_backend = "Vulkan" if is_brawlback else "D3D"
     gfx_backend = _ini_get(dolphin_ini, "Core", "GFXBackend").strip() or default_backend
     audio_backend = _ini_get(dolphin_ini, "DSP", "Backend", "Cubeb").strip() or "Cubeb"
     fullscreen = _ini_bool(dolphin_ini, "Display", "Fullscreen", False)
     render_to_main = _ini_bool(dolphin_ini, "Display", "RenderToMain", False)
-    borderless = _ini_bool(gfx_ini, "Settings", "BorderlessFullscreen", False)
     vsync = _ini_bool(gfx_ini, "Hardware", "VSync", False)
     immediate_xfb = _ini_bool(gfx_ini, "Hacks", "ImmediateXFBEnable", True)
     early_xfb = _ini_bool(gfx_ini, "Hacks", "EarlyXFBOutput", True)
@@ -1830,6 +2033,8 @@ def audit_dolphin_setup(
     vi_oc_enable = _ini_bool(dolphin_ini, "Core", "VIOverclockEnable", False)
     session_backend = "whole_machine" if is_brawlback else _ini_get(dolphin_ini, "Online", "SessionBackend", "gameplay")
     input_delay = 0 if is_brawlback else _ini_int(dolphin_ini, "Online", "InputDelay", DELAY_PROFILE_NORMAL)
+    offline_input_delay = 0
+    offline_delay_enabled = False
 
     # Brawlback-specific effective settings (overlay brawlback-client.json launch ticket values)
     bb_client_exists = bool(launcher_settings_path and launcher_settings_path.is_file())
@@ -1899,20 +2104,21 @@ def audit_dolphin_setup(
                 if "MMU" in core_sec:
                     bb_mmu = _ini_bool(gs_ini, "Core", "MMU", False)
                 break
+    elif is_brawl_online:
+        input_delay, offline_input_delay, offline_delay_enabled, _, dolphin_version = (
+            _read_brawl_online_delay_config(user_dir, dolphin_ini, launcher_settings_path, dolphin_version)
+        )
     elif launcher_settings_path and launcher_settings_path.is_file():
-        # Check Brawl Online launcher Settings JSON if available (syncs inputDelay)
-        try:
-            raw = json.loads(launcher_settings_path.read_text(encoding="utf-8", errors="replace"))
-            if isinstance(raw, dict):
-                if not dolphin_version:
-                    dolphin_version = str(raw.get("lastRunVersion") or "")
-                if "InputDelay" not in dolphin_ini.get("Online", {}):
-                    settings_obj = raw.get("settings")
-                    s_delay = settings_obj.get("inputDelay") if isinstance(settings_obj, dict) else None
-                    if isinstance(s_delay, int) and not isinstance(s_delay, bool):
-                        input_delay = s_delay
-        except (OSError, json.JSONDecodeError, TypeError, AttributeError):
-            pass
+        # Read launcher Settings JSON if provided for a custom Dolphin target
+        input_delay, offline_input_delay, offline_delay_enabled, _, dolphin_version = (
+            _read_brawl_online_delay_config(user_dir, dolphin_ini, launcher_settings_path, dolphin_version)
+        )
+
+    # Brawl Online 0.2.35+ changed GFX_BORDERLESS_FULLSCREEN default from False to True
+    # (prevents D3D/Vulkan SetFullscreenState UI-thread close deadlocks; uses Windows flip-model Independent Flip).
+    bo_ge_0235 = _semver_at_least(dolphin_version, (0, 2, 35)) if is_brawl_online else False
+    default_borderless = bool(is_brawl_online and (bo_ge_0235 is True or bo_ge_0235 is None))
+    borderless = _ini_bool(gfx_ini, "Settings", "BorderlessFullscreen", default_borderless)
 
     if monitors is None:
         monitors = detect_monitors()
@@ -1964,11 +2170,27 @@ def audit_dolphin_setup(
             + (" Enable 'Start in full screen' under Brawlback Settings > Graphics." if is_brawlback else ""),
         )
     elif borderless:
-        add(
-            "warn", "Display", "GFX.ini [Settings] BorderlessFullscreen", "True", "False",
-            "Exclusive fullscreen (BorderlessFullscreen = False) minimizes Windows DWM overhead "
-            "compared to borderless fullscreen on older Windows/driver stacks.",
-        )
+        if is_brawl_online:
+            add(
+                "pass", "Display", "Fullscreen Mode", "Borderless Fullscreen",
+                "Borderless or Exclusive Fullscreen",
+                "Borderless fullscreen is Brawl Online's default (0.2.35+, avoids D3D/Vulkan exclusive-fullscreen "
+                "close deadlocks) and uses Windows flip-model Hardware: Independent Flip when VSync is off. "
+                "Verify PresentMon reports Hardware: Independent Flip.",
+            )
+        elif is_brawlback:
+            add(
+                "info", "Display", "GFX.ini [Settings] BorderlessFullscreen", "True",
+                "Exclusive or Borderless (Independent Flip)",
+                "Borderless fullscreen uses Windows flip-model Hardware: Independent Flip on Windows 10/11 when "
+                "VSync is off; switch to Exclusive Fullscreen if PresentMon reports Composed Flip.",
+            )
+        else:
+            add(
+                "warn", "Display", "GFX.ini [Settings] BorderlessFullscreen", "True", "False",
+                "Exclusive fullscreen (BorderlessFullscreen = False) minimizes Windows DWM overhead "
+                "compared to borderless fullscreen on older Windows/driver stacks.",
+            )
     else:
         add("pass", "Display", "Fullscreen Mode", "Exclusive Fullscreen", "Exclusive Fullscreen",
             "Exclusive fullscreen is configured.")
@@ -2031,15 +2253,58 @@ def audit_dolphin_setup(
                 "Adaptive online present hold (0 to 8 ms) is disabled.",
             )
 
+        norm_delay = normalize_brawl_online_input_delay(input_delay)
+        is_auto_delay = norm_delay in (DELAY_PROFILE_NORMAL, DELAY_PROFILE_AGGRESSIVE, DELAY_PROFILE_SMOOTH)
         delay_label = brawl_online_delay_label(input_delay)
-        d_low = brawl_online_delay_for_ping(input_delay, 40.0)
-        d_mid = brawl_online_delay_for_ping(input_delay, 90.0)
+        bo_profile_frames = 1 if immediate_xfb else 0
+        d_low = brawl_online_delay_for_ping(norm_delay, 40.0, engine_profile_frames=bo_profile_frames)
+        d_mid = brawl_online_delay_for_ping(norm_delay, 90.0, engine_profile_frames=bo_profile_frames)
+        auto_note = (
+            " (includes +1f Frame-End Present auto-profile adjustment; 1f online with GC Host Decode matches raw offline)"
+            if (bo_profile_frames > 0 and is_auto_delay)
+            else " (fixed delay kept as set; 1f online with GC Host Decode matches raw offline)"
+            if not is_auto_delay
+            else " (Frame-End Present inactive because ImmediateXFBEnable=False)"
+        )
         add(
             "info", "Online", "Dolphin.ini [Online] InputDelay",
             f"{input_delay} ({delay_label})", "0 (Auto Normal) or Fixed 1 to 2f",
-            f"Online local input delay is {d_low}f at 40 ms ping and {d_mid}f at 90 ms ping "
-            f"(offline lag test runs at 0f added delay).",
+            f"Online local input delay is {d_low}f at 40 ms ping and {d_mid}f at 90 ms ping{auto_note}.",
         )
+        if offline_input_delay > 0:
+            off_msg = (
+                f"Brawl Online 'Same delay offline' adds +{offline_input_delay}f "
+                f"(+{offline_input_delay * FRAME_MS:.2f} ms) during normal offline play so practice feels like online. "
+                "The lag test forces OfflineInputDelay = 0 in its isolated temp config to measure raw baseline latency."
+                if offline_delay_enabled
+                else f"Dolphin.ini currently sets OfflineInputDelay = {offline_input_delay}f "
+                f"(+{offline_input_delay * FRAME_MS:.2f} ms offline) while launcher 'Same delay offline' is off "
+                "(re-synced on next Brawl Online launch). The lag test forces OfflineInputDelay = 0 in its isolated temp config."
+            )
+            add(
+                "info",
+                "Online",
+                "Dolphin.ini [Online] OfflineInputDelay",
+                f"{offline_input_delay}f (+{offline_input_delay * FRAME_MS:.2f} ms offline)",
+                "0f for raw lag test (isolated automatically)",
+                off_msg,
+            )
+        else:
+            expected_off = brawl_online_offline_delay_frames(norm_delay, True) if offline_delay_enabled else 0
+            off_msg = (
+                f"Dolphin.ini currently has OfflineInputDelay = 0f (launcher 'Same delay offline' is enabled "
+                f"and expects {expected_off}f on next launch; lag tests always force 0f in their isolated temp config)."
+                if expected_off > 0
+                else "No artificial offline input delay is active in Dolphin.ini."
+            )
+            add(
+                "pass",
+                "Online",
+                "Dolphin.ini [Online] OfflineInputDelay",
+                "0f",
+                "0f for raw offline baseline",
+                off_msg,
+            )
         if session_backend.lower() != "gameplay":
             add(
                 "warn", "Online", "Dolphin.ini [Online] SessionBackend", session_backend, "gameplay",
@@ -2189,6 +2454,8 @@ def audit_dolphin_setup(
         online_input_delay_label=final_delay_label,
         monitors=monitors,
         findings=findings,
+        online_offline_input_delay=offline_input_delay,
+        online_offline_delay_enabled=offline_delay_enabled,
         brawlback_latency_mode=bb_latency_mode,
         brawlback_override_enabled=bb_override_enabled,
         brawlback_override_delay=bb_override_delay,

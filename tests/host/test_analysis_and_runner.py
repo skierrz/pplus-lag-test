@@ -86,21 +86,42 @@ class AnalysisAndRunnerTests(unittest.TestCase):
         self.assertAlmostEqual(bd.usb_polling_ms, 0.5, places=3)
 
     def test_brawl_online_projections(self):
+        # Auto Normal with 0.2.35+ Frame-End Present (engine_profile_frames=1):
+        # - Low ping (40 ms): ProfileInputDelay=1 + 1 = 2f -> w/ Host Decode = offline + (2-1)f = offline + 1f;
+        #   No Host Decode (real Wii Remote, EngineProfileFrames=0): 1f -> offline + 1f.
+        # - Mid ping (90 ms): ProfileInputDelay=2 + 1 = 3f -> w/ Host Decode = offline + 2f; No Host Decode = offline + 2f.
         rows = build_brawl_online_projections(
             40.0, configured_input_delay=0, rollback_present_pacing=True
         )
         self.assertEqual(len(rows), 4)
         self.assertEqual(rows[0].delay_frames, 0)
-        # Low ping (40 ms) Normal Auto -> 1f:
-        #   with Host Decode: 1f EFB + 1f delay = offline + 1f
-        #   no Host Decode:   2f (pad thread + EFB) + 1f delay = offline + 2f
-        self.assertEqual(rows[1].delay_frames, 1)
+        self.assertEqual(rows[1].delay_frames, 2)
         self.assertAlmostEqual(rows[1].projected_with_host_decode_ms, 40.0 + FRAME_MS, places=2)
-        self.assertAlmostEqual(rows[1].projected_no_host_decode_ms, 40.0 + 2.0 * FRAME_MS, places=2)
-        # Mid ping (90 ms) Normal Auto -> 2f: with Host Decode == offline + 2f
-        self.assertEqual(rows[2].delay_frames, 2)
+        self.assertAlmostEqual(rows[1].projected_no_host_decode_ms, 40.0 + FRAME_MS, places=2)
+        self.assertEqual(rows[2].delay_frames, 3)
         self.assertAlmostEqual(rows[2].projected_with_host_decode_ms, 40.0 + 2.0 * FRAME_MS, places=2)
-        self.assertAlmostEqual(rows[2].projected_no_host_decode_ms, 40.0 + 3.0 * FRAME_MS, places=2)
+        self.assertAlmostEqual(rows[2].projected_no_host_decode_ms, 40.0 + 2.0 * FRAME_MS, places=2)
+
+        # Fixed 2f ("Match Offline") + configured OfflineInputDelay = 1f:
+        #   Row 1 shows saved OfflineInputDelay = 1f (offline + 1f), matching Online 2f w/ Host Decode!
+        rows_fix2 = build_brawl_online_projections(
+            40.0,
+            configured_input_delay=2,
+            configured_offline_delay_frames=1,
+            rollback_present_pacing=True,
+        )
+        self.assertEqual(len(rows_fix2), 5)
+        self.assertIn("OfflineInputDelay = 1f", rows_fix2[1].scenario)
+        self.assertAlmostEqual(rows_fix2[1].projected_with_host_decode_ms, 40.0 + FRAME_MS, places=2)
+        self.assertEqual(rows_fix2[2].delay_frames, 2)
+        self.assertAlmostEqual(rows_fix2[2].projected_with_host_decode_ms, 40.0 + FRAME_MS, places=2)
+        self.assertAlmostEqual(rows_fix2[2].projected_no_host_decode_ms, 40.0 + 2.0 * FRAME_MS, places=2)
+
+        # Fixed 0f (-3): Online 0f with Host Decode is 1 frame FASTER than raw offline!
+        rows_fix0 = build_brawl_online_projections(40.0, configured_input_delay=-3)
+        self.assertEqual(rows_fix0[1].delay_frames, 0)
+        self.assertAlmostEqual(rows_fix0[1].projected_with_host_decode_ms, 40.0 - FRAME_MS, places=2)
+        self.assertAlmostEqual(rows_fix0[1].projected_no_host_decode_ms, 40.0, places=2)
 
     def test_rev2_irradiance_nits_sensitivity_and_phase_sweep(self):
         from pplus_lag_test.analysis import (
@@ -184,6 +205,9 @@ class AnalysisAndRunnerTests(unittest.TestCase):
                 b"[Core]\n"
                 b"WiiSDCardAllowWrites = True\n"
                 b"WiiSDCardEnableFolderSync = True\n"
+                b"[Online]\n"
+                b"InputDelay = 2\n"
+                b"OfflineInputDelay = 2\n"
             )
             (src_user / "Wii" / "sd.raw").write_bytes(b"BIG_SD_IMAGE_DO_NOT_COPY")
             (src_user / "Wii" / "SYSCONF").write_bytes(b"sysconf")
@@ -215,6 +239,10 @@ class AnalysisAndRunnerTests(unittest.TestCase):
             self.assertEqual(ini["Core"]["WiiSDCardEnableFolderSync"], "False")
             self.assertEqual(ini["Core"]["SIDevice0"], "12")
             self.assertEqual(ini["Core"]["AdapterRumble0"], "True")
+            # Brawl Online 0.2.36+ OfflineInputDelay must be forced to 0 in isolated temp config
+            self.assertEqual(ini["Online"]["OfflineInputDelay"], "0")
+            # Source Dolphin.ini must remain untouched
+            self.assertEqual(parse_ini(src_user / "Config" / "Dolphin.ini")["Online"]["OfflineInputDelay"], "2")
 
     def test_run_lag_test_validates_paths_before_touching_usb(self):
         class TrackingClient(MockAdapterClient):
@@ -320,10 +348,11 @@ class AnalysisAndRunnerTests(unittest.TestCase):
             self.assertIn(b"\x63\x25\x80\x00", patched_gct)
             self.assertIn(b"\x38\x80\x00\x37", patched_gct)
 
-            # Core Dolphin.ini enables GC adapters + rumble and contains no user.json
+            # Core Dolphin.ini enables GC adapters + rumble, forces OfflineInputDelay = 0, and has no user.json
             core_ini = parse_ini(Path(env["BRAWL_ONLINE_CORE"]) / "Config" / "Dolphin.ini")
             self.assertEqual(core_ini["Core"]["SIDevice0"], "12")
             self.assertEqual(core_ini["Core"]["AdapterRumble0"], "True")
+            self.assertEqual(core_ini["Online"]["OfflineInputDelay"], "0")
             self.assertFalse((Path(env["BRAWL_ONLINE_CORE"]) / "Online" / "user.json").exists())
 
     def test_run_lag_test_aborts_before_usb_when_gct_prep_fails(self):

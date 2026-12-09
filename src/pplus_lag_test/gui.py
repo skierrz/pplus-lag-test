@@ -830,18 +830,13 @@ class GuiAppState:
         saved_pt = PresentTelemetrySummary.from_dict(raw_saved.get("present_telemetry")) if raw_saved else None
         saved_ov = raw_saved.get("overrides_applied") if isinstance(raw_saved.get("overrides_applied"), dict) else None
         saved_rb = raw_saved.get("rollback_session") if isinstance(raw_saved.get("rollback_session"), dict) else None
-        saved_bd = raw_saved.get("breakdown") if isinstance(raw_saved.get("breakdown"), dict) else None
-        if is_lam2:
-            saved_eng_frames: int | None = 0
-        elif saved_bd is not None:
-            saved_eng_frames = _safe_int(saved_bd.get("engine_pipeline_frames", 0), 0)
-        else:
-            saved_eng_frames = None
+        is_lam2_saved = is_lam2 or saved_target.startswith("Imported LAM2")
+        saved_eng_frames: int | None = 0 if is_lam2_saved else None
         report = build_report_from_capture(
             capture,
             saved_audit,
             target_emulator=target_emulator,
-            install_kind=eff_kind,
+            install_kind=(None if is_lam2_saved else eff_kind),
             crt_reference_ms=crt_reference_ms,
             crt_reference_label=crt_reference_label,
             include_online_projections=include_proj,
@@ -1203,13 +1198,16 @@ def _make_handler(state: GuiAppState, port: int) -> type[BaseHTTPRequestHandler]
                             saved_ov = _sanitize_overrides_summary(raw.get("overrides_applied"))
                             saved_rb = raw.get("rollback_session") if isinstance(raw.get("rollback_session"), dict) else None
                             saved_target = str(raw.get("target_emulator") or "Project+ Dolphin")
-                            if saved_audit is not None and saved_audit.install_kind in (
+                            is_lam2_html = saved_target.startswith("Imported LAM2")
+                            if is_lam2_html:
+                                eff_kind_html: str | None = None
+                            elif saved_audit is not None and saved_audit.install_kind in (
                                 "brawl_online",
                                 "brawlback",
                                 "emissary_recomp",
                                 "project_plus",
                             ):
-                                eff_kind_html: str | None = saved_audit.install_kind
+                                eff_kind_html = saved_audit.install_kind
                             elif "brawlback" in saved_target.lower():
                                 eff_kind_html = "brawlback"
                             elif "emissary" in saved_target.lower():
@@ -1218,12 +1216,7 @@ def _make_handler(state: GuiAppState, port: int) -> type[BaseHTTPRequestHandler]
                                 eff_kind_html = "brawl_online"
                             else:
                                 eff_kind_html = "project_plus"
-                            saved_bd_html = raw.get("breakdown") if isinstance(raw.get("breakdown"), dict) else None
-                            saved_eng_html: int | None = (
-                                _safe_int(saved_bd_html.get("engine_pipeline_frames", 0), 0)
-                                if saved_bd_html is not None
-                                else None
-                            )
+                            saved_eng_html: int | None = 0 if is_lam2_html else None
                             rep = build_report_from_capture(
                                 cap,
                                 saved_audit,

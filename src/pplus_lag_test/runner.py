@@ -29,6 +29,7 @@ from .analysis import (
     BRAWL_NO_HOST_DECODE_ENGINE_FRAMES,
     BRAWL_OFFLINE_ENGINE_FRAMES,
     BRAWL_ONLINE_ENGINE_FRAMES,
+    BRAWL_ONLINE_FRAME_END_ENGINE_FRAMES,
     DEFAULT_CRT_REFERENCE_LABEL,
     FRAME_MS,
     PPLUS_CRT_REFERENCE_ESTIMATE_MS,
@@ -847,7 +848,7 @@ def prepare_isolated_user_dir(
         "Analytics": {"Enabled": "False", "PermissionAsked": "True"},
         "AutoUpdate": {"CheckForUpdates": "False"},
         "Interface": {"ConfirmStop": "False", "OnScreenDisplayMessages": "False"},
-        "Online": {"UPnP": "False"},
+        "Online": {"UPnP": "False", "OfflineInputDelay": "0"},
         "NetPlay": {"UseUPNP": "False"},
         "General": {
             "WiiSDCardPath": str(sd_raw.resolve()),
@@ -995,7 +996,7 @@ def prepare_isolated_emissary_dir(
     # Hard-link binaries and shared libraries (zero disk bloat)
     small_fallback = 50 * 1024 * 1024  # <= 50 MiB small support files may copy if cross-device
     _hardlink_or_link(emissary_exe, recomp_dir / emissary_exe.name, allow_copy_max_bytes=small_fallback)
-    for fname in ("dsp_coef.bin", "cacert.pem", "initial_pipeline_cache.db"):
+    for fname in ("dsp_coef.bin", "cacert.pem", "initial_pipeline_cache.db", "release.json"):
         src = src_prog_dir / fname
         if src.is_file():
             _hardlink_or_link(src, recomp_dir / fname, allow_copy_max_bytes=small_fallback)
@@ -1105,9 +1106,11 @@ def prepare_isolated_emissary_dir(
     if gc_txt_text:
         (ud / "Codes" / "gc.txt").write_text(gc_txt_text, encoding="utf-8", newline="\n")
 
-    # Minimal offline Brawl Online core config: GC adapter on all 4 ports, no Online/user.json
+    # Minimal offline Brawl Online core config: GC adapter on all 4 ports, no Online/user.json,
+    # and OfflineInputDelay = 0 so baseline measurements are never inflated by "Same delay offline".
     core_updates: dict[str, dict[str, str]] = {
         "Analytics": {"Enabled": "False", "PermissionAsked": "True"},
+        "Online": {"UPnP": "False", "OfflineInputDelay": "0"},
         "Core": (
             {
                 "SIDevice0": "12",
@@ -1355,12 +1358,19 @@ def build_report_from_capture(
     if engine_pipeline_frames is not None:
         eff_engine_frames = max(0, min(10, int(engine_pipeline_frames)))
     elif eff_kind in ("brawl_online", "brawlback", "emissary_recomp", "project_plus"):
-        if rb_effective and not is_brawlback_target and not host_decode_active:
-            # Active Brawl Online rollback WITHOUT Host Decode falls back to async pad thread (+1f)
-            eff_engine_frames = BRAWL_NO_HOST_DECODE_ENGINE_FRAMES
+        if rb_effective and eff_kind == "brawl_online":
+            # Brawl Online 0.2.35+ (0xFFE0 Frame-End Present):
+            # - With Host Decode (GC / emulated Wii pad): HostDecodeReadAt reads right after
+            #   PaceLoopTop() -> 0 extra engine frames (measured = base_0f + D * FRAME_MS).
+            # - Without Host Decode (real Wii Remote): falls back to gfPadReadThread -> 1 engine frame.
+            eff_engine_frames = (
+                BRAWL_ONLINE_FRAME_END_ENGINE_FRAMES
+                if host_decode_active
+                else BRAWL_NO_HOST_DECODE_ENGINE_FRAMES
+            )
         else:
-            # Offline Dolphin (ImmediateXFB+Rush), EmissaryRecomp v0.7.7+ (Relatch),
-            # Brawlback, and Brawl Online w/ Host Decode all share 1 host EFB frame (16.683 ms).
+            # Offline Brawl Online / EmissaryRecomp (gfPadReadThread 1 field), Brawlback,
+            # and regular Project+ Dolphin all have 1 host engine frame (16.683 ms).
             eff_engine_frames = BRAWL_OFFLINE_ENGINE_FRAMES
     else:
         eff_engine_frames = 0
@@ -1387,16 +1397,30 @@ def build_report_from_capture(
             eff_vsync = v_raw.lower() in ("on", "true", "1", "fifo")
     eff_gfx = str(ov_dict.get("gfx_backend") or (audit.gfx_backend if audit else ""))
     eff_audio = str(ov_dict.get("audio_backend") or (audit.audio_backend if audit else ""))
+    borderless_is_flip_default = eff_kind in ("brawl_online", "brawlback", "emissary_recomp")
     eff_borderless_or_win = (
-        (not audit.fullscreen or audit.borderless_fullscreen) if audit is not None else False
+        (
+            (not audit.fullscreen)
+            if borderless_is_flip_default
+            else (not audit.fullscreen or audit.borderless_fullscreen)
+        )
+        if audit is not None
+        else False
     )
     if "display_mode" in ov_dict:
-        eff_borderless_or_win = str(ov_dict["display_mode"]).lower() != "exclusive"
+        dm_low = str(ov_dict["display_mode"]).lower()
+        eff_borderless_or_win = (dm_low == "windowed") if borderless_is_flip_default else (dm_low != "exclusive")
     eff_pacing = (
         bool(ov_dict["rollback_present_pacing"])
         if "rollback_present_pacing" in ov_dict
         else (audit.rollback_present_pacing if audit else True)
     )
+    eff_imm_xfb = (
+        bool(ov_dict["immediate_xfb"])
+        if "immediate_xfb" in ov_dict
+        else (audit.immediate_xfb if audit is not None else True)
+    )
+    bo_profile_frames = 1 if (eff_kind == "emissary_recomp" or eff_imm_xfb) else 0
 
     if rb_effective:
         cfg_online_delay = measured_rb_delay
@@ -1406,8 +1430,12 @@ def build_report_from_capture(
             if audit.brawlback_override_enabled
             else 1
         )
-    elif audit is not None and eff_kind in ("brawl_online", "emissary_recomp"):
-        cfg_online_delay = brawl_online_delay_for_ping(audit.online_input_delay, 40.0)
+    elif eff_kind in ("brawl_online", "emissary_recomp"):
+        cfg_online_delay = brawl_online_delay_for_ping(
+            audit.online_input_delay if audit is not None else 0,
+            40.0,
+            engine_profile_frames=bo_profile_frames,
+        )
     else:
         cfg_online_delay = 2
 
@@ -1419,6 +1447,7 @@ def build_report_from_capture(
             measured_delay_frames=measured_rb_delay,
             configured_online_delay_frames=cfg_online_delay,
             host_decode_active=host_decode_active,
+            is_active_rollback=rb_effective,
             engine_pipeline_frames=eff_engine_frames,
             refresh_hz=refresh_hz,
             vsync_enabled=eff_vsync,
@@ -1432,11 +1461,12 @@ def build_report_from_capture(
     )
 
     if primary is not None and include_online_projections:
-        # Normalize projection base back to equivalent offline 1f EFB latency if this run
-        # already had verified active rollback delay.
-        proj_base_ms = primary.average80_ms - (measured_rb_delay * FRAME_MS)
-        if rb_effective and not is_brawlback_target and not host_decode_active:
-            proj_base_ms -= FRAME_MS
+        # Normalize projection base back to raw offline 0f latency (base_0f + 1f pad thread)
+        # if this run already had verified active rollback delay.
+        if rb_effective and eff_kind == "brawl_online" and host_decode_active:
+            proj_base_ms = primary.average80_ms - ((measured_rb_delay - 1) * FRAME_MS)
+        else:
+            proj_base_ms = primary.average80_ms - (measured_rb_delay * FRAME_MS)
         if is_brawlback_target:
             projections = build_brawlback_projections(
                 proj_base_ms,
@@ -1456,6 +1486,12 @@ def build_report_from_capture(
                 crt_reference_ms=crt_reference_ms,
                 target_emulator=target_emulator,
                 stage_label=stage_label,
+                engine_profile_frames=bo_profile_frames,
+                configured_offline_delay_frames=(
+                    audit.online_offline_input_delay
+                    if (audit is not None and eff_kind in ("brawl_online", "emissary_recomp"))
+                    else 0
+                ),
             )
     else:
         projections = []

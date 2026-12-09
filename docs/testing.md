@@ -4,7 +4,7 @@ This project uses two testing layers:
 
 1. **Host tests (`make check-host`):** Pure-Python unit tests under `tests/host/` with no emulator or USB adapter required:
    - PowerPC payload re-assembly (`devkitPPC`), stage/ASL patching, Dolphin INI merging, and Gecko `.gct` stream-aware patching (`gc.txt` limits).
-   - Auto-detection, auth-token redaction, setup auditing, and isolated runtime preparation for Brawl Online, Brawlback, EmissaryRecomp (v0.7.7 extracted & v0.7.10 direct `.iso`), and regular Project+ Dolphin.
+   - Auto-detection, auth-token redaction, setup auditing (including Brawl Online 0.2.36 `ProfileInputDelay`, `OfflineInputDelay`, and Borderless Fullscreen defaults), and isolated runtime preparation for Brawl Online, Brawlback, EmissaryRecomp (v0.7.7 extracted & v0.7.10+ direct `.iso`), and regular Project+ Dolphin.
    - USB protocol struct codecs, RAM-only `bRequest` / direction allowlists, Configuration-mode `0x1C000` mode-slot packet guards, and auto-switch / restore lifecycle.
    - Latency math, 1-frame host Brawl engine pipeline breakdown, setup grading, calibrated nits conversion, phase-sweep analysis, physical diagnostics, and HTML report generation.
    - PresentMon v1/v2 CSV parsing, Aurora `KBND` v3 serialization, software benchmark matrix generation, and headless local GUI server security & lifecycle watchdog checks (`test_gui.py`, `test_bench.py`).
@@ -47,6 +47,6 @@ make audit
 `scripts/emu.py` enforces the following guards on every automated launch:
 
 - Forces `SIDevice0..3` strictly in `{0, 6}` (none or standard controller) and `SDL_JOYSTICK_HIDAPI_GAMECUBE = 0` so automated tests never open a plugged-in GameCube or Lossless Adapter.
-- Disables `Online.UPnP` and `NetPlay.UseUPNP`.
+- Disables `Online.UPnP`, `NetPlay.UseUPNP`, and sets `Online.OfflineInputDelay = 0`.
 - Disables SD card folder sync and SD card writes (`WiiSDCardAllowWrites = False`).
 - Checks free physical RAM and honors `EMU_HOLD_FILE` if present.

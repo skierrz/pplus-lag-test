@@ -34,17 +34,24 @@ GAME_QUANTIZATION_AVG_MS = FRAME_MS / 2.0  # ~8.342 ms (59.94 Hz uniform phase)
 GCC_POLL_OVERHEAD_MS = 0.26
 OUTLIER_WINDOW_MS = 30.0
 
-# Verified Brawl / Project+ 3.2.1 host engine render pipeline depths (PADRead -> GXCopyDisp):
-#   - Offline P+ 3.2.1 on Dolphin (ImmediateXFB=True, RushFramePresentation=True) and
-#     EmissaryRecomp v0.7.7+ (DetClock + GX__CopyDisp_HLE + FrameInput::Relatch):
-#       1 host frame (16.683 ms): RushFramePresentation / DetClock fast-forwards Pass F's
-#       guest VIWaitForRetrace (~0.7 ms host time), leaving only Brawl's irreducible 1-frame
-#       EFB-to-next-pass-GXCopyDisp boundary (verified to 0.02 ms against hardware captures).
-#   - Brawl Online active rollback (Gprb::Session w/ Host Decode): 1 host engine frame + D delay.
-#   - Brawl Online active rollback WITHOUT Host Decode: 2 host engine frames + D delay.
+# Verified Brawl / Project+ 3.2.1 host engine pipeline depths (PADRead -> Present):
+#   - Offline Brawl Online Dolphin (0.2.35+ 0xFFE0 Frame-End Present, OfflineInputDelay=0)
+#     and EmissaryRecomp (v0.7.15 Frame-End Present):
+#       1 host engine frame (16.683 ms): 0xFFE0 Frame-End Present removes the next-frame
+#       GXCopyDisp wait, while Brawl's gfPadReadThread still reads 1 field before
+#       ipPad::update (~17.5 ms).
+#   - Offline Brawlback Dolphin & regular Project+ Dolphin (ImmediateXFB + Rush):
+#       1 host engine frame (16.683 ms).
+#   - Online Brawl Online / EmissaryRecomp (Gprb::Session w/ GC Host Decode + 0xFFE0):
+#       0 extra host engine frames + D online delay frames: HostDecodeReadAt reads right
+#       after PaceLoopTop(), so Online 1f (~17.6-17.9 ms) matches raw offline (~17.5 ms),
+#       Online 0f is 1f faster than offline, and Online D = raw offline + (D - 1) * FRAME_MS.
+#   - Online Brawl Online / EmissaryRecomp WITHOUT Host Decode (real Wii Remote):
+#       1 host engine frame (gfPadReadThread) + D online delay frames = raw offline + D * FRAME_MS.
 BRAWL_OFFLINE_ENGINE_FRAMES = 1
-BRAWL_ONLINE_ENGINE_FRAMES = 1
-BRAWL_NO_HOST_DECODE_ENGINE_FRAMES = 2
+BRAWL_ONLINE_FRAME_END_ENGINE_FRAMES = 0
+BRAWL_ONLINE_ENGINE_FRAMES = BRAWL_ONLINE_FRAME_END_ENGINE_FRAMES
+BRAWL_NO_HOST_DECODE_ENGINE_FRAMES = 1
 
 # Physically derived Console + CRT references (50% vertical screen center):
 #   - Melee + PDF (Console + CRT):         58.2 ms (~3.49f; update+render+GXCopyDisp in 1 field)
@@ -132,6 +139,7 @@ def compute_setup_grade(
     measured_delay_frames: int = 0,
     configured_online_delay_frames: int | None = None,
     host_decode_active: bool = False,
+    is_active_rollback: bool = False,
     engine_pipeline_frames: int = 0,
     refresh_hz: float = 60.0,
     vsync_enabled: bool | None = None,
@@ -178,25 +186,33 @@ def compute_setup_grade(
                 break
 
     # Compute true full-pipeline CRT parity & exact signed analog CRT-matching delay.
-    # For Project+ (eff_engine_frames > 0):
-    #   - Every PC match (offline Dolphin ImmediateXFB+Rush, EmissaryRecomp, Brawl Online w/
-    #     Host Decode, Brawlback) has 1 irreducible Brawl EFB frame (16.683 ms) + D online delay.
-    # For Melee / 0f captures (eff_engine_frames == 0):
-    #   - Delay D projects to base_0f_ms + D * FRAME_MS.
-    online_base_engine_f = 1 if eff_engine_frames > 0 else 0
-    offline_baseline_ms = base_0f_ms + online_base_engine_f * FRAME_MS
-    analog_delay_f = (crt_reference_ms - offline_baseline_ms) / FRAME_MS
+    # - Brawl Online 0.2.35+ / EmissaryRecomp v0.7.15+ (Frame-End Present + Host Decode):
+    #     Online GC / host-decoded play has 0 extra engine frames beyond base_0f_ms, so
+    #     Delay D projects to base_0f_ms + D * FRAME_MS (= raw_offline + (D - 1) * FRAME_MS).
+    #     Without Host Decode during active rollback (eff_delay > 0, host_decode_active=False),
+    #     gfPadReadThread adds 1 engine frame -> base_0f_ms + (1 + D) * FRAME_MS.
+    # - Brawlback / regular Project+ Dolphin (eff_engine_frames > 0):
+    #     Online play keeps 1 host engine frame -> base_0f_ms + (1 + D) * FRAME_MS.
+    # - Melee / 0f captures (eff_engine_frames == 0):
+    #     Delay D projects to base_0f_ms + D * FRAME_MS.
+    active_rb = bool(is_active_rollback) or (eff_delay > 0)
+    uses_frame_end_host_decode = install_kind in ("brawl_online", "emissary_recomp") and (
+        (not active_rb) or host_decode_active
+    )
+    online_base_engine_f = 0 if (eff_engine_frames == 0 or uses_frame_end_host_decode) else 1
+    online_baseline_ms = base_0f_ms + online_base_engine_f * FRAME_MS
+    analog_delay_f = (crt_reference_ms - online_baseline_ms) / FRAME_MS
     recommended_delay = max(0, int(round(analog_delay_f)))
-    proj_rec_ms = offline_baseline_ms + recommended_delay * FRAME_MS
+    proj_rec_ms = online_baseline_ms + recommended_delay * FRAME_MS
 
     cfg_delay = (
         max(0, min(60, int(configured_online_delay_frames)))
         if configured_online_delay_frames is not None
         else (eff_delay if eff_delay > 0 else 2)
     )
-    proj_cfg_ms = offline_baseline_ms + cfg_delay * FRAME_MS
+    proj_cfg_ms = online_baseline_ms + cfg_delay * FRAME_MS
     delta_cfg_ms = proj_cfg_ms - crt_reference_ms
-    proj_2f_ms = offline_baseline_ms + 2.0 * FRAME_MS
+    proj_2f_ms = online_baseline_ms + 2.0 * FRAME_MS
     delta_rec_ms = proj_rec_ms - crt_reference_ms
     delta_2f_ms = proj_2f_ms - crt_reference_ms
 
@@ -212,7 +228,11 @@ def compute_setup_grade(
     delay_mode_label = (
         f"Brawlback {cfg_delay}f delay"
         if is_brawlback
-        else (f"{cfg_delay}f online delay" if eff_engine_frames > 0 else f"{cfg_delay}f delay")
+        else (
+            f"{cfg_delay}f online delay"
+            if (eff_engine_frames > 0 or install_kind in ("brawl_online", "emissary_recomp"))
+            else f"{cfg_delay}f delay"
+        )
     )
 
     spread_10_90 = max(0.0, analysis.quantile90_ms - analysis.quantile10_ms)
@@ -1125,67 +1145,103 @@ def build_brawl_online_projections(
     crt_reference_ms: float = PPLUS_CRT_REFERENCE_ESTIMATE_MS,
     target_emulator: str = "Project+ Dolphin",
     stage_label: str = "selected stage",
+    engine_profile_frames: int = 1,
+    configured_offline_delay_frames: int = 0,
 ) -> list[OnlineProjectionRow]:
-    """Project effective Brawl Online latency from an offline Project+ measurement.
+    """Project effective Brawl Online latency from a raw offline (0f) measurement.
 
-    Verified against Brawl's mainLoop (0x800171B4), Dolphin ImmediateXFB + Rush,
-    EmissaryRecomp DetClock + Relatch, and Brawl Online's Gprb::Session:
-      - Offline Project+ 3.2.1 on Dolphin (ImmediateXFB + Rush) and EmissaryRecomp
-        (v0.7.7+ Relatch) costs 1 host engine frame (16.683 ms): Brawl's irreducible
-        render(F) -> next-pass GXCopyDisp(F) EFB boundary.
-      - Online Gprb::Session with GC Host Decode (PadsHostDecoded) reads SI Poll #1
-        ~0.7 ms before LOOP_TOP, so Delay D costs (1 + D) host frames total =
-        ``offline + D * 16.683 ms`` (Delay 0 ~= offline, Delay 1 ~= offline + 1f,
-        Delay 2 ~= offline + 2f).
-      - Without Host Decode (falling back to Brawl's async pad thread), Delay D costs
-        (2 + D) host frames total = ``offline + (D + 1) * 16.683 ms``.
+    Verified against Brawl Online 0.2.35+/0.2.36 (`0xFFE0` Frame-End Present,
+    `GameplaySession.h`, `DolphinEngine.cpp`, `launcher/src/common/input_delay.ts`)
+    and EmissaryRecomp v0.7.15:
+      - Raw offline Project+ (`OfflineInputDelay = 0`) still pays 1 field (~17.5 ms)
+        from Brawl's `gfPadReadThread`.
+      - If Brawl Online's `"Same delay offline"` (`[Online] OfflineInputDelay = K`) is
+        configured, normal offline play runs at ``offline_0f + K * 16.683 ms`` (while
+        this lag test forces ``OfflineInputDelay = 0`` in its isolated temp config).
+      - Online `Gprb::Session` with GC / host-decoded controllers reads after
+        `PaceLoopTop()` (0 pad-thread frames), so Delay 1f online (~17.6-17.9 ms)
+        matches raw offline (~17.5 ms), and Delay D = ``offline_0f + (D - 1) * 16.683 ms``.
+        Automatic profiles add ``engine_profile_frames`` (`+1f` with Frame-End Present).
+      - Without Host Decode (real Wii Remote), `gfPadReadThread` stays active and
+        `EngineProfileFrames()` is 0, so Delay D_no_hd = ``offline_0f + D_no_hd * 16.683 ms``.
       - Online adaptive present pacing adds ``0 to +8 ms`` hold when enabled.
     """
     pacing_str = "0 to +8.0 ms (adaptive)" if rollback_present_pacing else "0.0 ms (disabled)"
     offline_name = target_emulator.strip() or "Project+ Dolphin"
     rows: list[OnlineProjectionRow] = []
 
-    # Row 0: Offline (measured directly)
+    # Row 0: Raw offline 0f (measured directly with OfflineInputDelay = 0)
     rows.append(
         OnlineProjectionRow(
-            scenario=f"Offline {offline_name} (measured directly)",
+            scenario=f"Offline {offline_name} (0f raw, measured directly)",
             delay_frames=0,
             raw_added_delay_ms=0.0,
             projected_no_host_decode_ms=offline_avg80_ms,
             projected_with_host_decode_ms=offline_avg80_ms,
             present_pacing_range_ms="0.0 ms (offline)",
             vs_crt_delta_ms=offline_avg80_ms - crt_reference_ms,
-            notes=f"Direct photodiode measurement ({stage_label}) at 0-frame XFB parity with fighter actions (1f host EFB pipeline).",
+            notes=(
+                f"Direct photodiode measurement ({stage_label}) with OfflineInputDelay = 0 "
+                "(1f gfPadReadThread pipeline; matches 1f online with GC Host Decode)."
+            ),
         )
     )
 
+    cfg_off = max(0, min(9, int(configured_offline_delay_frames)))
+    if cfg_off > 0:
+        off_add = cfg_off * FRAME_MS
+        proj_off = offline_avg80_ms + off_add
+        rows.append(
+            OnlineProjectionRow(
+                scenario=f"Offline {offline_name} (Saved OfflineInputDelay = {cfg_off}f)",
+                delay_frames=cfg_off,
+                raw_added_delay_ms=off_add,
+                projected_no_host_decode_ms=proj_off,
+                projected_with_host_decode_ms=proj_off,
+                present_pacing_range_ms="0.0 ms (offline)",
+                vs_crt_delta_ms=proj_off - crt_reference_ms,
+                notes=(
+                    f"Brawl Online 'Same delay offline' adds +{cfg_off}f (+{off_add:.2f} ms) during normal "
+                    f"offline play to match {cfg_off + 1}f online with GC Host Decode."
+                ),
+            )
+        )
+
     cfg_label = brawl_online_delay_label(configured_input_delay)
+    eff_eng = max(0, min(9, int(engine_profile_frames)))
+    auto_suffix = (
+        f" (+{eff_eng}f Frame-End auto adjustment)"
+        if eff_eng > 0
+        else ""
+    )
     scenarios = [
         (
             f"Online - Low Ping (~40 ms RTT, {cfg_label})",
-            brawl_online_delay_for_ping(configured_input_delay, 40.0),
-            "Typical regional match (Normal Auto < ~73 ms ping = 1f delay).",
+            40.0,
+            f"Typical regional match (Auto Normal < ~73 ms ping = {1 + eff_eng}f{auto_suffix}).",
         ),
         (
             f"Online - Mid Ping (~90 ms RTT, {cfg_label})",
-            brawl_online_delay_for_ping(configured_input_delay, 90.0),
-            "Cross-region match (Normal Auto 74 to 123 ms ping = 2f delay).",
+            90.0,
+            f"Cross-region match (Auto Normal 74 to 123 ms ping = {2 + eff_eng}f{auto_suffix}).",
         ),
         (
             f"Online - High Ping (~140 ms RTT, {cfg_label})",
-            brawl_online_delay_for_ping(configured_input_delay, 140.0),
-            "Long-distance match (Normal Auto 124 to 173 ms ping = 3f delay).",
+            140.0,
+            f"Long-distance match (Auto Normal 124 to 173 ms ping = {3 + eff_eng}f{auto_suffix}).",
         ),
     ]
 
-    for label, d_frames, note in scenarios:
-        raw_add = d_frames * FRAME_MS
-        with_hd = max(0.0, offline_avg80_ms + raw_add)
-        no_hd = max(0.0, offline_avg80_ms + (d_frames + 1) * FRAME_MS)
+    for label, ping_ms, note in scenarios:
+        d_hd = brawl_online_delay_for_ping(configured_input_delay, ping_ms, engine_profile_frames=eff_eng)
+        d_no_hd = brawl_online_delay_for_ping(configured_input_delay, ping_ms, engine_profile_frames=0)
+        raw_add = d_hd * FRAME_MS
+        with_hd = max(0.0, offline_avg80_ms + (d_hd - 1) * FRAME_MS)
+        no_hd = max(0.0, offline_avg80_ms + d_no_hd * FRAME_MS)
         rows.append(
             OnlineProjectionRow(
                 scenario=label,
-                delay_frames=d_frames,
+                delay_frames=d_hd,
                 raw_added_delay_ms=raw_add,
                 projected_no_host_decode_ms=no_hd,
                 projected_with_host_decode_ms=with_hd,
@@ -1513,7 +1569,7 @@ def render_html_report(report: FullLagReport) -> str:
             <div style="font-weight:700;font-size:1.02rem;color:#f8fafc;">{esc(g.summary)}</div>
             {crt_summary_block}
             <div class="muted" style="margin-top:4px;">
-              System 0f Score: <code>{g.base_0f_ms:.2f} ms</code>{f" | Project+ EFB Pipeline: <code>+{g.engine_pipeline_ms:.2f} ms</code>" if g.engine_pipeline_ms > 0.0 else ""} |
+              System 0f Score: <code>{g.base_0f_ms:.2f} ms</code>{f" | Project+ Engine Pipeline: <code>+{g.engine_pipeline_ms:.2f} ms</code>" if g.engine_pipeline_ms > 0.0 else ""} |
               Analog CRT Delay: <code>{g.analog_crt_delay_frames:.2f}f</code> |
               Recommended: <code>{g.recommended_crt_delay_frames}f</code>
               ({g.projected_at_recommended_delay_ms:.1f} ms, {rec_sign}{g.delta_at_recommended_delay_ms:.1f} ms vs {g.crt_reference_ms:.1f} ms CRT)
@@ -1622,7 +1678,7 @@ def render_html_report(report: FullLagReport) -> str:
         engine_row_html = (
             f"<tr><td>Brawl / Project+ Engine Pipeline ({b.engine_pipeline_frames}f)</td>"
             f"<td>{b.engine_pipeline_ms:.2f} ms</td>"
-            f"<td>{'render(F) -> next-pass GXCopyDisp(F) EFB boundary (1f host frame)' if b.engine_pipeline_frames == 1 else 'async pad-thread + EFB render pipeline (2f)'}</td></tr>"
+            f"<td>{'Brawl gfPadReadThread / EFB frame pipeline (1f host frame)' if b.engine_pipeline_frames == 1 else 'async pad-thread + EFB render pipeline (2f)'}</td></tr>"
             if b.engine_pipeline_ms > 0.0
             else ""
         )
@@ -1684,9 +1740,9 @@ def render_html_report(report: FullLagReport) -> str:
             )
             proj_html = f"""
         <h2>Brawl Online Effective Latency Projections</h2>
-        <p class="muted">Offline Project+ 3.2.1 on Dolphin (ImmediateXFB + Rush) and EmissaryRecomp (v0.7.7+ Relatch) runs at 1 host engine frame (16.683 ms, Brawl's EFB-to-next-pass-GXCopyDisp boundary). Online GC matches with Host Decode add +D frames directly (Delay D = offline + D * 16.683 ms), plus optional 0 to 8 ms adaptive present pacing. Without Host Decode, Brawl's async pad thread adds +1 extra frame.</p>
+        <p class="muted">With <code>0xFFE0</code> Frame-End Present (Brawl Online 0.2.35+ / EmissaryRecomp v0.7.15+), raw offline play (<code>OfflineInputDelay = 0</code>) still carries 1f (16.683 ms) from Brawl's <code>gfPadReadThread</code>. Online GC / host-decoded matches read right after loop-top pacing, so 1f online matches raw offline and Delay D = raw offline + (D - 1) * 16.683 ms (plus optional 0 to 8 ms adaptive present pacing). Automatic profiles include +1f (<code>Engine::ProfileDelayFrames()</code>) on host-decoded controllers; Fixed delays stay as set. Real Wii Remotes (No Host Decode) keep the 1f pad thread and do not receive the +1f auto-profile bump (<code>EngineProfileFrames = 0</code>), so Automatic profiles match GC Host Decode while Fixed delays add +Df over raw offline.</p>
         <table>
-          <thead><tr><th>Scenario</th><th>Delay</th><th>Est. Online (w/ Host Decode)</th><th>No Host Decode (+(D+1)f)</th><th>Present Pacing</th><th>vs CRT Ref</th><th>Notes</th></tr></thead>
+          <thead><tr><th>Scenario</th><th>Delay</th><th>Est. Online (w/ Host Decode)</th><th>No Host Decode (Wii Remote)</th><th>Present Pacing</th><th>vs CRT Ref</th><th>Notes</th></tr></thead>
           <tbody>{rows}</tbody>
         </table>
         """
